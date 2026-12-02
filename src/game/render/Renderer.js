@@ -1,5 +1,5 @@
 import { PALETTE, WORLD, VIEW } from '../palette.js';
-import { clamp, lerp, mulberry32, preferReducedMotion } from '../util.js';
+import { clamp, dist2, lerp, mulberry32, preferReducedMotion, zoomFor } from '../util.js';
 import { LAYOUT } from '../World.js';
 import { Sprites } from './Sprites.js';
 import { Ground } from './Ground.js';
@@ -40,15 +40,7 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Start tight; by late round the view is ~3.5× wider (a few districts, not the whole map).
-    const base = Math.max(1.4, Math.min(1.95, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    // Clear stepwise open: ~2× by car tier, ~3.5× by late-round size.
-    const t = clamp((hole.radius - 22) / 70, 0, 1);
-    const eased = t * t * (3 - 2 * t);
-    let z = base * (1 - eased * (1 - 1 / 3.5));
-    const cap = (Math.min(this.viewW, this.viewH) * 0.46) / Math.max(hole.radius * 1.95, 1);
-    z = Math.min(z, cap);
-    return Math.max(base / 3.6, z);
+    return zoomFor(hole.radius, hole.score, this.viewW, this.viewH);
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -142,6 +134,9 @@ export class Renderer {
     this.level = 2;
     this.zr = 2;
     this._snapLevel = true;
+    this._backdrop = null;
+    this._backdropT = 0;
+    this._prewarmState = null;
   }
 
   resize() {
@@ -158,8 +153,121 @@ export class Renderer {
     this.canvas.style.height = `${h}px`;
     this.camera.resize(w, h);
     this._snapLevel = true;
+    this._backdrop = null;
     this._chips.clear();
     this._pops.clear();
+  }
+
+  _tickFps(t0) {
+    if (!this._fpsWall) this._fpsWall = t0;
+    this._fpsFrames++;
+    const wallSpan = t0 - this._fpsWall;
+    if (wallSpan >= 400) {
+      this.fps = Math.round((this._fpsFrames * 1000) / wallSpan);
+      this._fpsFrames = 0;
+      this._fpsWall = t0;
+    }
+  }
+
+  /**
+   * Ultra-lightweight (<0.25ms) illustrated storybook backdrop for Title, Shop,
+   * and Loading screens — holds a rock-solid 60 FPS without rendering 20k world props.
+   */
+  drawBackdrop(dt) {
+    const t0 = performance.now();
+    this._tickFps(t0);
+    this._backdropT += dt;
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    if (!this._backdrop || this._backdrop.width !== W || this._backdrop.height !== H) {
+      this._backdrop = buildBackdropCanvas(W, H, this.dpr);
+    }
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this._backdrop, 0, 0);
+
+    // Subtle drifting storybook clouds (3 tiny translucent shapes, <0.05ms).
+    if (!this.camera.reduced) {
+      const dpr = this.dpr;
+      ctx.fillStyle = 'rgba(255, 250, 240, 0.34)';
+      for (let i = 0; i < 3; i++) {
+        const span = W + 240 * dpr;
+        const cx = ((this._backdropT * (14 + i * 5) * dpr + i * W * 0.36) % span) - 120 * dpr;
+        const cy = H * (0.14 + i * 0.11);
+        const rx = (52 + i * 16) * dpr;
+        const ry = (18 + i * 4) * dpr;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx - rx * 0.42, cy + ry * 0.2, rx * 0.55, ry * 0.72, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx + rx * 0.44, cy + ry * 0.18, rx * 0.5, ry * 0.68, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    this.frameMs = performance.now() - t0;
+  }
+
+  /** Start incremental, time-budgeted prewarming before the countdown begins. */
+  beginPrewarm(world) {
+    this._world = world;
+    this._seed = world.seed;
+    this.ground.reset(world);
+    if (world.player) this.camera.snap(world.player);
+    this._updateLevel(0, true);
+    const spriteTotal = this.sprites.planPrewarm(world.objects);
+    const groundTotal = this.ground.planWarm(this.camera, this.level, 3);
+    this._prewarmState = {
+      spriteTotal: Math.max(1, spriteTotal),
+      groundTotal: Math.max(1, groundTotal),
+      spritesDone: spriteTotal === 0,
+      groundDone: groundTotal === 0,
+      waitFrames: 0,
+    };
+  }
+
+  /**
+   * Advance prewarming inside `budgetMs` per frame so the loading screen stays at 60 FPS
+   * and finishes 100% of sprites + ground + GPU promotions before countdown starts.
+   */
+  stepPrewarm(budgetMs = 7) {
+    const st = this._prewarmState;
+    if (!st) return { done: true, progress: 1, label: 'Ready!' };
+    const start = performance.now();
+    let spDoneCount = st.spriteTotal;
+    let grDoneCount = st.groundDone ? st.groundTotal : 0;
+
+    if (!st.spritesDone) {
+      const res = this.sprites.stepPrewarm(budgetMs);
+      spDoneCount = res.doneCount;
+      st.spritesDone = res.done;
+    }
+
+    const left = budgetMs - (performance.now() - start);
+    if (st.spritesDone && !st.groundDone && left > 0.5) {
+      const res = this.ground.stepWarm(left);
+      grDoneCount = res.doneCount;
+      st.groundDone = res.done;
+    } else if (st.groundDone) {
+      grDoneCount = st.groundTotal;
+    }
+
+    const pending = this.sprites.pendingPromotes + this.ground.pendingPromotes;
+    let done = false;
+    if (st.spritesDone && st.groundDone) {
+      st.waitFrames++;
+      // Wait for pending createImageBitmap promotions (capped at 40 frames so we never stall).
+      if (pending === 0 || st.waitFrames >= 40) done = true;
+    }
+
+    const spFrac = Math.min(1, spDoneCount / st.spriteTotal);
+    const grFrac = Math.min(1, grDoneCount / st.groundTotal);
+    const promFrac = st.spritesDone && st.groundDone ? (pending === 0 ? 1 : 0.96) : 0;
+    const progress = done ? 1 : Math.min(0.99, spFrac * 0.52 + grFrac * 0.4 + promFrac * 0.08);
+    const label = !st.spritesDone
+      ? 'Drawing the town…'
+      : !st.groundDone
+        ? 'Laying the streets & river…'
+        : 'Warming up…';
+    return { done, progress, label };
   }
 
   /** Font finished loading — signs and chips must be re-lettered. */
@@ -196,15 +304,7 @@ export class Renderer {
   draw(world, dt, input) {
     const t0 = performance.now();
     this._dashT = (this._dashT || 0) + dt * 14 * this.dpr;
-    // Wall-clock FPS so the overlay never sticks at 0 during title/boot.
-    if (!this._fpsWall) this._fpsWall = t0;
-    this._fpsFrames++;
-    const wallSpan = t0 - this._fpsWall;
-    if (wallSpan >= 400) {
-      this.fps = Math.round((this._fpsFrames * 1000) / wallSpan);
-      this._fpsFrames = 0;
-      this._fpsWall = t0;
-    }
+    this._tickFps(t0);
     if (world !== this._world || world.seed !== this._seed) this._prepare(world);
 
     const cam = this.camera;
@@ -241,12 +341,12 @@ export class Renderer {
     const sprites = this.sprites;
     const early = world.time < 22;
     const title = this._titleMode;
-    // Higher early budget after a round starts so cold sprites don't hitch the first seconds.
-    sprites.beginFrame(exact ? (early || title ? 16 : 12) : title ? 4 : 6);
+    // Low per-frame sprite budget during live play since loading prewarmed the round.
+    sprites.beginFrame(exact ? 6 : 3);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    this.ground.draw(ctx, cam, z, this.level, ox, oy, early && !title);
+    this.ground.draw(ctx, cam, z, this.level, ox, oy);
     this._setFocus(world, cam);
     this._drawPowerAuras(ctx, world, z, ox, oy);
     this._drawPickups(ctx, world, z, ox, oy);
@@ -267,9 +367,9 @@ export class Renderer {
       holes[j] = h;
     }
 
-    const halfW = cam.viewW / 2 / cam.vz + 140;
+    const halfW = cam.viewW / 2 / cam.vz + 160;
     const topY = cam.y - cam.viewH / 2 / (cam.vz * T) - 40;
-    const botY = cam.y + cam.viewH / 2 / (cam.vz * T) + 230;
+    const botY = cam.y + cam.viewH / 2 / (cam.vz * T) + Math.max(480, world.maxHalfD + 440);
     const objs = world.objects;
     let lo = 0;
     let hi = objs.length;
@@ -313,19 +413,24 @@ export class Renderer {
       if (lodStride > 1 && o.state === 'idle' && o.radius < lodMaxR && (o.id & 1) === 1) continue;
       const s = sprites.get(o);
       const sc = z / s.scale;
-      const bx = o.x * z + ox;
-      const by = o.y * T * z + oy;
+      const tipLean = o.state === 'tipping' || o.state === 'wobbling';
+      const dropPx = tipLean && o.fallZ ? o.fallZ * z * 0.55 : 0;
+      const px = tipLean && o.state === 'tipping' ? (o.pivotOffX || 0) * 0.55 : 0;
+      const py = tipLean && o.state === 'tipping' ? (o.pivotOffY || 0) * 0.55 : 0;
+      const bx = (o.x + px) * z + ox;
+      const by = (o.y + py) * T * z + oy + dropPx;
       const dw = s.cw * sc;
       const dh = s.ch * sc;
       const dx = sc === 1 ? Math.round(bx) - s.ax : bx - s.ax * sc;
       const dy = sc === 1 ? Math.round(by) - s.ay : by - s.ay * sc;
       if (dy > H || dy + dh < 0 || dx > W || dx + dw < 0) continue;
-      if (o.state === 'wobbling' && o.wobbleHole) {
-        const amp = 16 / (16 + o.radius * 0.45);
-        const lean = (o.wobbleHole.x > o.x ? 0.045 : -0.045) * amp;
-        const a = Math.sin(o.wobbleT * 19 + o.id) * 0.075 * amp + lean;
+      if (tipLean && o.wobbleHole) {
+        // Physical rim-edge lean / committed tip: rotates about the overhanging lip.
+        const a = o.tipAngle || o.angle || 0;
         ctx.setTransform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), bx, by);
-        ctx.drawImage(s.canvas, -s.ax * sc, -s.ay * sc, dw, dh);
+        const offX = tipLean && o.state === 'tipping' ? -px * z : 0;
+        const offY = tipLean && o.state === 'tipping' ? -py * T * z : 0;
+        ctx.drawImage(s.canvas, offX - s.ax * sc, offY - s.ay * sc, dw, dh);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
       } else if (sc === 1) {
         ctx.drawImage(s.canvas, dx, dy);
@@ -473,24 +578,24 @@ export class Renderer {
       drawHoleWall(ctx, skin, cx, cy, rx, ry, seed, z);
     }
 
-    // falling objects: tipped over the rim, sliding under the near edge
+    // falling objects: tipped around the rim edge, accelerating downward under gravity
     const falls = this._fallBuf;
     falls.length = 0;
     const list = world.falling;
     for (let i = 0; i < list.length; i++) if (list[i].wobbleHole === h) falls.push(list[i]);
     if (falls.length) {
-      falls.sort((a, b) => b.fallDepth - a.fallDepth);
+      falls.sort((a, b) => b.fallZ - a.fallZ);
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 0, W, cy);
       ctx.ellipse(cx, cy, rx * 0.99, ry * 0.99, 0, 0, Math.PI * 2);
       ctx.clip();
-      for (let i = 0; i < falls.length; i++) if (falls[i].fallDepth >= 0.5) this._drawFalling(ctx, falls[i], h, z, ox, oy);
+      for (let i = 0; i < falls.length; i++) if (falls[i].fallZ >= 12) this._drawFalling(ctx, falls[i], h, z, ox, oy);
       ctx.restore();
-      for (let i = 0; i < falls.length; i++) if (falls[i].fallDepth < 0.5) this._drawFalling(ctx, falls[i], h, z, ox, oy);
+      for (let i = 0; i < falls.length; i++) if (falls[i].fallZ < 12) this._drawFalling(ctx, falls[i], h, z, ox, oy);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-      // near lip redrawn over whatever is sliding under it
+      // near lip redrawn over whatever is dropping past it
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, cy, W, ry * 2);
@@ -506,7 +611,13 @@ export class Renderer {
     ctx.lineWidth = Math.max(you ? 1.8 : 1.2, z * (you ? 1.25 : 0.95));
     irregular(ctx, cx, cy, rx, ry, seed + 4, 0.04);
     ctx.stroke();
-    if (you) {
+    if (h.team === 0 || h.team === 1) {
+      ctx.strokeStyle = h.team === 0 ? '#D14B3A' : '#3A74C4';
+      ctx.lineWidth = Math.max(2.6, z * 2.1);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx * 1.045, ry * 1.055, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (you) {
       ctx.strokeStyle = 'rgba(201,149,42,0.85)';
       ctx.lineWidth = Math.max(1.4, z * 1.1);
       irregular(ctx, cx, cy, rx * 1.01, ry * 1.01, seed + 4, 0.04);
@@ -522,28 +633,29 @@ export class Renderer {
   _drawFalling(ctx, o, h, z, ox, oy) {
     const s = this.sprites.get(o);
     const d = o.fallDepth;
-    // Lean in (0–0.35), hold with a slight scale-up, then drop — ~350–450 ms.
-    const tip = Math.min(1, d / 0.35);
-    const u = Math.max(0, Math.min(1, (d - 0.28) / 0.72));
-    const sink = u * u * (3 - 2 * u);
-    const bx = o.x * z + ox;
-    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.55) * z;
-    const angle = o.fallDirX * tip * 1.85 + o.spin * (tip * 0.4 + sink * 0.9);
-    // Scale up while tipping so the gulp reads, then shrink as it drops.
-    const plump = 1 + 0.22 * tip * (1 - sink);
-    const sc = plump * (1 - 0.58 * sink);
-    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.5 - tip * 0.1;
-    const cos = Math.cos(angle) * sc;
-    const sin = Math.sin(angle) * sc;
-    ctx.setTransform(cos, sin, -sin * squashY, cos * squashY, bx, by);
+    // Physical rim-pivot tip + gravity drop + slow receding scale into pit darkness.
+    const dropPx = o.fallZ * z;
+    const pivotBlend = Math.max(0, 1 - o.fallZ / Math.max(28, o.height * 0.7));
+    const px = o.pivotOffX * pivotBlend;
+    const py = o.pivotOffY * pivotBlend;
+    const bx = (o.x + px) * z + ox;
+    const by = (o.y + py) * T * z + oy + dropPx;
+
+    // Keep scale larger longer so the prop stays partially readable while sinking.
+    const sc = 1 / (1 + o.fallZ / Math.max(140, h.radius * 2.4));
+    const cos = Math.cos(o.angle) * sc;
+    const sin = Math.sin(o.angle) * sc;
+    ctx.setTransform(cos, sin, -sin, cos, bx, by);
     const ks = z / s.scale;
-    ctx.drawImage(s.canvas, -s.ax * ks, -s.ay * ks, s.cw * ks, s.ch * ks);
-    const dark = 0.12 * tip + 0.88 * sink;
-    if (dark > 0.02) {
+    const offX = -px * z;
+    const offY = -py * T * z;
+    ctx.drawImage(s.canvas, offX - s.ax * ks, offY - s.ay * ks, s.cw * ks, s.ch * ks);
+    const dark = Math.min(1, d * 0.95);
+    if (dark > 0.03) {
       const ds = this.sprites.dark(o);
       const kd = z / ds.scale;
-      ctx.globalAlpha = Math.min(1, dark);
-      ctx.drawImage(ds.canvas, -ds.ax * kd, -ds.ay * kd, ds.cw * kd, ds.ch * kd);
+      ctx.globalAlpha = dark;
+      ctx.drawImage(ds.canvas, offX - ds.ax * kd, offY - ds.ay * kd, ds.cw * kd, ds.ch * kd);
       ctx.globalAlpha = 1;
     }
   }
@@ -571,6 +683,17 @@ export class Renderer {
     ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
+
+    // Crisp terracotta recoil arc when bumping an unswallowable building.
+    if (h._bumpT > 0) {
+      const a = Math.min(1, h._bumpT / 0.22);
+      ctx.strokeStyle = `rgba(209, 76, 54, ${(0.85 * a).toFixed(2)})`;
+      ctx.lineWidth = 4.5 * dpr;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx * 1.12, ry * 1.12, 0, h._bumpAng - 0.85, h._bumpAng + 0.85);
+      ctx.stroke();
+    }
 
     // Small YOU marker parked on the near-right rim so it never hides under the name chip.
     const tag = this._youTag || (this._youTag = makeYouTag(dpr));
@@ -608,7 +731,8 @@ export class Renderer {
         const crumbSet = puffSprites('crumbs');
         ctx.drawImage(crumbSet[p.tone % crumbSet.length], sx - size, sy - size, size * 2, size * 2);
       } else {
-        const c = this._popCanvas(p.text);
+        const fill = p.kind === 'warn' ? '#E56B55' : PALETTE.scorePop;
+        const c = this._popCanvas(p.text, fill);
         ctx.globalAlpha = t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3;
         const sc = (t < 0.15 ? 0.7 + t * 2 : 1) * (dpr / 2);
         ctx.drawImage(c, sx - (c.width * sc) / 2, sy - (c.height * sc) / 2, c.width * sc, c.height * sc);
@@ -617,8 +741,9 @@ export class Renderer {
     ctx.globalAlpha = 1;
   }
 
-  _popCanvas(text) {
-    let c = this._pops.get(text);
+  _popCanvas(text, fill = PALETTE.scorePop) {
+    const key = `${text}|${fill}`;
+    let c = this._pops.get(key);
     if (c) return c;
     if (this._pops.size > 200) this._pops.clear();
     c = document.createElement('canvas');
@@ -635,9 +760,9 @@ export class Renderer {
     g.lineWidth = 8;
     g.strokeStyle = INK;
     g.strokeText(text, w / 2, 30);
-    g.fillStyle = PALETTE.scorePop;
+    g.fillStyle = fill;
     g.fillText(text, w / 2, 30);
-    this._pops.set(text, c);
+    this._pops.set(key, c);
     return c;
   }
 
@@ -688,23 +813,30 @@ export class Renderer {
     ctx.lineWidth = lw;
     ctx.strokeStyle = INK;
     if (type === 'magnet') {
-      // U-shaped horseshoe — terracotta.
-      ctx.fillStyle = PALETTE.brick;
+      // Wide Rim token: expanding beveled ring (no suction!).
+      ctx.strokeStyle = PALETTE.brick;
+      ctx.lineWidth = lw * 1.25;
+      ctx.setLineDash([r * 0.28, r * 0.18]);
       ctx.beginPath();
-      ctx.moveTo(-r * 0.62, -r * 0.72);
-      ctx.lineTo(-r * 0.62, r * 0.05);
-      ctx.arc(0, r * 0.05, r * 0.62, Math.PI, 0, false);
-      ctx.lineTo(r * 0.62, -r * 0.72);
-      ctx.lineTo(r * 0.32, -r * 0.72);
-      ctx.lineTo(r * 0.32, r * 0.05);
-      ctx.arc(0, r * 0.05, r * 0.32, 0, Math.PI, true);
-      ctx.lineTo(-r * 0.32, -r * 0.72);
-      ctx.closePath();
+      ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = PALETTE.cream;
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.4, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = PALETTE.inkSoft;
-      ctx.fillRect(-r * 0.62, -r * 0.72, r * 0.3, r * 0.22);
-      ctx.fillRect(r * 0.32, -r * 0.72, r * 0.3, r * 0.22);
+      ctx.strokeStyle = PALETTE.brick;
+      ctx.lineWidth = lw * 1.1;
+      for (let k = 0; k < 4; k++) {
+        const a = (k * Math.PI) / 2;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * r * 0.46, Math.sin(a) * r * 0.46);
+        ctx.lineTo(Math.cos(a) * r * 0.82, Math.sin(a) * r * 0.82);
+        ctx.stroke();
+      }
     } else if (type === 'speed') {
       // Lightning bolt — sky blue.
       ctx.fillStyle = PALETTE.window;
@@ -769,7 +901,7 @@ export class Renderer {
     ctx.restore();
   }
 
-  /** Shield: dashed sky ring. Magnet: faint dotted pull radius. Both on the ground plane. */
+  /** Shield: dashed sky ring. Wide Rim: glowing terracotta effective tip-zone ring. */
   _drawPowerAuras(ctx, world, z, ox, oy) {
     const now = world.time;
     const dpr = this.dpr;
@@ -779,14 +911,16 @@ export class Renderer {
       const cx = h.x * z + ox;
       const cy = h.y * T * z + oy;
       if (h._magnetUntil > now) {
-        const pull = 150 * z;
+        const eff = world.effectiveRim(h) * z;
         ctx.save();
-        ctx.strokeStyle = 'rgba(184,107,82,0.55)';
-        ctx.lineWidth = 1.6 * dpr;
-        ctx.setLineDash([3 * dpr, 6 * dpr]);
-        ctx.lineDashOffset = -this._dashT * 0.5;
+        ctx.strokeStyle = 'rgba(184,107,82,0.82)';
+        ctx.fillStyle = 'rgba(184,107,82,0.12)';
+        ctx.lineWidth = 2.2 * dpr;
+        ctx.setLineDash([5 * dpr, 4 * dpr]);
+        ctx.lineDashOffset = -this._dashT * 0.6;
         ctx.beginPath();
-        ctx.ellipse(cx, cy, pull, pull * T, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx, cy, eff, eff * T, 0, 0, Math.PI * 2);
+        ctx.fill();
         ctx.stroke();
         ctx.restore();
       }
@@ -806,41 +940,106 @@ export class Renderer {
     }
   }
 
-  /** Faint edge arrows toward stadium / yard / water tower when off-screen. */
+  /** Faint edge arrows toward nearest unique landmarks when off-screen. */
   _drawLandmarkHints(ctx, world, z, ox, oy) {
     if (this._titleMode || !world.player) return;
+    const p = world.player;
     const W = this.canvas.width;
     const H = this.canvas.height;
     const dpr = this.dpr;
+    // Fade once the player is inside / next to any downtown block; collapse downtown into one centroid.
+    let downtownAlpha = 1;
+    let nearDowntown = false;
+    let dtX = 0;
+    let dtY = 0;
+    let dtN = 0;
     const marks = [];
+    const seen = new Set();
     for (const b of world.blocks) {
+      if (b.type === 'downtown') {
+        const mx = (b.x0 + b.x1) / 2;
+        const my = (b.y0 + b.y1) / 2;
+        dtX += mx;
+        dtY += my;
+        dtN++;
+        const inside =
+          p.x > b.x0 - 40 && p.x < b.x1 + 40 && p.y > b.y0 - 40 && p.y < b.y1 + 40;
+        if (inside) {
+          nearDowntown = true;
+          downtownAlpha = 0;
+        } else {
+          const d = Math.hypot(p.x - mx, p.y - my);
+          if (d < 420) {
+            nearDowntown = true;
+            downtownAlpha = Math.min(downtownAlpha, clamp((d - 180) / 240, 0, 1));
+          }
+        }
+        continue;
+      }
       if (b.type !== 'stadium' && b.type !== 'yard' && b.type !== 'utility') continue;
-      const label = b.type === 'stadium' ? 'Stadium' : b.type === 'yard' ? 'Rail yard' : 'Water tower';
-      marks.push({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, label });
+      const label =
+        b.type === 'stadium' ? 'Stadium' : b.type === 'yard' ? 'Rail yard' : 'Water tower';
+      if (seen.has(label)) continue;
+      seen.add(label);
+      const mx = (b.x0 + b.x1) / 2;
+      const my = (b.y0 + b.y1) / 2;
+      marks.push({ x: mx, y: my, label, priority: 1, d2: dist2(p.x, p.y, mx, my) });
     }
+    if (world.densityHint && world.densityHint.sparse && !nearDowntown) {
+      marks.push({
+        x: world.densityHint.x,
+        y: world.densityHint.y,
+        label: world.densityHint.label || 'Town',
+        priority: 0, // Sparse rim guidance takes priority over Downtown when both overlap.
+        d2: dist2(p.x, p.y, world.densityHint.x, world.densityHint.y),
+      });
+    }
+    if (dtN > 0) {
+      const mx = dtX / dtN;
+      const my = dtY / dtN;
+      marks.push({ x: mx, y: my, label: 'Downtown', priority: 1, d2: dist2(p.x, p.y, mx, my) });
+    }
+    marks.sort((a, b) => a.priority - b.priority || a.d2 - b.d2);
+
     const pad = 28 * dpr;
+    const cx = W / 2;
+    const cy = H / 2;
+    const placed = [];
+    let shown = 0;
     for (const m of marks) {
+      if (shown >= 3) break;
+      if (m.label === 'Downtown' && downtownAlpha < 0.12) continue;
       const sx = m.x * z + ox;
       const sy = m.y * T * z + oy;
       const on = sx > pad && sx < W - pad && sy > pad && sy < H - pad;
       if (on) continue;
-      const cx = W / 2;
-      const cy = H / 2;
       let dx = sx - cx;
       let dy = sy - cy;
       const len = Math.hypot(dx, dy) || 1;
       dx /= len;
       dy /= len;
-      // Intersect with inset screen rect.
       const tx = dx > 0 ? (W - pad - cx) / dx : dx < 0 ? (pad - cx) / dx : Infinity;
       const ty = dy > 0 ? (H - pad - cy) / dy : dy < 0 ? (pad - cy) / dy : Infinity;
-      const t = Math.min(tx, ty);
-      const ax = cx + dx * t;
-      const ay = cy + dy * t;
+      const tHit = Math.min(tx, ty);
+      const ax = cx + dx * tHit;
+      const ay = cy + dy * tHit;
+      // Keep arrows spaced so labels don't smear into one string.
+      let crowded = false;
+      for (const q of placed) {
+        if (Math.hypot(ax - q.ax, ay - q.ay) < 72 * dpr) {
+          crowded = true;
+          break;
+        }
+      }
+      if (crowded) continue;
+      placed.push({ ax, ay });
+      shown++;
+      const alpha = (m.label === 'Downtown' ? downtownAlpha : 1) * 0.72;
+      if (alpha < 0.08) continue;
       ctx.save();
+      ctx.globalAlpha = alpha;
       ctx.translate(ax, ay);
       ctx.rotate(Math.atan2(dy, dx));
-      ctx.globalAlpha = 0.72;
       ctx.fillStyle = '#F2EBE0';
       ctx.strokeStyle = '#2A241F';
       ctx.lineWidth = 1.6 * dpr;
@@ -920,5 +1119,84 @@ function makeYouTag(dpr) {
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   g.fillText(text, x + bw / 2, y + bh / 2 + 0.5 * dpr);
+  return c;
+}
+
+/**
+ * Storybook sunlit hill-town illustration cached to a single offscreen canvas
+ * so Title, Shop, and Loading screens stay locked at 60 FPS.
+ */
+function buildBackdropCanvas(W, H, dpr) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(2, W);
+  c.height = Math.max(2, H);
+  const g = c.getContext('2d', { alpha: false });
+  const sky = g.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#E9DFC9');
+  sky.addColorStop(0.42, '#DCE3C6');
+  sky.addColorStop(0.45, '#9FB57E');
+  sky.addColorStop(1, '#7D9863');
+  g.fillStyle = sky;
+  g.fillRect(0, 0, W, H);
+
+  // Rolling distant meadow hills
+  g.fillStyle = '#8FA871';
+  g.beginPath();
+  g.moveTo(0, H * 0.56);
+  g.quadraticCurveTo(W * 0.25, H * 0.42, W * 0.55, H * 0.52);
+  g.quadraticCurveTo(W * 0.82, H * 0.6, W, H * 0.48);
+  g.lineTo(W, H);
+  g.lineTo(0, H);
+  g.closePath();
+  g.fill();
+
+  // Gentle curving storybook river across lower meadow
+  g.save();
+  g.lineCap = 'round';
+  g.beginPath();
+  g.moveTo(-40 * dpr, H * 0.78);
+  g.bezierCurveTo(W * 0.3, H * 0.66, W * 0.62, H * 0.88, W + 40 * dpr, H * 0.72);
+  g.strokeStyle = '#CFC3AE';
+  g.lineWidth = 44 * dpr;
+  g.stroke();
+  g.strokeStyle = '#4F879B';
+  g.lineWidth = 34 * dpr;
+  g.stroke();
+  g.strokeStyle = 'rgba(154,202,212,0.7)';
+  g.lineWidth = 16 * dpr;
+  g.stroke();
+  g.restore();
+
+  // Little sunlit town cottages along the ridge
+  const rng = mulberry32(4042);
+  const roofs = ['#C96B4F', '#D99E46', '#6F8B9C', '#B8725A', '#7E9970'];
+  const walls = ['#F3E8D3', '#E8DAC2', '#EFE2CC', '#F6EFE1'];
+  const count = Math.max(8, Math.min(18, Math.round(W / (90 * dpr))));
+  for (let i = 0; i < count; i++) {
+    const bx = ((i + 0.5) / count) * W + (rng() - 0.5) * 26 * dpr;
+    const by = H * (0.47 + Math.sin((i / count) * Math.PI) * 0.04) + (rng() - 0.5) * 14 * dpr;
+    const bw = (28 + rng() * 24) * dpr;
+    const bh = (22 + rng() * 26) * dpr;
+    g.fillStyle = walls[(rng() * walls.length) | 0];
+    g.strokeStyle = INK;
+    g.lineWidth = 1.6 * dpr;
+    g.fillRect(bx - bw / 2, by - bh, bw, bh);
+    g.strokeRect(bx - bw / 2, by - bh, bw, bh);
+    g.fillStyle = roofs[(rng() * roofs.length) | 0];
+    g.beginPath();
+    g.moveTo(bx - bw * 0.58, by - bh);
+    g.lineTo(bx, by - bh - bw * 0.42);
+    g.lineTo(bx + bw * 0.58, by - bh);
+    g.closePath();
+    g.fill();
+    g.stroke();
+  }
+
+  // Soft warm paper vignette so title & shop cards pop cleanly
+  const vig = g.createRadialGradient(W * 0.5, H * 0.48, Math.min(W, H) * 0.18, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
+  vig.addColorStop(0, 'rgba(255, 250, 238, 0.14)');
+  vig.addColorStop(1, 'rgba(42, 36, 31, 0.24)');
+  g.fillStyle = vig;
+  g.fillRect(0, 0, W, H);
   return c;
 }

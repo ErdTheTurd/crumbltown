@@ -34,6 +34,23 @@ export function normalize(x, y) {
   return { x: x / len, y: y / len };
 }
 
+/**
+ * Shared camera zoom mapping.
+ * Holds zoom steady during opening growth (r 24→32) so the player unmistakably sees
+ * their hole swell on screen, then widens ~2.2× as cars, houses, and towers come into play.
+ */
+export function zoomFor(radius, score, viewW, viewH) {
+  const base = Math.max(1.4, Math.min(1.95, Math.min(viewW, viewH * 1.3) / 640));
+  const tR = clamp((radius - 32) / 56, 0, 1);
+  const tS = clamp((score - 3200) / 22800, 0, 1);
+  const t = Math.max(tR, tS);
+  const eased = t * t * (3 - 2 * t);
+  let z = base * (1 - eased * (1 - 1 / 2.2));
+  const cap = (Math.min(viewW, viewH) * 0.5) / Math.max(radius * 1.85, 1);
+  z = Math.min(z, cap);
+  return Math.max(base / 2.25, z);
+}
+
 /** Imperfect polyline for hand-drawn strokes (mutates out array of {x,y}). */
 export function organicEllipse(cx, cy, rx, ry, segs, wobble, rng, out) {
   out.length = 0;

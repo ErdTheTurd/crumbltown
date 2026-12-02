@@ -25,6 +25,10 @@
           <div id="timer" class="hud-timer">2:00</div>
           <div id="score" class="hud-score">0</div>
         </div>
+        <div id="team-scores" class="team-scores hidden" aria-live="polite">
+          <span class="ts-pill ts-red">Red <strong id="team-red-score">0</strong></span>
+          <span class="ts-pill ts-blue">Blue <strong id="team-blue-score">0</strong></span>
+        </div>
         <div id="finish-callout" class="finish-callout hidden" aria-live="polite"></div>
         <div id="powerups" class="powerups" aria-live="off"></div>
         <div id="pickup-toast" class="pickup-toast hidden" aria-live="polite"></div>
@@ -120,10 +124,48 @@
             spellcheck="false"
             placeholder="Wanderer"
           />
+          <div class="mode-picker" role="group" aria-label="Play mode">
+            <div class="mode-seg" role="radiogroup" aria-label="Offline or Online">
+              <button id="mode-offline" class="seg-btn active" type="button" aria-pressed="true">Offline</button>
+              <button id="mode-online" class="seg-btn" type="button" aria-pressed="false">Online</button>
+            </div>
+            <div id="online-submodes" class="mode-sub hidden" role="radiogroup" aria-label="Online match type">
+              <button id="sub-quick" class="sub-btn active" type="button" aria-pressed="true">Quick Play</button>
+              <button id="sub-teams" class="sub-btn" type="button" aria-pressed="false">Red / Blue Teams</button>
+            </div>
+            <p id="mode-desc" class="mode-desc">Solo against bots · no network</p>
+            <p id="online-notice" class="online-notice hidden" role="status"></p>
+          </div>
+          <div id="title-boosts" class="boost-bar" aria-label="Next-round boosts"></div>
           <button id="btn-play" class="btn primary" type="button">Play</button>
           <button id="btn-shop" class="btn ghost" type="button">Shop</button>
           <p id="title-wallet" class="wallet-line"></p>
           <p class="hint">Mouse follows your cursor · Touch: drag to steer · ~2 min rounds</p>
+        </div>
+      </div>
+
+      <div id="lobby-screen" class="screen hidden" aria-live="polite">
+        <div class="screen-card lobby-card">
+          <div class="lobby-head">
+            <h2 id="lobby-title" class="lobby-title">Online Lobby</h2>
+            <span id="lobby-room" class="lobby-room">Room #1</span>
+          </div>
+          <p id="lobby-status" class="lobby-status">Starting in 60s · bots fill empty seats</p>
+          <div id="lobby-roster" class="lobby-roster"></div>
+          <div class="lobby-actions">
+            <button id="btn-lobby-start" class="btn primary" type="button">Start now</button>
+            <button id="btn-lobby-leave" class="btn ghost" type="button">Leave</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="loading-screen" class="screen hidden" aria-live="polite">
+        <div class="screen-card loading-card">
+          <h2 class="loading-title">Crumbltown</h2>
+          <p id="loading-label" class="loading-label">Preparing the town…</p>
+          <div class="loading-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="loading-bar" class="loading-bar"></div>
+          </div>
         </div>
       </div>
 
@@ -141,6 +183,7 @@
             <p id="coin-wallet" class="coin-wallet"></p>
           </div>
           <ol id="results-board" class="results-board"></ol>
+          <div id="results-boosts" class="boost-bar" aria-label="Next-round boosts"></div>
           <button id="btn-again" class="btn primary" type="button">Play again</button>
           <button id="btn-results-shop" class="btn ghost" type="button">Shop</button>
           <button id="btn-menu" class="btn ghost" type="button">Title</button>
@@ -164,8 +207,12 @@
             <div class="shop-detail">
               <h3 id="shop-name" class="shop-name"></h3>
               <p id="shop-tier" class="shop-tier"></p>
+              <p id="shop-meta" class="shop-meta hidden"></p>
               <p id="shop-blurb" class="shop-blurb"></p>
-              <button id="shop-action" class="btn primary" type="button">Equip</button>
+              <div class="shop-actions">
+                <button id="shop-action" class="btn primary" type="button">Equip</button>
+                <button id="shop-action-secondary" class="btn ghost hidden" type="button">Arm</button>
+              </div>
               <p id="shop-note" class="shop-note" aria-live="polite"></p>
             </div>
           </div>

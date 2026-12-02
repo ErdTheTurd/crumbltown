@@ -24,7 +24,7 @@ export class Input {
     this._onTouchMove = this._onTouchMove.bind(this);
     this._onTouchEnd = this._onTouchEnd.bind(this);
 
-    canvas.addEventListener('mousemove', this._onMove);
+    window.addEventListener('mousemove', this._onMove);
     canvas.addEventListener('mousedown', this._onDown);
     window.addEventListener('mouseup', this._onUp);
     canvas.addEventListener('touchstart', this._onTouchStart, { passive: false });
@@ -35,7 +35,7 @@ export class Input {
 
   destroy() {
     const c = this.canvas;
-    c.removeEventListener('mousemove', this._onMove);
+    window.removeEventListener('mousemove', this._onMove);
     c.removeEventListener('mousedown', this._onDown);
     window.removeEventListener('mouseup', this._onUp);
     c.removeEventListener('touchstart', this._onTouchStart);
@@ -102,13 +102,13 @@ export class Input {
   _onTouchEnd(e) {
     if (e.touches.length === 0) {
       this.touchActive = false;
-      this.hasPointer = false;
+      if (this.mode === 'touch') this.hasPointer = false;
     }
   }
 
   /**
    * @param {import('../entities/Hole.js').Hole} hole
-   * @param {{screenToWorld:(sx:number,sy:number)=>{x:number,y:number}}} camera
+   * @param {{screenToWorld:(sx:number,sy:number)=>{x:number,y:number},viewW:number,viewH:number,vz:number}} camera
    */
   applyToHole(hole, camera) {
     if (!hole || !hole.alive) return;
@@ -122,8 +122,26 @@ export class Input {
       return;
     }
 
-    const world = camera.screenToWorld(this.pointerX, this.pointerY);
-    hole.setTarget(world.x, world.y);
+    const px = Math.max(0, Math.min(camera.viewW || 1, this.pointerX));
+    const py = Math.max(0, Math.min(camera.viewH || 1, this.pointerY));
+    const world = camera.screenToWorld(px, py);
+    if (Number.isFinite(world.x) && Number.isFinite(world.y)) {
+      hole.setTarget(world.x, world.y);
+    }
+  }
+
+  getSteer(camera) {
+    const active =
+      (this.mode === 'touch' && this.touchActive) ||
+      (this.mode === 'mouse' && this.hasPointer);
+    if (!active || !camera) return { hasTarget: false, tx: 0, ty: 0, dx: 0, dy: 0 };
+    const px = Math.max(0, Math.min(camera.viewW || 1, this.pointerX));
+    const py = Math.max(0, Math.min(camera.viewH || 1, this.pointerY));
+    const w = camera.screenToWorld(px, py);
+    if (!Number.isFinite(w.x) || !Number.isFinite(w.y)) {
+      return { hasTarget: false, tx: 0, ty: 0, dx: 0, dy: 0 };
+    }
+    return { hasTarget: true, tx: w.x, ty: w.y, dx: 0, dy: 0 };
   }
 
   /** Soft fingertip marker — not a virtual stick (steering is absolute). */

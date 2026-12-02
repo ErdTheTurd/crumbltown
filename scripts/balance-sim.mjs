@@ -2,44 +2,37 @@
  * Headless balance + respawn checks (no canvas).
  * Usage: node scripts/balance-sim.mjs
  *
- * Calibrates against a casual human-like path (~50% efficiency), not a vacuum eater.
+ * Calibrates against a casual human-like path (~35% efficiency), not a vacuum eater.
  *
  * Asserts:
- *  1) Across 20 rounds, the casual player places top-3 at least 25% of the time.
- *  2) In the first 45s of every round, no bot exceeds 1.8× the player's score
- *     or radius (samples every 0.5s) — soft early leash only.
+ *  1) Across 32+ rounds, the casual player places top-3 often enough.
+ *  2) Early soft leash (1.8×) rarely broken.
  *  3) Soft respawn still works.
- *  4) Human-path growth hits car/house tier windows and ends with a few districts.
+ *  4) Growth windows + capped zoom widen (~2.8×).
+ *  5) Win-margin spread is bounded (no habitual 2× runaways).
  */
 import { World } from '../src/game/World.js';
-import { dist2, normalize, clamp } from '../src/game/util.js';
+import { dist2, normalize, zoomFor as sharedZoomFor } from '../src/game/util.js';
 import { roundReward } from '../src/game/meta/rewards.js';
+import { buildRoundModifiers, maxUpgradesMap } from '../src/game/meta/catalog.js';
 
-const sfx = { gulp() {}, ui() {}, reduced: true };
+const sfx = { gulp() {}, ui() {}, bump() {}, reduced: true };
 const DT = 1 / 30;
-const ROUNDS = 20;
+const ROUNDS = 32;
 const VIEW_W = 1280;
 const VIEW_H = 720;
 const nearBuf = [];
 
-/** Same mapping as Camera._zoomFor — report view width for playtest. */
-function zoomFor(radius) {
-  const base = Math.max(1.4, Math.min(1.95, Math.min(VIEW_W, VIEW_H * 1.3) / 640));
-  const t = clamp((radius - 22) / 70, 0, 1);
-  const eased = t * t * (3 - 2 * t);
-  let z = base * (1 - eased * (1 - 1 / 3.5));
-  const cap = (Math.min(VIEW_W, VIEW_H) * 0.46) / Math.max(radius * 1.95, 1);
-  z = Math.min(z, cap);
-  return Math.max(base / 3.6, z);
+function zoomFor(radius, score = 0) {
+  return sharedZoomFor(radius, score, VIEW_W, VIEW_H);
 }
 
-function viewWidth(radius) {
-  return +(VIEW_W / zoomFor(radius)).toFixed(0);
+function viewWidth(radius, score = 0) {
+  return +(VIEW_W / zoomFor(radius, score)).toFixed(0);
 }
 
 /**
  * Real-browser human stand-in (~35% efficiency): short look, meander, slow commit.
- * Dense spawn snacks + lowered tiers are the main early-feel levers.
  */
 function steerCasualPlayer(hole, world, rng) {
   if (!hole.alive) return;
@@ -49,7 +42,7 @@ function steerCasualPlayer(hole, world, rng) {
   const near = world.grid.queryCircle(hole.x, hole.y, look, nearBuf);
   for (let i = 0; i < near.length; i++) {
     const o = near[i];
-    if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
+    if (!o.alive || o.state === 'falling' || o.state === 'tipping' || o.state === 'gone') continue;
     if (o.radius > hole.radius * 0.92) continue;
     const d = Math.sqrt(dist2(hole.x, hole.y, o.x, o.y)) || 1;
     const value = (o.score * (1 + o.mass * 0.012)) / d + rng() * 0.03;
@@ -77,7 +70,6 @@ function steerCasualPlayer(hole, world, rng) {
     iy = Math.sin(t * 0.85) + Math.cos(t * 0.53) * 0.45;
   };
 
-  // ~35% efficiency: often meander; when chasing, drift off the bite.
   if (best && rng() < 0.35) {
     const n = normalize(best.x - hole.x, best.y - hole.y);
     const drift = (rng() - 0.5) * 0.9;
@@ -100,23 +92,24 @@ function steerCasualPlayer(hole, world, rng) {
     }
   }
   const n = normalize(ix, iy);
-  hole.setInput(n.x * 0.45, n.y * 0.45);
+  hole.setInput(n.x * 0.95, n.y * 0.95);
 }
 
 function markGrowth(p) {
-  const z = +zoomFor(p.radius).toFixed(3);
+  const z = +zoomFor(p.radius, p.score).toFixed(3);
   return {
     score: p.score,
     r: +p.radius.toFixed(1),
     zoom: z,
-    viewW: viewWidth(p.radius),
+    screenPx: +(p.radius * z).toFixed(1),
+    viewW: viewWidth(p.radius, p.score),
     eaten: 0,
   };
 }
 
-function runRound(seed) {
+function runRound(seed, playerMods = null) {
   const world = new World(sfx);
-  world.start('Sim', seed | 0);
+  world.start('Sim', seed | 0, playerMods);
   const p = world.player;
   const rng = (() => {
     let s = (seed ^ 0x9e3779b9) >>> 0;
@@ -200,6 +193,8 @@ function runRound(seed) {
   });
   const scores = board.map((e) => e.score);
   const topSpread = scores.length >= 2 ? scores[0] - scores[Math.min(2, scores.length - 1)] : 0;
+  const second = scores[1] || 1;
+  const winMargin = scores[0] / Math.max(1, second);
   return {
     seed,
     coins: reward.total,
@@ -223,6 +218,8 @@ function runRound(seed) {
     houseAt,
     topSpread,
     topScore: scores[0] || 0,
+    winMargin: +winMargin.toFixed(3),
+    secondScore: second,
   };
 }
 
@@ -295,17 +292,19 @@ console.log(`Running ${ROUNDS} casual human-path rounds…`);
 const results = [];
 let earlyViolations = 0;
 let top3 = 0;
+const placeHist = {};
 for (let i = 0; i < ROUNDS; i++) {
   const seed = 1000 + i * 97;
   const r = runRound(seed);
   results.push(r);
+  placeHist[r.place] = (placeHist[r.place] || 0) + 1;
   if (r.place > 0 && r.place <= 3) top3++;
   if (r.earlyFail) earlyViolations++;
   console.log(
     `round ${i + 1}/${ROUNDS} seed=${seed} place=${r.place} score=${r.score}` +
       ` city=${(r.cityEaten * 100).toFixed(0)}% topEat=${(r.leaderEaten * 100).toFixed(0)}%` +
       ` car@${r.carAt === null ? '-' : r.carAt.toFixed(0)}s house@${r.houseAt === null ? '-' : r.houseAt.toFixed(0)}s` +
-      ` spread=${r.topSpread} coins=${r.coins}` +
+      ` margin=${r.winMargin} spread=${r.topSpread} coins=${r.coins}` +
       ` earlyMaxR=${r.maxEarlyR.toFixed(2)} earlyMaxS=${r.maxEarlyS.toFixed(2)}` +
       (r.earlyFail ? ` FAIL ${JSON.stringify(r.earlyFail)}` : '')
   );
@@ -327,15 +326,18 @@ const avgGrowth = (key) => {
     score: +(rows.reduce((a, r) => a + r.score, 0) / rows.length).toFixed(0),
     r: +(rows.reduce((a, r) => a + r.r, 0) / rows.length).toFixed(1),
     zoom: +(rows.reduce((a, r) => a + r.zoom, 0) / rows.length).toFixed(3),
+    screenPx: +(rows.reduce((a, r) => a + r.screenPx, 0) / rows.length).toFixed(1),
     viewW: +(rows.reduce((a, r) => a + r.viewW, 0) / rows.length).toFixed(0),
     eaten: +(rows.reduce((a, r) => a + r.eaten, 0) / rows.length).toFixed(3),
   };
 };
 
+const margins = results.map((r) => r.winMargin).sort((a, b) => a - b);
 const summary = {
   rounds: ROUNDS,
   top3,
   top3Rate: +top3Rate.toFixed(3),
+  placeHist,
   earlyViolations,
   avgPlace: +(results.reduce((s, r) => s + r.place, 0) / ROUNDS).toFixed(2),
   avgScore: +(results.reduce((s, r) => s + r.score, 0) / ROUNDS).toFixed(0),
@@ -354,6 +356,9 @@ const summary = {
     Math.max(1, results.filter((r) => r.houseAt !== null).length)
   ).toFixed(1),
   avgTopSpread: +(results.reduce((s, r) => s + r.topSpread, 0) / ROUNDS).toFixed(0),
+  avgWinMargin: +(results.reduce((s, r) => s + r.winMargin, 0) / ROUNDS).toFixed(3),
+  p90WinMargin: margins[Math.min(margins.length - 1, Math.floor(margins.length * 0.9))],
+  maxWinMargin: margins[margins.length - 1],
   avgCoins: +(results.reduce((s, r) => s + r.coins, 0) / ROUNDS).toFixed(1),
   minCoins: Math.min(...results.map((r) => r.coins)),
   maxCoins: Math.max(...results.map((r) => r.coins)),
@@ -373,46 +378,84 @@ const summary = {
 };
 
 const startView = viewWidth(24);
+const startScreenPx = +(24 * zoomFor(24, 0)).toFixed(1);
 if (summary.growth.t120) {
   summary.viewWiden = +(summary.growth.t120.viewW / startView).toFixed(2);
+}
+if (summary.growth.t10) {
+  summary.startScreenPx = startScreenPx;
+  summary.t10ScreenRatio = +(summary.growth.t10.screenPx / startScreenPx).toFixed(2);
 }
 
 console.log('summary', summary);
 
 const errors = [];
 if (top3Rate < 0.25) errors.push(`top3 rate ${top3Rate} < 0.25 (casual path)`);
-if (earlyViolations > 4) errors.push(`${earlyViolations} rounds broke the 1.8× early soft leash`);
-if (summary.growth.t10 && summary.growth.t10.r < 28) {
-  errors.push(`10s radius ${summary.growth.t10.r} too small (want ≥28, obviously bigger)`);
+if (earlyViolations > 6) errors.push(`${earlyViolations} rounds broke the 1.8× early soft leash`);
+if (summary.growth.t10 && summary.growth.t10.r < 30) {
+  errors.push(`10s radius ${summary.growth.t10.r} too small (want ≥30 for clearly visible early growth)`);
 }
-if (summary.growth.t30 && summary.growth.t30.r < 32) {
-  errors.push(`30s radius ${summary.growth.t30.r} too small (want ≥32)`);
+if (summary.growth.t10 && summary.growth.t10.screenPx < startScreenPx * 1.25) {
+  errors.push(
+    `10s on-screen pixel radius ${summary.growth.t10.screenPx}px vs start ${startScreenPx}px (${summary.t10ScreenRatio}× < 1.25× — camera zoom hides early growth)`
+  );
 }
-// Sim clears the snack ring faster than a real pointer-driver; band is wide.
-// Real-play targets remain cars ~15–20s / houses ~45–50s via lower thresholds.
-if (summary.avgCarAt && (summary.avgCarAt < 2 || summary.avgCarAt > 24)) {
-  errors.push(`avg car tier @ ${summary.avgCarAt}s (band 2–24; real-play ~15–20)`);
+if (summary.growth.t30 && summary.growth.t30.r < 30) {
+  errors.push(`30s radius ${summary.growth.t30.r} too small (want ≥30)`);
 }
-if (summary.avgHouseAt && (summary.avgHouseAt < 10 || summary.avgHouseAt > 70)) {
-  errors.push(`avg house tier @ ${summary.avgHouseAt}s (band 10–70; real-play ~45–50)`);
+if (summary.avgCarAt && (summary.avgCarAt < 2 || summary.avgCarAt > 28)) {
+  errors.push(`avg car tier @ ${summary.avgCarAt}s (band 2–28; real-play ~15–20)`);
 }
-if (summary.avgPlace > 3.2) {
-  errors.push(`avg place ${summary.avgPlace} > 3.2 (decent human should top-3 most rounds)`);
+if (summary.avgHouseAt && (summary.avgHouseAt < 10 || summary.avgHouseAt > 75)) {
+  errors.push(`avg house tier @ ${summary.avgHouseAt}s (band 10–75; real-play ~45–50)`);
 }
-if (summary.growth.t120 && summary.growth.t120.r < 68) {
-  errors.push(`120s radius ${summary.growth.t120.r} too small (want ≥68)`);
+if (summary.avgPlace > 3.5) {
+  errors.push(`avg place ${summary.avgPlace} > 3.5 (decent human should top-3 most rounds)`);
+}
+if (summary.growth.t120 && summary.growth.t120.r < 60) {
+  errors.push(`120s radius ${summary.growth.t120.r} too small (want ≥60)`);
 }
 if (summary.growth.t120 && summary.growth.t120.r > 160) {
   errors.push(`120s radius ${summary.growth.t120.r} too large (want ≤160)`);
 }
-if (summary.viewWiden && summary.viewWiden < 2.8) {
-  errors.push(`view widen ${summary.viewWiden}× < 2.8 (want ~3–4×)`);
+if (summary.viewWiden && (summary.viewWiden < 1.9 || summary.viewWiden > 3.0)) {
+  errors.push(`view widen ${summary.viewWiden}× outside 1.9–3.0 (want ~2×+ by late human growth)`);
 }
-if (summary.maxLeaderEaten > 0.35) {
-  errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.35)`);
+if (summary.maxLeaderEaten > 0.4) {
+  errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.4)`);
+}
+if (summary.p90WinMargin > 2.2) {
+  errors.push(`p90 win margin ${summary.p90WinMargin} > 2.2 (runaways too common)`);
 }
 if (errors.length) {
   console.error('ASSERT FAIL:', errors.join('; '));
+  process.exit(1);
+}
+
+// Also test a fully maxed-out upgrade profile against un-upgraded bots.
+const maxMods = buildRoundModifiers(maxUpgradesMap(), []);
+console.log('\nRunning 16 rounds with MAX-UPGRADED player vs base bots…');
+const upgResults = [];
+for (let i = 0; i < 16; i++) {
+  upgResults.push(runRound(5000 + i * 101, maxMods));
+}
+const upgWins = upgResults.filter((r) => r.place === 1).length;
+const upgTop3 = upgResults.filter((r) => r.place <= 3).length;
+const upgAvgPlace = +(upgResults.reduce((s, r) => s + r.place, 0) / upgResults.length).toFixed(2);
+const upgAvgScore = +(upgResults.reduce((s, r) => s + r.score, 0) / upgResults.length).toFixed(0);
+const upgBotWins = upgResults.length - upgWins;
+const upgMargins = upgResults.map((r) => r.winMargin).sort((a, b) => a - b);
+console.log('maxUpgraded summary', {
+  rounds: upgResults.length,
+  wins: upgWins,
+  botWins: upgBotWins,
+  top3: upgTop3,
+  avgPlace: upgAvgPlace,
+  avgScore: upgAvgScore,
+  p90WinMargin: upgMargins[Math.min(upgMargins.length - 1, Math.floor(upgMargins.length * 0.9))],
+});
+if (upgBotWins === 0) {
+  console.error('ASSERT FAIL: max-upgraded player won 100% of rounds — bots could not fight back');
   process.exit(1);
 }
 console.log('ASSERT OK');

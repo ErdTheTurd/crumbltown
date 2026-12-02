@@ -22,7 +22,15 @@ export function appetiteCoins(score) {
   return Math.min(REWARD.appetiteCap, Math.floor(Math.log2(s / 1200) * 2.4));
 }
 
-export function roundReward({ score, place, swallows = 0, gold = 0, dailyWin = false }) {
+export function roundReward({
+  score,
+  place,
+  swallows = 0,
+  gold = 0,
+  dailyWin = false,
+  coinBonusPct = 0,
+  doubleCoins = false,
+}) {
   const safeScore = Math.max(0, Math.floor(score || 0));
   const safeSwallows = Math.max(0, Math.floor(swallows || 0));
   const safeGold = Math.max(0, Math.floor(gold || 0));
@@ -57,8 +65,28 @@ export function roundReward({ score, place, swallows = 0, gold = 0, dailyWin = f
   if (dailyWin) {
     lines.push({ id: 'daily', label: 'Daily first win', detail: 'bonus', value: REWARD.dailyWin });
   }
-  const total = lines.reduce((sum, line) => sum + line.value, 0);
-  return { lines, total };
+  let subtotal = lines.reduce((sum, line) => sum + line.value, 0);
+  const pct = Math.max(0, Number(coinBonusPct) || 0);
+  if (pct > 0 && subtotal > 0) {
+    const extra = Math.max(1, Math.round(subtotal * pct));
+    lines.push({
+      id: 'upgrade-coins',
+      label: 'Coin bonus upgrade',
+      detail: `+${Math.round(pct * 100)}%`,
+      value: extra,
+    });
+    subtotal += extra;
+  }
+  if (doubleCoins && subtotal > 0) {
+    lines.push({
+      id: 'boost-double',
+      label: 'Double coins boost',
+      detail: '2×',
+      value: subtotal,
+    });
+    subtotal *= 2;
+  }
+  return { lines, total: subtotal };
 }
 
 /** Local calendar day, e.g. 2026-12-02. */

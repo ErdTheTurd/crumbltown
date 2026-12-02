@@ -24,7 +24,7 @@ export const BOT_PROFILES = [
  * cautious bots flee bigger ones from farther out.
  */
 export function updateBot(hole, world, dt, rng) {
-  if (!hole.alive || hole.isPlayer) return;
+  if (!hole.alive || hole.isHuman) return;
 
   hole._aiTimer -= dt;
   const type = hole.botType || 'farmer';
@@ -36,10 +36,16 @@ export function updateBot(hole, world, dt, rng) {
   let huntY = 0;
   let huntW = 0;
   const holes = world.holes;
+  let leadScore = 0;
+  for (let i = 0; i < holes.length; i++) {
+    if (holes[i].alive && holes[i].score > leadScore) leadScore = holes[i].score;
+  }
+  const playerScore = world.player ? world.player.score : 0;
 
   for (let i = 0; i < holes.length; i++) {
     const other = holes[i];
     if (!other.alive || other === hole) continue;
+    if (hole.team >= 0 && other.team === hole.team) continue;
     const spawnProtected = other._protectUntil > world.time;
     const d2 = dist2(hole.x, hole.y, other.x, other.y);
 
@@ -58,17 +64,41 @@ export function updateBot(hole, world, dt, rng) {
       fleeW += w;
     }
 
-    // Hunt — only hunters, and they commit hard. Skip spawn-protected players.
+    // Hunt — hunters commit hard; others lightly pressure a runaway score leader (bot or human).
     if (spawnProtected && other.isPlayer) continue;
-    if (type === 'hunter' && other.radius < hole.radius * 0.92) {
-      const huntRange = 720 + hole.radius * 5;
+    const runawayLeader =
+      other.score >= leadScore * 0.92 &&
+      other.score >= hole.score * 1.25 &&
+      other.radius < hole.radius * 1.05;
+    const canHunt =
+      type === 'hunter'
+        ? other.radius < hole.radius * 0.92
+        : (world.time >= 45 && runawayLeader) ||
+          (world.time >= 55 &&
+            other.score >= leadScore * 0.92 &&
+            other.score >= hole.score * 0.95 &&
+            other.radius < hole.radius * 1.02);
+    if (canHunt) {
+      const huntRange = (type === 'hunter' ? 720 : 480) + hole.radius * 5;
       if (d2 < huntRange * huntRange) {
         const d = Math.sqrt(d2) || 1;
         const sizeBonus = hole.radius / Math.max(other.radius, 8);
-        let w = (1.8 + sizeBonus * 0.6) * (1 - d / huntRange);
-        // Prefer snacks/other bots over the player, especially early.
-        if (other.isPlayer) w *= world.time < 45 ? 0.05 : 0.35;
-        else if (world.time < 45) w *= 1.15;
+        let w = (type === 'hunter' ? 1.8 : 0.85) + sizeBonus * 0.45;
+        w *= 1 - d / huntRange;
+        // Prefer snacks/other bots over the player early; runaway leaders get real pressure.
+        if (other.isPlayer) {
+          const leadRatio = other.score / Math.max(hole.score, 1);
+          if (world.time < 40) w *= 0.06;
+          else if (world.time < 60) w *= leadRatio > 1.4 ? 0.5 : 0.18;
+          else if (world.time < 90) w *= leadRatio > 1.3 ? 0.8 : 0.5;
+          else w *= leadRatio > 1.2 ? 0.95 : 0.7;
+        } else if (world.time < 45) {
+          w *= type === 'hunter' ? 1.15 : 0.4;
+        }
+        // Extra pull toward the current score leader (visible pressure, not score clawback).
+        if (world.time >= 50 && other.score >= leadScore) {
+          w *= type === 'hunter' ? 1.4 : 1.2;
+        }
         huntX += ((other.x - hole.x) / d) * w;
         huntY += ((other.y - hole.y) / d) * w;
         huntW += w;
@@ -110,9 +140,12 @@ export function updateBot(hole, world, dt, rng) {
   let ix = tx;
   let iy = ty;
 
-  // Hunters: when prey is in range, almost ignore snacks (muted early).
-  if (type === 'hunter' && huntW > 0.12 && world.time >= 40) {
-    const blend = Math.min(0.9, 0.5 + huntW * 0.25);
+  // Hunters (and mid/late leader pressure): when prey is in range, bias off snacks.
+  if (huntW > 0.12 && world.time >= 40) {
+    const blend =
+      type === 'hunter'
+        ? Math.min(0.9, 0.52 + huntW * 0.26)
+        : Math.min(0.62, 0.25 + huntW * 0.22);
     ix = ix * (1 - blend) + (huntX / huntW) * blend;
     iy = iy * (1 - blend) + (huntY / huntW) * blend;
   }
@@ -135,23 +168,22 @@ export function updateBot(hole, world, dt, rng) {
   const n = normalize(ix, iy);
   let commit =
     type === 'hunter' && huntW > 0.15
-      ? 0.84
+      ? 0.74
       : type === 'farmer'
-        ? 0.68
+        ? 0.63
         : type === 'cautious'
-          ? 0.58
-          : 0.64;
-  // Early: sleepy + occasional full pause so a decent human can take top 3.
-  if (world.time < 50) {
-    commit *= type === 'hunter' ? 0.45 : 0.34;
-    if (rng() < 0.18) commit *= 0.15;
-  } else if (world.time < 80) {
-    commit *= 0.78;
+          ? 0.59
+          : 0.61;
+  // Slightly softer in the opening 40s so a human can ramp into cars; steady hustle after.
+  if (world.time < 40) {
+    commit *= type === 'hunter' ? 0.8 : 0.74;
+  } else if (world.time < 75) {
+    commit *= 0.84;
   }
   // No late rubber-band clawback — only a mild ease if wildly ahead mid-round.
   const player = world.player;
-  if (player && player.score > 0 && world.time < 85 && hole.score > player.score * 1.55) {
-    commit *= 0.82;
+  if (player && player.score > 0 && world.time < 80 && hole.score > player.score * 1.55) {
+    commit *= 0.84;
   }
   hole.setInput(n.x * commit, n.y * commit);
 }
@@ -172,7 +204,7 @@ function pickTarget(hole, world, type, rng) {
   if (!preferWander) {
     for (let s = (rng() * stride) | 0; s < n; s += stride) {
       const o = near[s];
-      if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
+      if (!o.alive || o.state === 'falling' || o.state === 'tipping' || o.state === 'gone') continue;
       if (o.radius > reach * 0.92) continue;
       const d2 = dist2(hole.x, hole.y, o.x, o.y);
       const d = Math.sqrt(d2) || 1;
@@ -194,8 +226,8 @@ function pickTarget(hole, world, type, rng) {
   for (let i = 0; i < world.pickups.length; i++) {
     const p = world.pickups[i];
     const d = Math.hypot(p.x - hole.x, p.y - hole.y);
-    if (d > 420 + hole.radius) continue;
-    let value = (p.type === 'gold' ? 60 : 150) / Math.max(d, 1);
+    if (d > 300 + hole.radius) continue;
+    let value = (p.type === 'gold' ? 50 : 120) / Math.max(d, 1);
     if (type === 'hunter' && world.time >= 45) value *= 0.6;
     if (value > pickScore) {
       pickScore = value;

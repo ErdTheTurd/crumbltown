@@ -1,13 +1,16 @@
-import { clamp, normalize } from '../util.js';
+import { clamp } from '../util.js';
 import { WORLD } from '../palette.js';
 import { DEFAULT_COSMETICS } from '../meta/catalog.js';
 import { POWERUPS } from './powerups.js';
 
 let holeIds = 1;
 
-/** Soften after car tier (~35) so house tier (~63) still lands mid-round. */
-const GROW_KNEE = 40;
-const GROW_SPAN = 100;
+/** Soften after car tier (~35) so house tier (~55) lands well before 1 min. */
+const GROW_KNEE = 44;
+const GROW_SPAN = 104;
+
+/** Playable margin from world border — strictly inside camera TOWN0-CAM_EDGE_MARGIN (46). */
+export const HOLE_MIN_EDGE = 76;
 
 export function resetHoleIds() {
   holeIds = 1;
@@ -19,14 +22,18 @@ export class Hole {
     this.isHole = true;
     this.name = '';
     this.isPlayer = false;
+    this.isHuman = false;
+    this.sid = '';
+    /** -1 = FFA / solo; 0 = Red team; 1 = Blue team. */
+    this.team = -1;
     this.botType = null;
     this.colorIndex = 0;
     this.x = 0;
     this.y = 0;
     this.vx = 0;
     this.vy = 0;
-    this.radius = 22;
-    this.targetRadius = 22;
+    this.radius = 24;
+    this.targetRadius = 24;
     this.score = 0;
     this.alive = true;
     this.squash = 1;
@@ -37,6 +44,13 @@ export class Hole {
     this.hasTarget = false;
     this.targetX = 0;
     this.targetY = 0;
+    /** Bounded per-step nudge from sparse rim (world units/sec, frame-rate independent). */
+    this._nudgeX = 0;
+    this._nudgeY = 0;
+    /** Visual cue when bumping an unswallowable building. */
+    this._bumpT = 0;
+    this._bumpAng = 0;
+    this._tooBigAt = -9;
     this._cells = null;
     this._qStamp = 0;
     this._aiTimer = 0;
@@ -58,21 +72,26 @@ export class Hole {
     this._magnetUntil = 0;
     this._shieldUntil = 0;
     this._growUntil = 0;
+    /** Player-only upgrade/boost modifiers (null for bots). */
+    this.mods = null;
     /** Cosmetic item ids only (skin, puff, trail, tag). Never read by the sim. */
     this.cosmetics = DEFAULT_COSMETICS;
   }
 
   spawn(opts) {
-    this.id = holeIds++;
+    this.id = opts.id != null ? opts.id : holeIds++;
     this.name = opts.name;
     this.isPlayer = !!opts.isPlayer;
+    this.isHuman = opts.isHuman != null ? !!opts.isHuman : !!opts.isPlayer;
+    this.sid = opts.sid || '';
+    this.team = opts.team != null ? opts.team : -1;
     this.botType = opts.botType || null;
     this.colorIndex = opts.colorIndex | 0;
     this.x = opts.x;
     this.y = opts.y;
     this.vx = 0;
     this.vy = 0;
-    this.radius = opts.radius || 22;
+    this.radius = opts.radius || 24;
     this.targetRadius = this.radius;
     this.score = 0;
     this.alive = true;
@@ -83,6 +102,11 @@ export class Hole {
     this.hasTarget = false;
     this.targetX = this.x;
     this.targetY = this.y;
+    this._nudgeX = 0;
+    this._nudgeY = 0;
+    this._bumpT = 0;
+    this._bumpAng = 0;
+    this._tooBigAt = -9;
     this._aiTimer = 0;
     this._aiTx = this.x;
     this._aiTy = this.y;
@@ -101,16 +125,25 @@ export class Hole {
     this._magnetUntil = 0;
     this._shieldUntil = 0;
     this._growUntil = 0;
+    this.mods = opts.mods || null;
     this.cosmetics = DEFAULT_COSMETICS;
     return this;
   }
 
-  /** Directional input for bots (and legacy). Mag 0..1. */
+  /** Directional input for bots (and legacy). Preserves magnitude in 0..1; clamps > 1. */
   setInput(dx, dy) {
     this.hasTarget = false;
-    const n = normalize(dx, dy);
-    this.inputX = n.x;
-    this.inputY = n.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) {
+      this.inputX = 0;
+      this.inputY = 0;
+    } else if (len > 1) {
+      this.inputX = dx / len;
+      this.inputY = dy / len;
+    } else {
+      this.inputX = dx;
+      this.inputY = dy;
+    }
   }
 
   /** Player: go to this world point. */
@@ -127,53 +160,55 @@ export class Hole {
   }
 
   maxSpeed() {
-    let s = clamp(250 - this.radius * 0.45, 115, 250);
+    // Raised ~15% early so opening movement feels snappy; eases smoothly with growth.
+    let s = clamp(206 - this.radius * 0.52, 102, 206);
+    if (this.mods && this.mods.speedMult) s *= this.mods.speedMult;
     if (this._speedUntil > this._now) s *= POWERUPS.speed.mult;
     return s;
   }
 
   growFromMass(mass, scale = 1) {
     const s = scale < 0 ? 0 : scale;
-    // Calibrated to real-browser humans (prior sim was ~3–4× too fast vs playtest).
-    // Target: obviously bigger by 8s, cars ~15–20s, houses ~45–50s.
+    // Unmistakable early growth: every few swallows visibly swells the hole!
+    // Zero diminishing-return penalty on early props; gentle late taper so skyscrapers need real bites.
     const r = this.targetRadius;
-    const scoreMul = r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.12 : 0.9;
-    this.score += Math.round(mass * scoreMul * s);
-    // Thresholds carry most of the car/house timing; ease is a modest lift vs the
-    // overcorrection so dense spawn snacks feel rewarding without instant tiers.
-    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.15 : r < 85 ? 0.1 : 0.06;
+    const massNeed = r < 48 ? 0 : (r - 48) * 0.28;
+    const massFactor = massNeed <= 0 || mass >= massNeed ? 1 : 0.45 + 0.55 * (mass / massNeed);
+    const scoreMul =
+      r < 32 ? 3.2 : r < 46 ? 2.25 : r < 62 ? 1.55 : r < 84 ? 1.1 : r < 108 ? 0.85 : 0.6;
+    this.score += Math.round(mass * scoreMul * massFactor * s);
+    const ease =
+      r < 34 ? 0.36 : r < 46 ? 0.28 : r < 62 ? 0.23 : r < 82 ? 0.17 : r < 106 ? 0.13 : 0.09;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.32 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.42 * ease * massFactor * s) / (1 + k * k * 0.78);
     this.targetRadius += grow;
-    this.squash = Math.min(this.squash, 0.9);
-    this.squashT = 0.12;
+    // Outward gulp pulse so each swallow feels punchy and physical.
+    this.squash = Math.min(this.squash, 0.88);
+    this.squashT = 0.14;
   }
 
   updateMotion(dt) {
     if (!this.alive) return;
     const spd = this.maxSpeed();
-    const margin = Math.max(this.radius * 0.65, 48);
-    const minX = margin;
-    const maxX = WORLD.width - margin;
-    const minY = margin;
-    const maxY = WORLD.height - margin;
+    const minX = HOLE_MIN_EDGE;
+    const maxX = WORLD.width - HOLE_MIN_EDGE;
+    const minY = HOLE_MIN_EDGE;
+    const maxY = WORLD.height - HOLE_MIN_EDGE;
 
     let tvx = 0;
     let tvy = 0;
-    let blend = 24;
+    let blend = 16;
 
     if (this.hasTarget) {
-      // Use the raw cursor so inland intent isn't crushed by clamping the target
-      // onto the same wall the hole is already sitting on.
       const dx = this.targetX - this.x;
       const dy = this.targetY - this.y;
       const dist = Math.hypot(dx, dy);
       if (dist < 3) {
         tvx = 0;
         tvy = 0;
-        blend = 26;
+        blend = 18;
       } else {
-        const arrive = Math.max(28, this.radius * 0.9);
+        const arrive = Math.max(26, this.radius * 0.85);
         const desired = dist < arrive ? spd * (dist / arrive) : spd;
         tvx = (dx / dist) * desired;
         tvy = (dy / dist) * desired;
@@ -181,49 +216,60 @@ export class Hole {
     } else {
       tvx = this.inputX * spd;
       tvy = this.inputY * spd;
-      blend = 20;
+      blend = 14;
     }
 
-    const eps = 0.75;
+    // Apply bounded sparse-rim nudge only when it won't fight strong deliberate input.
+    tvx += this._nudgeX;
+    tvy += this._nudgeY;
+    const tlen = Math.hypot(tvx, tvy);
+    if (tlen > spd) {
+      tvx = (tvx / tlen) * spd;
+      tvy = (tvy / tlen) * spd;
+    }
+
+    const eps = 1.5;
     const atL = this.x <= minX + eps;
     const atR = this.x >= maxX - eps;
     const atT = this.y <= minY + eps;
     const atB = this.y >= maxY - eps;
-    const onWall = atL || atR || atT || atB;
 
-    // Slide at full tangential speed; leave the wall at full inland speed.
-    if (atL || atR) {
-      if ((atL && tvx < 0) || (atR && tvx > 0)) {
-        tvx = 0;
-        if (Math.abs(tvy) > 1) tvy = Math.sign(tvy) * spd;
-      } else if ((atL && tvx > 0) || (atR && tvx < 0)) {
-        // Leaving: snap to desired so the hole doesn't "stick".
-        blend = 60;
-        const len = Math.hypot(tvx, tvy) || 1;
-        tvx = (tvx / len) * spd;
-        tvy = (tvy / len) * spd;
-      }
+    // Clean, monotone wall handling:
+    // - Aiming into a wall zeros ONLY the outward axis and slides smoothly along the edge.
+    // - Aiming away from a wall responds immediately with zero residual wall-stick lag.
+    let instantLeave = false;
+    if (atL) {
+      if (tvx < 0) tvx = 0;
+      else if (tvx > 1) instantLeave = true;
+    } else if (atR) {
+      if (tvx > 0) tvx = 0;
+      else if (tvx < -1) instantLeave = true;
     }
-    if (atT || atB) {
-      if ((atT && tvy < 0) || (atB && tvy > 0)) {
-        tvy = 0;
-        if (Math.abs(tvx) > 1) tvx = Math.sign(tvx) * spd;
-      } else if ((atT && tvy > 0) || (atB && tvy < 0)) {
-        blend = 60;
-        const len = Math.hypot(tvx, tvy) || 1;
-        tvx = (tvx / len) * spd;
-        tvy = (tvy / len) * spd;
-      }
+    if (atT) {
+      if (tvy < 0) tvy = 0;
+      else if (tvy > 1) instantLeave = true;
+    } else if (atB) {
+      if (tvy > 0) tvy = 0;
+      else if (tvy < -1) instantLeave = true;
     }
 
-    const a = Math.min(1, blend * dt);
-    this.vx = this.vx * (1 - a) + tvx * a;
-    this.vy = this.vy * (1 - a) + tvy * a;
-    if (onWall && blend >= 60) {
-      // Instant leave — don't carry residual wall-parallel lag.
+    // When sliding parallel to an edge with outward component removed, preserve full slide speed.
+    if ((atL || atR) && tvx === 0 && Math.abs(tvy) > 1 && Math.abs(tvy) < spd) {
+      tvy = Math.sign(tvy) * spd;
+    }
+    if ((atT || atB) && tvy === 0 && Math.abs(tvx) > 1 && Math.abs(tvx) < spd) {
+      tvx = Math.sign(tvx) * spd;
+    }
+
+    if (instantLeave) {
       this.vx = tvx;
       this.vy = tvy;
+    } else {
+      const a = Math.min(1, blend * dt);
+      this.vx = this.vx * (1 - a) + tvx * a;
+      this.vy = this.vy * (1 - a) + tvy * a;
     }
+
     this.x += this.vx * dt;
     this.y += this.vy * dt;
 
@@ -243,7 +289,9 @@ export class Hole {
     }
 
     const dr = this.targetRadius - this.radius;
-    this.radius += dr * Math.min(1, 3.8 * dt);
+    this.radius += dr * Math.min(1, 6.2 * dt);
+
+    if (this._bumpT > 0) this._bumpT = Math.max(0, this._bumpT - dt);
 
     if (this.squashT > 0) {
       this.squashT -= dt;

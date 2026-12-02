@@ -1,8 +1,8 @@
 import { WORLD } from './palette.js';
-import { mulberry32, dist2, preferReducedMotion } from './util.js';
+import { mulberry32, dist2, preferReducedMotion, clamp } from './util.js';
 import { SpatialHash } from './SpatialHash.js';
 import { WorldObject, resetObjectIds } from './entities/WorldObject.js';
-import { Hole, resetHoleIds } from './entities/Hole.js';
+import { Hole, HOLE_MIN_EDGE, resetHoleIds } from './entities/Hole.js';
 import { ParticlePool } from './entities/Particles.js';
 import { KINDS } from './entities/kinds.js';
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
@@ -10,13 +10,16 @@ import { SessionStub } from './net/SessionStub.js';
 import { fxOf } from './meta/catalog.js';
 import { POWERUPS, BUFF_TYPES, GOLD } from './entities/powerups.js';
 
+export const SWALLOW_RATIO = 0.92;
+const SOLID_MIN_RADIUS = 34;
+const PICKUP_MIN_GAP = 240;
 const MAX_OBJECTS = 26000;
 const REFILL_CAP = 420;
 const REFILL_EVERY = 0.35;
-const PICKUP_EVERY = 4;
+const PICKUP_EVERY = 4.2;
 const PICKUP_MAX = 14;
 /** World-unit pull when a hole is near a pickup (gentle assist, not a vacuum). */
-const PICKUP_PULL = 150;
+const PICKUP_PULL = 145;
 const PICKUP_PULL_SPEED = 95;
 const REFILL_KINDS = [
   ['crumb', 6],
@@ -113,19 +116,40 @@ export class World {
     this.focus = null;
     this.initialCount = 0;
     this.consumedInitial = 0;
+    /** River / rail / avenue polylines painted by Ground (world units). */
+    this.features = { river: [], riverWidth: 175, bridges: [], rail: [], avenues: [] };
+    /** Soft HUD nudge toward denser city when the player is over sparse land. */
+    this.densityHint = null;
+    /** Player-only round modifiers (upgrades + armed boosts). Bots never read this. */
+    this.playerMods = null;
+    /** Online/team session state. */
+    this.online = false;
+    this.isClient = false;
+    this.mode = 'offline';
+    this.cityPrepared = false;
+    this.objectByIdMap = new Map();
+    this._netFallDelta = [];
+    this._netAllEaten = [];
   }
 
-  start(playerName, seed = (Math.random() * 1e9) | 0) {
+  /**
+   * Build the deterministic city for `seed` without spawning holes.
+   * Safe to call during an online lobby so sprite prewarm can finish before match start.
+   */
+  prepareCity(seed) {
     this.seed = seed;
     this.rng = mulberry32(seed);
     resetObjectIds();
     resetHoleIds();
     this.time = 0;
     this.timeLeft = this.roundSeconds;
-    this.running = true;
+    this.running = false;
     this.particles.clear();
     for (let i = 0; i < this.objects.length; i++) this.objectPool.push(this.objects[i]);
     this.objects.length = 0;
+    this.objectByIdMap.clear();
+    this._netFallDelta.length = 0;
+    this._netAllEaten.length = 0;
     this.falling.length = 0;
     this.wobbling.length = 0;
     this.holes.length = 0;
@@ -142,34 +166,131 @@ export class World {
     this._refillRnd = mulberry32(this.seed ^ 0x7f11);
     this.consumedInitial = 0;
     this.focus = null;
+    this.features = { river: [], riverWidth: 175, bridges: [], rail: [], avenues: [] };
+    this.densityHint = null;
+    this.player = null;
+    this.cityPrepared = true;
 
+    // Build corridors first so buildings/trees never spawn inside the wide river channel.
+    this._buildCorridors(mulberry32(this.seed ^ 0xc011));
     this._generate();
+    this._scatterRiverBoats(mulberry32(this.seed ^ 0xb0a7));
     this._edgeScatter(mulberry32(this.seed ^ 0xe06e));
     this._fillStreetFurniture(mulberry32(this.seed ^ 0xf1a7));
+    this._packFarmFringe(mulberry32(this.seed ^ 0xfa12));
     this.objects.sort((a, b) => a.key - b.key);
     let md = 0;
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
     this.maxHalfD = md;
-    this._spawnHoles(playerName);
+    return this;
+  }
+
+  /**
+   * Spawn holes / snacks / pickups on a city already built by prepareCity (or rebuild if needed).
+   */
+  finalizeRound(playerName, playerMods = null, netOpts = null) {
+    const seed = (netOpts && netOpts.seed) || this.seed || ((Math.random() * 1e9) | 0);
+    const needRebuild = !this.cityPrepared || this.seed !== seed || !this.objects.length;
+    if (needRebuild) this.prepareCity(seed);
+
+    this.online = !!(netOpts && netOpts.online);
+    this.isClient = !!(netOpts && netOpts.isClient);
+    this.mode = (netOpts && netOpts.mode) || 'offline';
+    this.playerMods = this.online ? null : playerMods || null;
+    this.time = 0;
+    this.timeLeft = this.roundSeconds;
+    this.running = true;
+    this.particles.clear();
+    this._netFallDelta.length = 0;
+    this._netAllEaten.length = 0;
+    this.falling.length = 0;
+    this.wobbling.length = 0;
+    this.holes.length = 0;
+    this.player = null;
+    this.pickups.length = 0;
+    this._pickupId = 1;
+    this._pickupT = 0;
+    this._refillT = REFILL_EVERY;
+    this._refilled = 0;
+    this.consumedInitial = 0;
+    this.focus = null;
+    this.densityHint = null;
+    this.rng = mulberry32(this.seed);
+
+    // Reset object ids are already assigned from prepareCity — keep them stable for net falls.
+    this._spawnHoles(playerName, netOpts);
     this._seedSpawnSnacks(mulberry32(this.seed ^ 0xb17));
     for (let i = 0; i < this.objects.length; i++) this.objects[i].initial = true;
     this.initialCount = this.objects.length;
     this._spawnStartPickups(mulberry32(this.seed ^ 0x9e3));
     if (this.player) this._prevPlayerScore = this.player.score;
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
+    this.cityPrepared = false; // consumed for this round
+    return this;
+  }
+
+  start(playerName, seed = (Math.random() * 1e9) | 0, playerMods = null, netOpts = null) {
+    this.prepareCity(seed);
+    this.finalizeRound(playerName, playerMods, netOpts);
   }
 
   /* ---------------------------------------------------------------- */
   /* City generation                                                   */
   /* ---------------------------------------------------------------- */
 
+  /** True if (x, y) lies inside the wide river channel (and NOT on a road bridge). */
+  _inRiver(x, y, pad = 0) {
+    const river = this.features && this.features.river;
+    if (!river || river.length < 2) return false;
+    const hw = (this.features.riverWidth || 175) * 0.5 + pad;
+    const hw2 = hw * hw;
+    let inChannel = false;
+    for (let i = 1; i < river.length; i++) {
+      const a = river[i - 1];
+      const b = river[i];
+      const abx = b.x - a.x;
+      const aby = b.y - a.y;
+      const ab2 = abx * abx + aby * aby || 1;
+      let t = ((x - a.x) * abx + (y - a.y) * aby) / ab2;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const cx = a.x + abx * t;
+      const cy = a.y + aby * t;
+      const dx = x - cx;
+      const dy = y - cy;
+      if (dx * dx + dy * dy <= hw2) {
+        inChannel = true;
+        break;
+      }
+    }
+    if (!inChannel) return false;
+    const bridges = this.features.bridges || [];
+    for (let i = 0; i < bridges.length; i++) {
+      const br = bridges[i];
+      const dx = x - br.x;
+      const dy = y - br.y;
+      const c = Math.cos(-br.rot);
+      const s = Math.sin(-br.rot);
+      const lx = dx * c - dy * s;
+      const ly = dx * s + dy * c;
+      if (Math.abs(lx) <= br.h * 0.5 + 4 && Math.abs(ly) <= br.w * 0.5 + 4) return false;
+    }
+    return true;
+  }
+
   _add(kind, x, y, rng, opts) {
     if (this.objects.length >= MAX_OBJECTS) return null;
+    if (kind !== 'boat' && this._inRiver(x, y, 8)) return null;
     const o = (this.objectPool.pop() || new WorldObject()).spawn(kind, x, y, rng, opts);
     o.initial = false;
     this.objects.push(o);
+    this.objectByIdMap.set(o.id, o);
     this.grid.insert(o);
     return o;
+  }
+
+  objectById(id) {
+    return this.objectByIdMap.get(id) || null;
   }
 
   /** Footprint-rectangle test against everything already placed. */
@@ -177,6 +298,7 @@ export class World {
     const def = KINDS[kind];
     const w = orient === 'v' ? def.d : def.w;
     const d = orient === 'v' ? def.w : def.d;
+    if (kind !== 'boat' && this._inRiver(x, y, Math.max(w, d) * 0.35)) return false;
     const near = this.grid.queryCircle(x, y, Math.max(w, d) / 2 + 80, this._fitBuf);
     for (let i = 0; i < near.length; i++) {
       const o = near[i];
@@ -195,18 +317,35 @@ export class World {
     return this._add(kind, x, y, rng, opts);
   }
 
-  /** Zone by distance from the town centre: downtown → midtown → suburbs; the rim is farmland. */
+  /**
+   * Radial density plan: downtown core → midtown flats → commercial → industrial /
+   * suburbs → thin farm fringe. Outer ring is mostly harbour / suburb edge, not farms.
+   */
   _zoneType(gx, gy, rng) {
     const { N } = LAYOUT;
-    if (gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1) return 'outskirts';
     const c = (N - 1) / 2;
     const d = Math.max(Math.abs(gx - c), Math.abs(gy - c));
+    const onRim = gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1;
+      if (onRim) {
+      // South rim: harbour. Corners + most of the west/east rim: edible farm.
+      if (gy === N - 1 && gx > 1 && gx < N - 2) return 'harbour';
+      if ((gx === 0 || gx === N - 1) && (gy === 0 || gy === N - 1)) return 'outskirts';
+      if (gx === 0 || gx === N - 1) return rng() < 0.72 ? 'outskirts' : 'park';
+      if (rng() < 0.4) return 'outskirts';
+      return rng() < 0.45 ? 'park' : 'houses';
+    }
     const table =
-      d <= 2
-        ? [['main', 4], ['apartments', 3], ['market', 2], ['parking', 1]]
-        : d <= 4
-          ? [['apartments', 2], ['main', 2], ['market', 1], ['park', 2], ['parking', 2], ['houses', 2]]
-          : [['houses', 6], ['park', 2], ['parking', 1], ['apartments', 1]];
+      d <= 1
+        ? [['downtown', 6], ['mall', 2], ['civic', 1]]
+        : d <= 2
+          ? [['flats', 4], ['downtown', 3], ['hospital', 1], ['offices', 2], ['mall', 1]]
+          : d <= 3
+            ? [['main', 3], ['market', 2], ['school', 1], ['church', 1], ['flats', 3], ['parking', 1]]
+            : d <= 4
+              ? [['industrial', 3], ['flats', 3], ['apartments', 2], ['parking', 1], ['main', 1], ['school', 1]]
+              : d <= 5
+                ? [['houses', 3], ['park', 2], ['apartments', 2], ['flats', 1], ['parking', 1]]
+                : [['houses', 3], ['park', 2], ['apartments', 1]];
     let total = 0;
     for (const entry of table) total += entry[1];
     let roll = rng() * total;
@@ -254,6 +393,11 @@ export class World {
     };
     place(3, 5, null, { type: 'civic', sign: 'LIBRARY' });
     place(2, 5, null, { type: 'civic', sign: 'PLAZA' });
+    place(1, 2, null, { type: 'mall', sign: 'MALL' });
+    place(2, 3, null, { type: 'hospital', sign: 'HOSPITAL' });
+    place(2, 4, null, { type: 'school', sign: 'SCHOOL' });
+    place(3, 5, null, { type: 'church', sign: 'CHAPEL' });
+    place(3, 5, (t) => t === 'industrial' || t === 'parking' || t === 'flats', { type: 'industrial' });
     const placeSpan = (lo, hi, want, spec, span = 2) => {
       const pool = [];
       for (let gy = 1; gy < N - span; gy++) {
@@ -323,19 +467,30 @@ export class World {
         const type = sp ? sp.type : types.get(k);
         const seed = (rng() * 1e9) | 0;
         const jr = mulberry32(seed ^ 0xb10c);
-        // Per-block inset jitter so the grid of lots isn't a tiled waffle.
-        const jx0 = ((jr() - 0.5) * 22) | 0;
-        const jy0 = ((jr() - 0.5) * 22) | 0;
-        const jx1 = ((jr() - 0.5) * 22) | 0;
-        const jy1 = ((jr() - 0.5) * 22) | 0;
         const span = sp && sp.span ? sp.span : 1;
+        // Preserve minimum lot width on fixed-coordinate block layouts so buildings stay inside lots.
+        const fixedLayout =
+          type === 'main' ||
+          type === 'apartments' ||
+          type === 'mall' ||
+          type === 'hospital' ||
+          type === 'industrial' ||
+          type === 'civic';
+        const jMax = fixedLayout ? 20 : 48;
+        const sMax = fixedLayout ? 10 : 28;
+        const jx0 = ((jr() - 0.5) * jMax) | 0;
+        const jy0 = ((jr() - 0.5) * jMax) | 0;
+        const jx1 = ((jr() - 0.5) * jMax) | 0;
+        const jy1 = ((jr() - 0.5) * jMax) | 0;
+        const shrinkX = 4 + ((jr() * sMax) | 0);
+        const shrinkY = 4 + ((jr() * sMax) | 0);
         this.blocks.push({
           gx,
           gy,
-          x0: M + gx * C + INSET + jx0,
-          y0: M + gy * C + INSET + jy0,
-          x1: M + (gx + span) * C - INSET + jx1,
-          y1: M + (gy + span) * C - INSET + jy1,
+          x0: M + gx * C + INSET + jx0 + shrinkX,
+          y0: M + gy * C + INSET + jy0 + shrinkY,
+          x1: M + (gx + span) * C - INSET + jx1 - shrinkX,
+          y1: M + (gy + span) * C - INSET + jy1 - shrinkY,
           type,
           sign: sp && sp.sign ? sp.sign : '',
           seed,
@@ -349,6 +504,14 @@ export class World {
       if (b.type === 'houses') this._houses(b, r);
       else if (b.type === 'main') this._main(b, r);
       else if (b.type === 'apartments') this._apartments(b, r);
+      else if (b.type === 'flats' || b.type === 'offices') this._flatsBlock(b, r);
+      else if (b.type === 'downtown') this._downtown(b, r);
+      else if (b.type === 'mall') this._mall(b, r);
+      else if (b.type === 'industrial') this._industrial(b, r);
+      else if (b.type === 'hospital') this._hospital(b, r);
+      else if (b.type === 'school') this._school(b, r);
+      else if (b.type === 'church') this._church(b, r);
+      else if (b.type === 'harbour') this._harbour(b, r);
       else if (b.type === 'park') this._park(b, r);
       else if (b.type === 'market') this._market(b, r);
       else if (b.type === 'parking') this._parking(b, r);
@@ -360,11 +523,173 @@ export class World {
     }
     this._streets(mulberry32(this.seed ^ 0x5eed));
     for (const b of this.blocks) {
-      if (b.type !== 'outskirts') this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+      if (b.type !== 'outskirts' && b.type !== 'harbour') this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+    }
+    this._breakNeighborTwins();
+  }
+
+  /** Ensure neighbouring blocks don't share the same coarse decor signature. */
+  _breakNeighborTwins() {
+    const byCell = new Map();
+    for (const b of this.blocks) byCell.set(`${b.gx},${b.gy}`, b);
+    const coarse = (b) => {
+      const counts = new Map();
+      for (const d of b.decor) {
+        const k = d.style ? `${d.t}:${d.style}` : d.t;
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
+      return `${b.type}|${[...counts.entries()]
+        .sort((a, c) => (a[0] < c[0] ? -1 : 1))
+        .map(([k, n]) => `${k}x${n}`)
+        .join(',')}`;
+    };
+    for (const b of this.blocks) {
+      for (const [dx, dy] of [
+        [1, 0],
+        [0, 1],
+      ]) {
+        const o = byCell.get(`${b.gx + dx},${b.gy + dy}`);
+        if (!o) continue;
+        if (coarse(b) !== coarse(o)) continue;
+        const styles = ['slab', 'cobble', 'brick', 'lot'];
+        const padW = 24 + (b.seed % 18);
+        const padH = 18 + ((b.seed >> 4) % 14);
+        b.decor.push({
+          t: 'paving',
+          style: styles[b.seed % styles.length],
+          x: b.x0 + 10 + (b.seed % 26),
+          y: b.y0 + 10 + ((b.seed >> 3) % 22),
+          w: padW,
+          h: padH,
+        });
+      }
     }
   }
 
-  /** Orchard: staggered rows of trees, a farm pond and a little shed. */
+  /** River, rail, and diagonal avenues that cut the square grid. */
+  _buildCorridors(rng) {
+    const { N, M, C } = LAYOUT;
+    const c = (N - 1) / 2;
+    const river = [];
+    // Wide curving river from NW toward the south harbour (several lanes across).
+    const rx0 = M + C * 1.1;
+    const ry0 = M + C * 0.55;
+    const steps = 28;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = rx0 + t * C * (N - 2.6) + Math.sin(t * Math.PI * 1.45) * C * 0.55;
+      const y = ry0 + t * C * (N - 1.9) + Math.cos(t * Math.PI * 0.9) * C * 0.35;
+      river.push({ x, y });
+    }
+    const riverWidth = 175;
+    this.features.river = river;
+    this.features.riverWidth = riverWidth;
+
+    // Wide road bridges where the river crosses street grid lines.
+    const bridges = [];
+    for (let i = 1; i < river.length; i++) {
+      const a = river[i - 1];
+      const b = river[i];
+      for (let g = 1; g < N; g++) {
+        const line = M + g * C;
+        if ((a.y - line) * (b.y - line) <= 0 && Math.abs(b.y - a.y) > 1e-3) {
+          const u = (line - a.y) / (b.y - a.y);
+          const x = a.x + (b.x - a.x) * u;
+          if (x > M + 60 && x < WORLD.width - M - 60) {
+            bridges.push({
+              x,
+              y: line,
+              rot: Math.atan2(b.y - a.y, b.x - a.x),
+              w: riverWidth + 46,
+              h: 46,
+            });
+          }
+        }
+        if ((a.x - line) * (b.x - line) <= 0 && Math.abs(b.x - a.x) > 1e-3) {
+          const u = (line - a.x) / (b.x - a.x);
+          const y = a.y + (b.y - a.y) * u;
+          if (y > M + 60 && y < WORLD.height - M - 60) {
+            bridges.push({
+              x: line,
+              y,
+              rot: Math.atan2(b.y - a.y, b.x - a.x),
+              w: riverWidth + 46,
+              h: 46,
+            });
+          }
+        }
+      }
+    }
+    // Keep well-spaced crossings so the river reads open with proper road bridges.
+    bridges.sort((p, q) => p.y - q.y || p.x - q.x);
+    const kept = [];
+    for (const br of bridges) {
+      if (kept.some((k) => Math.hypot(k.x - br.x, k.y - br.y) < C * 0.95)) continue;
+      kept.push(br);
+      if (kept.length >= 7) break;
+    }
+    this.features.bridges = kept;
+
+    const rail = [];
+    const rax = M + c * C + (rng() - 0.5) * C;
+    for (let i = 0; i <= 16; i++) {
+      const t = i / 16;
+      rail.push({
+        x: rax + Math.sin(t * Math.PI) * C * 0.8,
+        y: M + t * C * N,
+      });
+    }
+    this.features.rail = rail;
+
+    const avenues = [];
+    for (let k = 0; k < 5; k++) {
+      const gx = 1 + ((rng() * (N - 3)) | 0);
+      const gy = 1 + ((rng() * (N - 3)) | 0);
+      const xA = M + gx * C;
+      const yA = M + gy * C;
+      const xB = xA + C * (1.2 + rng() * 2.2) * (rng() < 0.5 ? 1 : -1);
+      const yB = yA + C * (1.4 + rng() * 2.4);
+      avenues.push({
+        xA,
+        yA,
+        xB,
+        yB,
+        cpx: (xA + xB) / 2 + (rng() - 0.5) * C,
+        cpy: (yA + yB) / 2 + (rng() - 0.5) * C,
+        w: 18 + rng() * 10,
+      });
+    }
+    this.features.avenues = avenues;
+  }
+
+  /** Scatter boats along the wide river channel, clear of bridge spans. */
+  _scatterRiverBoats(rng) {
+    const river = this.features.river;
+    if (!river || river.length < 2) return;
+    const bridges = this.features.bridges || [];
+    const rw = this.features.riverWidth || 175;
+    for (let i = 1; i < river.length; i++) {
+      const a = river[i - 1];
+      const b = river[i];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const tries = 2;
+      for (let k = 0; k < tries; k++) {
+        if (rng() > 0.62) continue;
+        const u = 0.2 + rng() * 0.6;
+        const lat = (rng() - 0.5) * rw * 0.55;
+        const x = a.x + dx * u + nx * lat;
+        const y = a.y + dy * u + ny * lat;
+        if (bridges.some((br) => Math.hypot(br.x - x, br.y - y) < 88)) continue;
+        this._place('boat', x, y, rng, { variant: (rng() * 3) | 0 }, 8);
+      }
+    }
+  }
+
+  /** Orchard: staggered rows of trees, a farm pond and edible harvest props. */
   _orchard(b, rng) {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
@@ -382,10 +707,13 @@ export class World {
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.7, y: b.y0 + H * 0.06 });
     b.decor.push({ t: 'path', x: b.x0 + L * 0.5, y: b.y0, w: 8, h: H });
     this._place('bench', b.x0 + L * 0.5 + 18, b.y1 - 40, rng, { orient: 'h' }, 1);
-    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+    this._place('silo', b.x0 + L * 0.18, b.y0 + H * 0.2, rng, null, 4);
+    for (let k = 0; k < 10; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.8);
+    for (let k = 0; k < 8; k++) this._place('hay', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 10; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
   }
 
-  /** Pasture: a rail paddock around a pond, hay clusters and a red barn. */
+  /** Pasture: paddock, sheep, hay, tractor and a red barn. */
   _pasture(b, rng) {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
@@ -400,11 +728,15 @@ export class World {
     b.decor.push({ t: 'fence', x1: x0, y1: y0, x2: x0, y2: y1, style: 'rail' });
     b.decor.push({ t: 'fence', x1: x1, y1: y0, x2: x1, y2: y1, style: 'rail' });
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.72, y: b.y0 + H * 0.1 });
-    for (let k = 0; k < 3; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
-    for (let k = 0; k < 2; k++) this._place('tree', b.x0 + 24 + rng() * (L - 48), b.y0 + 24 + rng() * (H - 48), rng, null, -4);
+    for (let k = 0; k < 14; k++) this._place('sheep', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.6);
+    for (let k = 0; k < 12; k++) this._place('hay', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.6);
+    for (let k = 0; k < 12; k++) this._place('fencepost', b.x0 + 18 + rng() * (L - 36), b.y0 + 18 + rng() * (H - 36), rng, null, 0.35);
+    this._place('tractor', b.x0 + L * 0.3, b.y0 + H * 0.7, rng, null, 2.5);
+    for (let k = 0; k < 14; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.4);
+    for (let k = 0; k < 6; k++) this._place('crate', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
   }
 
-  /** One big tilled field with a shed and a row of planters along the lane. */
+  /** One big tilled field with a shed, tractor, silo and hay along the lane. */
   _bigField(b, rng) {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
@@ -412,9 +744,13 @@ export class World {
     b.decor.push({ t: 'field', x: b.x0 + 6, y: b.y0 + 6, w: L - 12, h: H - 12, rows: 11, tone: (rng() * 3) | 0 });
     b.decor.push({ t: 'path', x: b.x0, y: lane, w: L, h: 8 });
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.22, y: b.y1 - H * 0.2 });
+    this._place('silo', b.x1 - 50, b.y0 + 40, rng, null, 4);
+    this._place('tractor', b.x0 + L * 0.55, lane + 20, rng, null, 3);
     for (let k = 0; k < 4; k++) this._place('planter', b.x0 + 30 + k * ((L - 60) / 3), lane + 14, rng, null, 1);
+    for (let k = 0; k < 10; k++) this._place('hay', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 8; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), lane + 10 + rng() * 40, rng, null, 0.8);
     this._place('tree', b.x1 - 30, b.y0 + 30, rng, null, -4);
-    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+    for (let k = 0; k < 10; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
   }
 
   /**
@@ -465,16 +801,27 @@ export class World {
 
   /**
    * Pack the outer ring with snacks so map edges aren't empty dead-ends.
-   * Stays inside the playable margin (~80–320 from the border).
+   * Keeps edible props inside the soft playable rim (~45–280 from the border).
    */
   _edgeScatter(rng) {
-    const band0 = 70;
-    const band1 = 320;
-    const kinds = ['crumb', 'crumb', 'cone', 'planter', 'bench', 'bike', 'hydrant', 'lamp', 'person', 'tree'];
+    const band0 = 48;
+    const band1 = 280;
+    const kinds = [
+      'crumb',
+      'crumb',
+      'hay',
+      'sheep',
+      'crate',
+      'fencepost',
+      'cone',
+      'planter',
+      'person',
+      'hydrant',
+    ];
     const placeRing = (axis) => {
-      for (let i = 0; i < 110; i++) {
-        const t = i / 110;
-        const along = 80 + t * (this.width - 160);
+      for (let i = 0; i < 160; i++) {
+        const t = i / 160;
+        const along = 55 + t * (this.width - 110);
         const depth = band0 + rng() * (band1 - band0);
         let x;
         let y;
@@ -486,26 +833,209 @@ export class World {
           x = rng() < 0.5 ? depth : this.width - depth;
         }
         const kind = kinds[(rng() * kinds.length) | 0];
-        const gap = kind === 'tree' ? -4 : kind === 'crumb' ? 0.5 : 1;
-        this._place(kind, x, y, rng, kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null, gap);
+        const gap = kind === 'crumb' || kind === 'fencepost' ? 0.4 : 0.7;
+        this._place(kind, x, y, rng, null, gap);
       }
     };
     placeRing('x');
     placeRing('y');
-    // Extra crumb clusters so sliding the wall always finds something to gulp.
-    for (let i = 0; i < 90; i++) {
+    // Extra snack clusters so sliding the wall always finds something to gulp.
+    for (let i = 0; i < 160; i++) {
       const side = (rng() * 4) | 0;
-      const along = 60 + rng() * (this.width - 120);
-      const depth = 55 + rng() * 200;
+      const along = 50 + rng() * (this.width - 100);
+      const depth = 48 + rng() * 180;
       const x = side === 0 ? depth : side === 1 ? this.width - depth : along;
       const y = side === 2 ? depth : side === 3 ? this.height - depth : along;
-      this._place('crumb', x + (rng() - 0.5) * 18, y + (rng() - 0.5) * 18, rng, null, 0.5);
+      const kind = rng() < 0.55 ? 'crumb' : rng() < 0.75 ? 'hay' : rng() < 0.9 ? 'sheep' : 'crate';
+      this._place(kind, x + (rng() - 0.5) * 18, y + (rng() - 0.5) * 18, rng, null, 0.4);
+    }
+  }
+
+  /** Dense downtown: unique mix of skyscraper silhouettes + plaza crumbs. */
+  _downtown(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: rng() < 0.5 ? 'slab' : 'cobble' });
+    const layout = (rng() * 4) | 0;
+    const towers = layout === 0 ? 4 : layout === 1 ? 5 : layout === 2 ? 3 : 6;
+    const used = [];
+    for (let i = 0; i < towers; i++) {
+      let x = 0;
+      let y = 0;
+      let ok = false;
+      for (let t = 0; t < 10 && !ok; t++) {
+        x = b.x0 + 36 + rng() * (L - 72);
+        y = b.y0 + 40 + rng() * (H - 80);
+        ok = used.every((p) => Math.hypot(p.x - x, p.y - y) > 58);
+      }
+      if (!ok) continue;
+      used.push({ x, y });
+      const kind = rng() < 0.78 ? 'skyscraper' : 'building';
+      this._place(kind, x, y, rng, { variant: (rng() * 6) | 0, sign: '' }, 4);
+    }
+    // plaza furniture unique per block seed
+    const nCafe = 2 + ((rng() * 4) | 0);
+    for (let k = 0; k < nCafe; k++) this._place('cafe', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 3 + ((rng() * 4) | 0); k++) this._place('person', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H - 32), rng, null, 0.5);
+    for (let k = 0; k < 8; k++) this._place('crumb', b.x0 + 12 + rng() * (L - 24), b.y0 + 12 + rng() * (H - 24), rng, null, 0.5);
+    if (rng() < 0.55) this._place('kiosk', b.x0 + L * 0.5, b.y1 - 36, rng, null, 2);
+    if (rng() < 0.4) this._place('tree', b.x0 + 28, b.y1 - 28, rng, null, -4);
+  }
+
+  _mall(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: 'slab' });
+    b.decor.push({ t: 'asphalt', x: b.x0 + 8, y: b.y0 + H * 0.55, w: L - 16, h: H * 0.4, rows: [b.y0 + H * 0.68, b.y0 + H * 0.86], pitch: 30, sx: b.x0 + 14, n: Math.max(3, ((L - 30) / 30) | 0), depth: 48 });
+    this._place('building', b.x0 + L * 0.5, b.y0 + 48, rng, { variant: 2, sign: b.sign || 'MALL' }, 4);
+    for (let c = 0; c < 4; c++) {
+      this._place('shop', b.x0 + 30 + c * ((L - 60) / 3), b.y0 + H * 0.42, rng, { variant: c % 6, sign: SHOP_SIGNS[(rng() * SHOP_SIGNS.length) | 0] }, 3);
+    }
+    for (let k = 0; k < 10; k++) this._place('car', b.x0 + 24 + rng() * (L - 48), b.y0 + H * 0.62 + rng() * (H * 0.28), rng, { orient: rng() < 0.5 ? 'h' : 'v' }, 2);
+    for (let k = 0; k < 14; k++) this._place('person', b.x0 + 20 + rng() * (L - 40), b.y0 + 70 + rng() * 40, rng, null, 0.5);
+  }
+
+  _flatsBlock(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: (rng() * 3) | 0 });
+    const cols = 2 + ((rng() * 2) | 0);
+    const rows = rng() < 0.4 ? 1 : 2;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const x = b.x0 + ((c + 0.5) / cols) * L + (rng() - 0.5) * 10;
+        const y = b.y0 + 40 + r * ((H - 60) / Math.max(1, rows - 0.2)) + (rng() - 0.5) * 8;
+        const kind = b.type === 'offices' && rng() < 0.55 ? 'building' : 'flats';
+        this._place(kind, x, y, rng, { variant: (rng() * 5) | 0 }, 3);
+      }
+    }
+    b.decor.push({ t: 'paving', x: b.x0 + L * 0.35, y: b.y0, w: 18 + rng() * 14, h: H, style: 'brick' });
+    for (let k = 0; k < 5; k++) this._place('tree', b.x0 + 18 + rng() * (L - 36), b.y0 + 18 + rng() * (H - 36), rng, null, -4);
+    for (let k = 0; k < 6; k++) this._place('bench', b.x0 + 24 + rng() * (L - 48), b.y0 + 30 + rng() * (H - 60), rng, null, 1);
+    for (let k = 0; k < 8; k++) this._place('person', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H - 32), rng, null, 0.5);
+    for (let k = 0; k < 4; k++) this._place('bike', b.x1 - 30 - k * 6, b.y0 + 40 + k * 10, rng, null, 0);
+  }
+
+  _industrial(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'asphalt', x: b.x0 + 4, y: b.y0 + 4, w: L - 8, h: H - 8, rows: [], pitch: 40, sx: b.x0 + 8, n: 0, depth: 40 });
+    const n = 2 + ((rng() * 2) | 0);
+    for (let i = 0; i < n; i++) {
+      this._place('warehouse', b.x0 + 50 + i * ((L - 80) / Math.max(1, n - 0.2)), b.y0 + 50 + (i % 2) * (H * 0.28), rng, { variant: i % 3 }, 4);
+    }
+    if (rng() < 0.7) this._place('tower', b.x1 - 40, b.y0 + 36, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 6; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 3; k++) this._place('van', b.x0 + 30 + rng() * (L - 60), b.y1 - 40, rng, null, 2);
+    for (let k = 0; k < 4; k++) this._place('cone', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H - 32), rng, null, 1);
+    for (let k = 0; k < 5; k++) this._place('person', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+  }
+
+  _hospital(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: 'slab' });
+    this._place('hospital', (b.x0 + b.x1) / 2, b.y0 + 55, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 6; k++) this._place('car', b.x0 + 24 + rng() * (L - 48), b.y1 - 50 + rng() * 20, rng, { orient: 'v' }, 2);
+    for (let k = 0; k < 8; k++) this._place('person', b.x0 + 20 + rng() * (L - 40), b.y0 + H * 0.55 + rng() * 40, rng, null, 0.5);
+    for (let k = 0; k < 3; k++) this._place('van', b.x0 + 40 + k * 36, b.y1 - 36, rng, null, 2);
+    this._place('tree', b.x0 + 24, b.y0 + 30, rng, null, -4);
+    this._place('tree', b.x1 - 24, b.y0 + 30, rng, null, -4);
+  }
+
+  _school(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: 1 });
+    b.decor.push({ t: 'sand', x: b.x0 + L * 0.55, y: b.y0 + H * 0.45, w: L * 0.38, h: H * 0.4 });
+    this._place('school', b.x0 + L * 0.35, b.y0 + 48, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 12; k++) this._place('person', b.x0 + L * 0.55 + rng() * (L * 0.35), b.y0 + H * 0.5 + rng() * (H * 0.35), rng, null, 0.5);
+    for (let k = 0; k < 4; k++) this._place('bench', b.x0 + 30 + k * 28, b.y0 + H * 0.4, rng, null, 1);
+    for (let k = 0; k < 3; k++) this._place('tree', b.x0 + 20 + k * 30, b.y1 - 24, rng, null, -4);
+  }
+
+  _church(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: 2 });
+    b.decor.push({ t: 'path', x: (b.x0 + b.x1) / 2 - 6, y: b.y0 + 80, w: 12, h: H - 90 });
+    this._place('church', (b.x0 + b.x1) / 2, b.y0 + 55, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 6; k++) this._place('tree', b.x0 + 18 + rng() * (L - 36), b.y0 + 20 + rng() * (H - 40), rng, null, -4);
+    for (let k = 0; k < 4; k++) this._place('bench', b.x0 + 40 + k * 40, b.y1 - 40, rng, null, 1);
+    for (let k = 0; k < 5; k++) this._place('person', b.x0 + 30 + rng() * (L - 60), b.y0 + H * 0.55 + rng() * 30, rng, null, 0.5);
+  }
+
+  _harbour(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'asphalt', x: b.x0 + 4, y: b.y0 + 4, w: L - 8, h: H * 0.45, rows: [], pitch: 30, sx: b.x0 + 8, n: 0, depth: 30 });
+    b.decor.push({ t: 'pond', cx: b.x0 + L * 0.5, cy: b.y0 + H * 0.72, rx: L * 0.42, ry: H * 0.22 });
+    for (let k = 0; k < 3 + ((rng() * 3) | 0); k++) {
+      this._place('boat', b.x0 + 30 + rng() * (L - 60), b.y0 + H * 0.58 + rng() * (H * 0.2), rng, { variant: k % 3 }, 2);
+    }
+    for (let k = 0; k < 4; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H * 0.35), rng, null, 1);
+    for (let k = 0; k < 3; k++) this._place('warehouse', b.x0 + 40 + k * ((L - 80) / 2), b.y0 + 40, rng, { variant: k % 3 }, 4);
+    for (let k = 0; k < 6; k++) this._place('person', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H * 0.4), rng, null, 0.5);
+    if (rng() < 0.6) this._place('tower', b.x1 - 36, b.y0 + 30, rng, null, 4);
+  }
+
+  /** Dense edible farm props so outskirts never stall growth. */
+  _packFarmFringe(rng) {
+    // Bias hard toward props edible at the opening radius — no dead sheep corners.
+    const farmKinds = [
+      'hay',
+      'hay',
+      'hay',
+      'sheep',
+      'sheep',
+      'crate',
+      'crate',
+      'fencepost',
+      'fencepost',
+      'crumb',
+      'crumb',
+      'planter',
+      'cone',
+      'person',
+    ];
+    for (const b of this.blocks) {
+      if (b.type !== 'outskirts' && b.type !== 'park' && b.type !== 'harbour') continue;
+      const L = b.x1 - b.x0;
+      const H = b.y1 - b.y0;
+      const dense = b.type === 'outskirts';
+      const n = dense ? 36 + ((rng() * 18) | 0) : 10 + ((rng() * 8) | 0);
+      for (let i = 0; i < n; i++) {
+        const kind = farmKinds[(rng() * farmKinds.length) | 0];
+        const x = b.x0 + 14 + rng() * (L - 28);
+        const y = b.y0 + 14 + rng() * (H - 28);
+        this._place(kind, x, y, rng, null, 0.45);
+      }
+      if (dense) {
+        if (rng() < 0.7) this._place('silo', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.25, rng, null, 3);
+        if (rng() < 0.8) this._place('tractor', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.6, rng, null, 2.5);
+        const fy = b.y0 + H * (0.35 + rng() * 0.3);
+        for (let i = 0; i < 10; i++) {
+          this._place('fencepost', b.x0 + 16 + i * ((L - 32) / 9), fy, rng, null, 0.35);
+        }
+        // Corner clusters — NE/NW/SE/SW dead zones get guaranteed snacks.
+        for (const [fx, fy2] of [
+          [0.18, 0.18],
+          [0.82, 0.18],
+          [0.18, 0.82],
+          [0.82, 0.82],
+        ]) {
+          for (let k = 0; k < 8; k++) {
+            const kind = farmKinds[(rng() * farmKinds.length) | 0];
+            this._place(kind, b.x0 + L * fx + (rng() - 0.5) * 48, b.y0 + H * fy2 + (rng() - 0.5) * 48, rng, null, 0.35);
+          }
+        }
+      }
     }
   }
 
   _houses(b, rng) {
     const L = b.x1 - b.x0;
-    const cols = rng() < 0.5 ? 2 : 3;
+    const cols = L < 384 ? (rng() < 0.4 ? 2 : 3) : rng() < 0.35 ? 2 : rng() < 0.7 ? 3 : 4;
     const lotW = L / cols;
     const lotH = (b.y1 - b.y0) / 2;
     for (let r = 0; r < 2; r++) {
@@ -634,7 +1164,8 @@ export class World {
     for (const y of ys) {
       for (const x of xs) {
         b.decor.push({ t: 'pad', x: x - 74, y: y - 58, w: 148, h: 116 });
-        this._add('building', x, y, rng, { variant: 1 + ((rng() * 3) | 0), sign: '' });
+        const kind = rng() < 0.65 ? 'flats' : 'building';
+        this._add(kind, x, y, rng, { variant: (rng() * 5) | 0, sign: '' });
       }
     }
     const cy0 = b.y0 + 120;
@@ -1056,16 +1587,16 @@ export class World {
       const L = b.x1 - b.x0;
       const H = b.y1 - b.y0;
       const dens =
-        b.type === 'park' || b.type === 'civic' || b.type === 'market'
+        b.type === 'park' || b.type === 'civic' || b.type === 'market' || b.type === 'downtown'
           ? 22
-          : b.type === 'stadium' || b.type === 'yard' || b.type === 'utility'
+          : b.type === 'stadium' || b.type === 'yard' || b.type === 'utility' || b.type === 'harbour'
             ? 18
-          : b.type === 'parking' || b.type === 'main'
+          : b.type === 'parking' || b.type === 'main' || b.type === 'mall' || b.type === 'industrial'
             ? 14
-            : b.type === 'houses'
+            : b.type === 'houses' || b.type === 'flats' || b.type === 'offices'
               ? 8
               : b.type === 'outskirts'
-                ? 14
+                ? 10
                 : 12;
       let placed = 0;
       for (let t = 0; t < dens * 3 && placed < dens; t++) {
@@ -1093,16 +1624,32 @@ export class World {
     }
   }
 
-  _spawnHoles(playerName) {
+  _spawnHoles(playerName, netOpts = null) {
     const rng = this.rng;
     const { N, M, C } = LAYOUT;
     const cands = [];
-    for (let j = 1; j < N; j++) for (let i = 1; i < N; i++) cands.push({ x: M + i * C, y: M + j * C, i, j });
+    for (let j = 1; j < N; j++) {
+      for (let i = 1; i < N; i++) {
+        const x = M + i * C;
+        const y = M + j * C;
+        if (!this._inRiver(x, y, 28)) cands.push({ x, y, i, j });
+      }
+    }
     const spots = [];
     // Spawn near town center so the first landmark is findable in the opening minutes.
     const mid = (N / 2) | 0;
     let centerIdx = cands.findIndex((c) => c.i === mid && c.j === mid);
-    if (centerIdx < 0) centerIdx = (rng() * cands.length) | 0;
+    if (centerIdx < 0) {
+      let best = Infinity;
+      for (let k = 0; k < cands.length; k++) {
+        const d = Math.hypot(cands[k].i - mid, cands[k].j - mid);
+        if (d < best) {
+          best = d;
+          centerIdx = k;
+        }
+      }
+    }
+    if (centerIdx < 0) centerIdx = 0;
     spots.push(cands.splice(centerIdx, 1)[0]);
     while (spots.length < 8 && cands.length) {
       let best = 0;
@@ -1119,44 +1666,85 @@ export class World {
       spots.push(cands.splice(best, 1)[0]);
     }
 
-    this.player = new Hole().spawn({
-      name: playerName || 'Wanderer',
-      isPlayer: true,
-      x: spots[0].x,
-      y: spots[0].y,
-      radius: 24,
-      colorIndex: 0,
-    });
-    this.holes.push(this.player);
+    const isOnline = !!(netOpts && netOpts.online);
+    const isTeams = this.mode === 'teams';
+    const humans = isOnline && Array.isArray(netOpts.humans) && netOpts.humans.length
+      ? netOpts.humans
+      : [{ sid: '', name: playerName || 'Wanderer', team: isTeams ? 0 : -1, isLocal: true }];
 
-    let spot = 1;
-    const usedNames = new Set();
-    for (let p = 0; p < BOT_PROFILES.length; p++) {
-      const profile = BOT_PROFILES[p];
-      const copies = p < 3 ? 2 : 1;
-      for (let c = 0; c < copies; c++) {
-        let name = profile.names[(rng() * profile.names.length) | 0];
-        for (let n = 0; n < profile.names.length; n++) {
-          const candidate = profile.names[(n + c + p) % profile.names.length];
-          if (!usedNames.has(candidate)) {
-            name = candidate;
-            break;
-          }
-        }
-        if (usedNames.has(name)) name = `${name}${c + 1}`;
-        usedNames.add(name);
-        const s = spots[spot++] || spots[spots.length - 1];
-        this.holes.push(
-          new Hole().spawn({
-            name,
-            botType: profile.type,
-            x: s.x,
-            y: s.y,
-            radius: 21 + rng() * 5,
-            colorIndex: (p + c + 1) % 6,
-          })
-        );
+    let spot = 0;
+    let redCount = 0;
+    let blueCount = 0;
+    const mods = this.playerMods;
+    const baseStartR = 24 + (mods && mods.startRadiusBonus ? mods.startRadiusBonus : 0);
+
+    for (let i = 0; i < humans.length && spot < 8; i++) {
+      const hm = humans[i];
+      const s = spots[spot++] || spots[spots.length - 1];
+      const team = isTeams ? (hm.team === 1 ? 1 : 0) : -1;
+      if (team === 0) redCount++;
+      else if (team === 1) blueCount++;
+      const hole = new Hole().spawn({
+        name: hm.name || 'Wanderer',
+        isPlayer: !!hm.isLocal,
+        isHuman: true,
+        sid: hm.sid || '',
+        team,
+        x: s.x,
+        y: s.y,
+        radius: hm.isLocal ? baseStartR : 24,
+        colorIndex: team >= 0 ? (team === 0 ? 0 : 2) : i % 6,
+        mods: hm.isLocal ? mods : null,
+      });
+      if (hm.isLocal && mods && mods.startShieldDur > 0) {
+        hole._shieldUntil = mods.startShieldDur;
+        hole._protectUntil = mods.startShieldDur;
       }
+      this.holes.push(hole);
+      if (hm.isLocal) this.player = hole;
+    }
+    if (!this.player && this.holes.length) {
+      this.player = this.holes[0];
+      this.player.isPlayer = true;
+    }
+
+    const usedNames = new Set(this.holes.map((h) => h.name));
+    let botIdx = 0;
+    const totalNeeded = Math.max(0, 8 - this.holes.length);
+    for (let k = 0; k < totalNeeded; k++) {
+      const p = botIdx % BOT_PROFILES.length;
+      const profile = BOT_PROFILES[p];
+      let baseName = profile.names[(rng() * profile.names.length) | 0];
+      for (let n = 0; n < profile.names.length; n++) {
+        const candidate = profile.names[(n + botIdx + p) % profile.names.length];
+        if (!usedNames.has(candidate) && !usedNames.has(`${candidate} [BOT]`)) {
+          baseName = candidate;
+          break;
+        }
+      }
+      const name = isOnline ? `${baseName} [BOT]` : baseName;
+      usedNames.add(name);
+      const s = spots[spot++] || spots[spots.length - 1];
+      let team = -1;
+      if (isTeams) {
+        team = redCount <= blueCount ? 0 : 1;
+        if (team === 0) redCount++;
+        else blueCount++;
+      }
+      this.holes.push(
+        new Hole().spawn({
+          name,
+          isPlayer: false,
+          isHuman: false,
+          team,
+          botType: profile.type,
+          x: s.x,
+          y: s.y,
+          radius: isOnline ? 24 : 21 + rng() * 5,
+          colorIndex: team >= 0 ? (team === 0 ? 0 : 2) : (botIdx + 1) % 6,
+        })
+      );
+      botIdx++;
     }
   }
 
@@ -1167,6 +1755,34 @@ export class World {
     return null;
   }
 
+  holeBySid(sid) {
+    if (!sid) return null;
+    for (let i = 0; i < this.holes.length; i++) {
+      if (this.holes[i].sid === sid) return this.holes[i];
+    }
+    return null;
+  }
+
+  teamScores() {
+    let red = 0;
+    let blue = 0;
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h.team === 0) red += h.score;
+      else if (h.team === 1) blue += h.score;
+    }
+    return { red, blue };
+  }
+
+  /** Effective hole rim radius for tipping props (Wide Rim power-up & Tip Rim upgrade — NO suction). */
+  effectiveRim(hole) {
+    let mul = 1;
+    if (hole.mods && hole.mods.pullBonus) mul += hole.mods.pullBonus;
+    if (hole.mods && hole.mods.pickupMagnet) mul += 0.12;
+    if (hole._magnetUntil > this.time) mul += POWERUPS.magnet.rimBonus;
+    return hole.radius * mul;
+  }
+
   /* ---------------------------------------------------------------- */
   /* Simulation                                                        */
   /* ---------------------------------------------------------------- */
@@ -1174,35 +1790,75 @@ export class World {
   step(dt) {
     if (!this.running) return;
     if (dt > 0.05) dt = 0.05;
+
+    // Online client: host drives authoritative sim; client interpolates holes + animates local physics.
+    if (this.isClient) {
+      this.time += dt;
+      const blend = 1 - Math.exp(-14 * dt);
+      for (let i = 0; i < this.holes.length; i++) {
+        const h = this.holes[i];
+        h._now = this.time;
+        if (h._netInit && h.alive) {
+          h._netX += (h._netVx || 0) * dt * 0.45;
+          h._netY += (h._netVy || 0) * dt * 0.45;
+          const jump = Math.hypot(h._netX - h.x, h._netY - h.y);
+          if (jump > 260) {
+            h.x = h._netX;
+            h.y = h._netY;
+          } else {
+            h.x += (h._netX - h.x) * blend;
+            h.y += (h._netY - h.y) * blend;
+          }
+          h.radius += (h._netR - h.radius) * Math.min(1, 12 * dt);
+          h.targetRadius = h._netTR;
+        }
+        if (h.squashT > 0) {
+          h.squashT = Math.max(0, h.squashT - dt);
+          h.squash = 1 - (1 - h.squash) * Math.max(0, 1 - 10 * dt);
+        } else {
+          h.squash = 1;
+        }
+      }
+      this._emitTrails(dt);
+      this._updateWobbling(dt);
+      this._updateFalling(dt, true);
+      this.particles.update(dt);
+      return;
+    }
+
     this.time += dt;
     this.timeLeft -= dt;
     if (this.timeLeft <= 0) {
       this.timeLeft = 0;
       this.running = false;
-      // Solo never ends on '(out)' — finish any pending soft respawn.
-      if (this.player && !this.player.alive) this._respawnPlayer();
+      // Finish any pending soft respawn so no human ends on '(out)'.
+      for (let i = 0; i < this.holes.length; i++) {
+        if (this.holes[i].isHuman && !this.holes[i].alive) this._respawnHole(this.holes[i]);
+      }
+    }
+
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h.isHuman && !h.alive && h._respawnAt > 0 && this.time >= h._respawnAt) {
+        this._respawnHole(h);
+      }
     }
 
     const p = this.player;
-    if (p && !p.alive && p._respawnAt > 0 && this.time >= p._respawnAt) {
-      this._respawnPlayer();
-    }
-
     const rng = this.rng;
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
-      if (!h.isPlayer) updateBot(h, this, dt, rng);
+      if (!h.isHuman) updateBot(h, this, dt, rng);
     }
 
     const cmds = this.session.collectLocalCommands(this.holes);
     this.session.applyCommands(this, cmds);
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
+    this._resolveBuildingCollisions();
     this._emitTrails(dt);
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._now = this.time;
     this._expireBuffs();
-    this._magnet();
-    this._pullPickups(dt);
     this._collectPickups();
 
     // Mild early soft-cap only — real leads are allowed after the opening.
@@ -1213,7 +1869,7 @@ export class World {
     this._resolveSwallows(dt, rng);
     this._resolveHoles();
     this._updateWobbling(dt);
-    this._updateFalling(dt);
+    this._updateFalling(dt, false);
     this.particles.update(dt);
 
     if (p) {
@@ -1225,9 +1881,68 @@ export class World {
     }
     this._paceRates(dt);
     this._paceBots();
+    this._updateDensityHint();
     this._refill(dt);
     this._pickupTick(dt);
     this._ensureNearBuffs();
+  }
+
+  applyHostSnapshot(snap) {
+    if (!snap || !this.isClient) return;
+    if (typeof snap.t === 'number') this.time = snap.t;
+    if (typeof snap.left === 'number') this.timeLeft = snap.left;
+    if (typeof snap.run === 'number') this.running = snap.run === 1;
+
+    if (Array.isArray(snap.holes)) {
+      for (let i = 0; i < snap.holes.length; i++) {
+        const row = snap.holes[i];
+        const [id, sid, x, y, vx, vy, r, tr, score, alive, _resp, team, mLeft, sLeft, shLeft] = row;
+        let h = sid ? this.holeBySid(sid) : null;
+        if (!h) {
+          for (let j = 0; j < this.holes.length; j++) {
+            if (this.holes[j].id === id) { h = this.holes[j]; break; }
+          }
+        }
+        if (!h) continue;
+        h._netX = x;
+        h._netY = y;
+        h._netVx = vx;
+        h._netVy = vy;
+        h._netR = r;
+        h._netTR = tr;
+        if (!h._netInit) {
+          h.x = x;
+          h.y = y;
+          h.radius = r;
+          h.targetRadius = tr;
+          h._netInit = true;
+        }
+        h.vx = vx;
+        h.vy = vy;
+        h.score = score;
+        h.alive = alive === 1;
+        h.team = team;
+        h._magnetUntil = mLeft > 0 ? this.time + mLeft : 0;
+        h._speedUntil = sLeft > 0 ? this.time + sLeft : 0;
+        h._shieldUntil = shLeft > 0 ? this.time + shLeft : 0;
+      }
+    }
+
+    if (Array.isArray(snap.falls)) {
+      for (let i = 0; i < snap.falls.length; i++) {
+        const [objId, holeId] = snap.falls[i];
+        this.triggerRemoteFall(objId, holeId);
+      }
+    }
+
+    if (Array.isArray(snap.pickups)) {
+      this.pickups.length = 0;
+      for (let i = 0; i < snap.pickups.length; i++) {
+        const [id, x, y, type, alive] = snap.pickups[i];
+        if (!alive) continue;
+        this.pickups.push({ id, x, y, type, alive: true, ph: (id * 1.7) % (Math.PI * 2) });
+      }
+    }
   }
 
   _inFocus(x, y) {
@@ -1246,54 +1961,75 @@ export class World {
   }
 
   /** Sparse, off-camera spot inside a random block; null if none found this tick. */
-  _openSpot(rnd, minHole) {
-    for (let t = 0; t < 14; t++) {
+  _openSpot(rnd, minHole, minPickupGap = PICKUP_MIN_GAP) {
+    for (let t = 0; t < 24; t++) {
       const b = this.blocks[(rnd() * this.blocks.length) | 0];
-      const x = b.x0 + 14 + rnd() * (b.x1 - b.x0 - 28);
-      const y = b.y0 + 14 + rnd() * (b.y1 - b.y0 - 28);
+      const w = b.x1 - b.x0 - 32;
+      const h = b.y1 - b.y0 - 32;
+      if (w < 16 || h < 16) continue;
+      const x = b.x0 + 16 + rnd() * w;
+      const y = b.y0 + 16 + rnd() * h;
       if (this._inFocus(x, y)) continue;
+      if (this._inRiver(x, y, 28)) continue;
       let md = Infinity;
       for (let i = 0; i < this.holes.length; i++) {
-        const h = this.holes[i];
-        if (h.alive) md = Math.min(md, Math.hypot(h.x - x, h.y - y) - h.radius);
+        const hole = this.holes[i];
+        if (hole.alive) md = Math.min(md, Math.hypot(hole.x - x, hole.y - y) - hole.radius);
       }
       if (md < minHole) continue;
+      if (this._nearPickup(x, y, minPickupGap)) continue;
       if (this._occupied(x, y, 26)) continue;
       return { x, y };
     }
     return null;
   }
 
-  /** True when a prop's footprint overlaps the circle (grid query is cell-based, so filter by distance). */
-  _occupied(x, y, r) {
-    const near = this.grid.queryCircle(x, y, r + 40, this._refillBuf);
-    for (let i = 0; i < near.length; i++) {
-      const o = near[i];
-      const reach = r + o.radius;
-      if (dist2(o.x, o.y, x, y) < reach * reach) return true;
+  _nearPickup(x, y, minGap = PICKUP_MIN_GAP) {
+    const g2 = minGap * minGap;
+    for (let i = 0; i < this.pickups.length; i++) {
+      const p = this.pickups[i];
+      if (dist2(p.x, p.y, x, y) < g2) return true;
     }
     return false;
   }
 
-  _spawnPickup(type, rnd, minHole, nearPlayer = false) {
-    const spot = nearPlayer ? this._spotNearPlayer(rnd, minHole) : this._openSpot(rnd, minHole);
+  /** True when any prop footprint overlaps circle (x, y, r), using full half-extents. */
+  _occupied(x, y, r) {
+    const near = this.grid.queryCircle(x, y, r + 95, this._refillBuf);
+    for (let i = 0; i < near.length; i++) {
+      const o = near[i];
+      if (!o.alive || o.state === 'gone') continue;
+      const hx = Math.max(o.radius, o.fw * 0.5) + r;
+      const hy = Math.max(o.radius, o.halfD) + r;
+      if (Math.abs(o.x - x) < hx && Math.abs(o.y - y) < hy) return true;
+    }
+    return false;
+  }
+
+  _spawnPickup(type, rnd, minHole, nearPlayer = false, ringMax = 480) {
+    const spot = nearPlayer
+      ? this._spotNearPlayer(rnd, minHole, ringMax)
+      : this._openSpot(rnd, minHole);
     if (!spot) return null;
-    const p = { type, x: spot.x, y: spot.y, id: this._pickupId++, ph: rnd() * Math.PI * 2 };
+    const p = { type, x: spot.x, y: spot.y, id: this._pickupId++, ph: rnd() * Math.PI * 2, alive: true };
     this.pickups.push(p);
     return p;
   }
 
-  /** Prefer a ring around the player so power-ups are findable early. */
-  _spotNearPlayer(rnd, minHole) {
-    const h = this.player;
+  /** Well-spaced spot in a ring around the player — never overlapping props, river, or other pickups. */
+  _spotNearPlayer(rnd, minHole, ringMax = 480) {
+    const h = this.online ? this.holes[0] : this.player;
     if (!h) return this._openSpot(rnd, minHole);
-    for (let t = 0; t < 32; t++) {
+    const span = Math.max(80, ringMax - minHole);
+    for (let t = 0; t < 44; t++) {
       const ang = rnd() * Math.PI * 2;
-      const dist = minHole + 28 + rnd() * 200;
+      const dist = minHole + rnd() * span;
       const x = h.x + Math.cos(ang) * dist;
       const y = h.y + Math.sin(ang) * dist;
-      if (x < 80 || y < 80 || x > this.width - 80 || y > this.height - 80) continue;
-      if (this._occupied(x, y, 22)) continue;
+      if (x < 120 || y < 120 || x > this.width - 120 || y > this.height - 120) continue;
+      if (this._inRiver(x, y, 28)) continue;
+      if (this._nearPickup(x, y, PICKUP_MIN_GAP)) continue;
+      if (this._occupied(x, y, 24)) continue;
       return { x, y };
     }
     return this._openSpot(rnd, minHole);
@@ -1304,8 +2040,10 @@ export class World {
    * within the first 5–10 seconds.
    */
   _seedSpawnSnacks(rnd) {
-    const h = this.player;
-    if (!h) return;
+    const targets = this.online
+      ? this.holes.filter((x) => x.isHuman)
+      : this.player ? [this.player] : [];
+    if (!targets.length) return;
     const snacks = [
       'crumb',
       'crumb',
@@ -1320,101 +2058,110 @@ export class World {
       'planter',
       'bench',
     ];
-    for (let i = 0; i < 120; i++) {
-      const ang = rnd() * Math.PI * 2;
-      const dist = 22 + rnd() * 260;
-      const kind = snacks[(rnd() * snacks.length) | 0];
-      const opts = kind === 'bike' || kind === 'bench' ? { orient: rnd() < 0.5 ? 'h' : 'v' } : null;
-      this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, opts, 1);
-    }
-    for (let i = 0; i < 60; i++) {
-      const ang = rnd() * Math.PI * 2;
-      const dist = 16 + rnd() * 110;
-      const kind = rnd() < 0.4 ? 'crumb' : rnd() < 0.68 ? 'cone' : rnd() < 0.88 ? 'person' : 'hydrant';
-      this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, null, 1);
+    for (let ti = 0; ti < targets.length; ti++) {
+      const h = targets[ti];
+      const nOuter = this.online ? 70 : 120;
+      const nInner = this.online ? 40 : 60;
+      for (let i = 0; i < nOuter; i++) {
+        const ang = rnd() * Math.PI * 2;
+        const dist = 22 + rnd() * 260;
+        const kind = snacks[(rnd() * snacks.length) | 0];
+        const opts = kind === 'bike' || kind === 'bench' ? { orient: rnd() < 0.5 ? 'h' : 'v' } : null;
+        this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, opts, 1);
+      }
+      for (let i = 0; i < nInner; i++) {
+        const ang = rnd() * Math.PI * 2;
+        const dist = 16 + rnd() * 110;
+        const kind = rnd() < 0.4 ? 'crumb' : rnd() < 0.68 ? 'cone' : rnd() < 0.88 ? 'person' : 'hydrant';
+        this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, null, 1);
+      }
     }
   }
 
   _spawnStartPickups(rnd) {
-    // Always seed every buff type close to the player, plus extras.
-    for (const type of BUFF_TYPES) {
-      if (!this._spawnPickup(type, rnd, 70, true)) this._spawnPickup(type, rnd, 50, false);
+    // Space out pickups cleanly: 1 starter Speed near spawn, remaining buffs in wider rings + citywide.
+    this._spawnPickup('speed', rnd, 160, true, 300);
+    const others = ['magnet', 'grow', 'shield'];
+    for (let i = 0; i < others.length; i++) {
+      const minD = 260 + i * 110;
+      const maxD = minD + 260;
+      if (!this._spawnPickup(others[i], rnd, minD, true, maxD)) {
+        this._spawnPickup(others[i], rnd, 220, false);
+      }
     }
-    for (let k = 0; k < 2; k++) {
-      this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 100 + k * 40, true);
-    }
+    // Extra Speed + Gold coins well-spread across mid-town & outer blocks.
+    this._spawnPickup('speed', rnd, 380, true, 760);
     for (let k = 0; k < 3; k++) {
-      if (!this._spawnPickup(GOLD, rnd, 90 + k * 30, true)) this._spawnPickup(GOLD, rnd, 70, false);
+      if (!this._spawnPickup(GOLD, rnd, 280 + k * 140, true, 560 + k * 180)) {
+        this._spawnPickup(GOLD, rnd, 200, false);
+      }
     }
-    this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 220, false);
+    const extraCount = 4 + Math.round(((this.playerMods && this.playerMods.pickupSpawnBonus) || 0) * 8);
+    for (let k = 0; k < extraCount; k++) {
+      this._spawnPickup(this._rollBuffType(rnd), rnd, 260, false);
+    }
+  }
+
+  _rollBuffType(rnd) {
+    // Bias Speed ~2× vs other buffs.
+    const roll = rnd();
+    if (roll < 0.42) return 'speed';
+    if (roll < 0.62) return 'magnet';
+    if (roll < 0.81) return 'grow';
+    return 'shield';
   }
 
   _pickupTick(dt) {
     this._pickupT -= dt;
     if (this._pickupT > 0) return;
-    this._pickupT = PICKUP_EVERY;
-    if (this.pickups.length >= PICKUP_MAX) return;
+    const bonus = (this.playerMods && this.playerMods.pickupSpawnBonus) || 0;
+    const cap = PICKUP_MAX + Math.round(bonus * 12);
+    this._pickupT = (PICKUP_EVERY * 0.9) / (1 + bonus);
+    if (this.pickups.length >= cap) return;
     const rnd = this._refillRnd;
-    const type = rnd() < 0.78 ? BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0] : GOLD;
-    this._spawnPickup(type, rnd, 110, true);
+    const type = rnd() < 0.82 ? this._rollBuffType(rnd) : GOLD;
+    this._spawnPickup(type, rnd, 220, rnd() < 0.55, 620);
   }
 
-  /** Keep 2–3 buff pickups within a short drive of the player. */
+  /** Keep 2 well-spaced buff pickups within a comfortable drive of the player. */
   _ensureNearBuffs() {
     const h = this.player;
     if (!h || !h.alive) return;
+    const bonus = (this.playerMods && this.playerMods.pickupSpawnBonus) || 0;
+    const cap = PICKUP_MAX + Math.round(bonus * 12);
     let near = 0;
+    let nearSpeed = 0;
     for (let i = 0; i < this.pickups.length; i++) {
       const p = this.pickups[i];
       if (p.type === GOLD) continue;
-      if (dist2(p.x, p.y, h.x, h.y) < 380 * 380) near++;
+      if (dist2(p.x, p.y, h.x, h.y) < 540 * 540) {
+        near++;
+        if (p.type === 'speed') nearSpeed++;
+      }
     }
     const rnd = this._refillRnd;
     let guard = 0;
-    while (near < 3 && this.pickups.length < PICKUP_MAX && guard++ < 4) {
-      const type = BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0];
-      if (this._spawnPickup(type, rnd, 80, true)) near++;
-      else break;
+    while (near < 2 && this.pickups.length < cap && guard++ < 3) {
+      const type = nearSpeed < 1 && rnd() < 0.7 ? 'speed' : this._rollBuffType(rnd);
+      if (this._spawnPickup(type, rnd, 220, true, 520)) {
+        near++;
+        if (type === 'speed') nearSpeed++;
+      } else break;
     }
   }
 
-  /** Gentle pull so driving near a pickup finishes the grab. */
-  _pullPickups(dt) {
-    const list = this.pickups;
-    if (!list.length) return;
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      let best = null;
-      let bestD = PICKUP_PULL;
-      for (let j = 0; j < this.holes.length; j++) {
-        const h = this.holes[j];
-        if (!h.alive) continue;
-        const d = Math.hypot(p.x - h.x, p.y - h.y);
-        const reach = PICKUP_PULL + (h.isPlayer ? 40 : 0);
-        if (d < bestD && d < reach) {
-          bestD = d;
-          best = h;
-        }
-      }
-      if (!best || bestD < 4) continue;
-      const step = Math.min(bestD, PICKUP_PULL_SPEED * dt * (best.isPlayer ? 1.25 : 0.7));
-      const inv = 1 / bestD;
-      p.x += (best.x - p.x) * inv * step;
-      p.y += (best.y - p.y) * inv * step;
-    }
-  }
-
+  /** Pickups stay grounded (no suction) and are collected when the hole rim overlaps them. */
   _collectPickups() {
     const list = this.pickups;
     for (let i = list.length - 1; i >= 0; i--) {
       const p = list[i];
-      // Prefer the player so a bot sharing the tile can't snatch the toast/HUD feedback.
       let taker = null;
       let best = Infinity;
       for (let j = 0; j < this.holes.length; j++) {
         const h = this.holes[j];
         if (!h.alive) continue;
-        const reach = h.radius + (h.isPlayer ? 58 : 22);
+        const wideBoost = h.isPlayer && h.mods && h.mods.pickupMagnet ? 28 : 0;
+        const reach = this.effectiveRim(h) + (h.isPlayer ? 22 + wideBoost : 16);
         const d2 = dist2(h.x, h.y, p.x, p.y);
         if (d2 > reach * reach) continue;
         const rank = h.isPlayer ? d2 - 1e9 : d2;
@@ -1432,18 +2179,20 @@ export class World {
 
   _applyPickup(h, type) {
     const t = this.time;
+    const durMul = h.isPlayer && h.mods && h.mods.powerDurMult ? h.mods.powerDurMult : 1;
     if (type === GOLD) {
       h.goldCoins++;
     } else if (type === 'speed') {
-      h._speedUntil = t + POWERUPS.speed.dur;
+      h._speedUntil = t + POWERUPS.speed.dur * durMul;
     } else if (type === 'magnet') {
-      h._magnetUntil = t + POWERUPS.magnet.dur;
+      h._magnetUntil = t + POWERUPS.magnet.dur * durMul;
     } else if (type === 'shield') {
-      h._shieldUntil = t + POWERUPS.shield.dur;
-      h._protectUntil = Math.max(h._protectUntil, t + POWERUPS.shield.dur);
+      const dur = POWERUPS.shield.dur * durMul;
+      h._shieldUntil = t + dur;
+      h._protectUntil = Math.max(h._protectUntil, t + dur);
     } else if (type === 'grow') {
       if (h._growUntil <= t) h.targetRadius *= POWERUPS.grow.mult;
-      h._growUntil = t + POWERUPS.grow.dur;
+      h._growUntil = t + POWERUPS.grow.dur * durMul;
     }
     if (h.isPlayer && this.onPickup) this.onPickup(type);
   }
@@ -1459,21 +2208,104 @@ export class World {
     }
   }
 
-  /** Magnet: small props inside the pull radius slide into the hole, a few per frame. */
-  _magnet() {
-    const reach = POWERUPS.magnet.pull;
+  /**
+   * Prevent holes from overlapping buildings they are too small to swallow.
+   * Slides smoothly around the footprint and triggers a crisp 'Too big!' cue.
+   */
+  _resolveBuildingCollisions() {
+    const minX = HOLE_MIN_EDGE;
+    const maxX = this.width - HOLE_MIN_EDGE;
+    const minY = HOLE_MIN_EDGE;
+    const maxY = this.height - HOLE_MIN_EDGE;
+
     for (let hi = 0; hi < this.holes.length; hi++) {
       const h = this.holes[hi];
-      if (!h.alive || h._magnetUntil <= this.time) continue;
-      const near = this.grid.queryCircle(h.x, h.y, reach, this._nearBuf);
-      let pulled = 0;
-      for (let i = 0; i < near.length && pulled < 6; i++) {
-        const o = near[i];
-        if (!o.alive || o.state !== 'idle' || o.radius > h.radius * 0.92) continue;
-        if (dist2(o.x, o.y, h.x, h.y) > reach * reach) continue;
-        o.beginFall(h, this.rng);
-        this.falling.push(o);
-        pulled++;
+      if (!h.alive) continue;
+      const maxSwallow = h.radius * SWALLOW_RATIO;
+      const minClear = h.radius * 0.88;
+      let bumpedObj = null;
+      let bumpNx = 0;
+      let bumpNy = 0;
+
+      for (let pass = 0; pass < 2; pass++) {
+        const near = this.grid.queryCircle(h.x, h.y, h.radius + 95, this._nearBuf);
+        let hitAny = false;
+        for (let i = 0; i < near.length; i++) {
+          const o = near[i];
+          if (!o.alive || o.state === 'falling' || o.state === 'tipping' || o.state === 'gone') continue;
+          if (o.radius < SOLID_MIN_RADIUS || o.radius <= maxSwallow) continue;
+          const hx = Math.max(16, o.fw * 0.45);
+          const hy = Math.max(14, o.halfD * 0.88);
+          const cx = Math.max(o.x - hx, Math.min(o.x + hx, h.x));
+          const cy = Math.max(o.y - hy, Math.min(o.y + hy, h.y));
+          let dx = h.x - cx;
+          let dy = h.y - cy;
+          let d = Math.hypot(dx, dy);
+          if (d >= minClear) continue;
+
+          let nx;
+          let ny;
+          let push;
+          if (d > 1e-4) {
+            nx = dx / d;
+            ny = dy / d;
+            push = minClear - d;
+          } else {
+            // Hole center inside box: push out along nearest face.
+            const penL = h.x - (o.x - hx);
+            const penR = o.x + hx - h.x;
+            const penT = h.y - (o.y - hy);
+            const penB = o.y + hy - h.y;
+            const m = Math.min(penL, penR, penT, penB);
+            if (m === penL) {
+              nx = -1;
+              ny = 0;
+              push = penL + minClear;
+            } else if (m === penR) {
+              nx = 1;
+              ny = 0;
+              push = penR + minClear;
+            } else if (m === penT) {
+              nx = 0;
+              ny = -1;
+              push = penT + minClear;
+            } else {
+              nx = 0;
+              ny = 1;
+              push = penB + minClear;
+            }
+          }
+
+          h.x = Math.max(minX, Math.min(maxX, h.x + nx * push));
+          h.y = Math.max(minY, Math.min(maxY, h.y + ny * push));
+          // Cancel ONLY the inward velocity component so the hole slides cleanly along the wall.
+          const vn = h.vx * nx + h.vy * ny;
+          if (vn < 0) {
+            h.vx -= vn * nx;
+            h.vy -= vn * ny;
+          }
+          hitAny = true;
+          if (!bumpedObj) {
+            bumpedObj = o;
+            bumpNx = nx;
+            bumpNy = ny;
+          }
+        }
+        if (!hitAny) break;
+      }
+
+      if (bumpedObj) {
+        if (bumpedObj.state === 'idle') {
+          bumpedObj.beginWobble(h);
+          this.wobbling.push(bumpedObj);
+        }
+        h._bumpT = 0.22;
+        h._bumpAng = Math.atan2(-bumpNy, -bumpNx);
+        if (h.isPlayer && this.time - h._tooBigAt > 0.9) {
+          h._tooBigAt = this.time;
+          this.particles.tooBigPop(h.x, h.y, h.radius);
+          if (this.sfx && this.sfx.bump) this.sfx.bump();
+        }
       }
     }
   }
@@ -1551,14 +2383,23 @@ export class World {
     }
   }
 
-  /** Soften early bot gains so a decent human can stay competitive; no late clawback. */
+  /**
+   * Soften early bot gains so a decent human can stay competitive.
+   * When the (possibly upgraded) player runs away, trailing bots get a mild catch-up bump
+   * instead of staying soft forever — keeps leader pressure without clawing player score.
+   */
   _botGainScale(h) {
     if (!h || h.isPlayer) return 1;
-    if (this.time >= 85) return 1;
     const p = this.player;
     if (!p) return 1;
     const ref = Math.max(p.score, 1);
     const ratio = h.score / ref;
+    // Trailing bots vs a runaway leader: mild mid/late catch-up (no early snowball).
+    if (ratio < 0.65 && this.time >= 50) {
+      if (this.time >= 80) return ratio < 0.5 ? 1.16 : 1.08;
+      return ratio < 0.5 ? 1.1 : 1.04;
+    }
+    if (this.time >= 85) return 1;
     if (this.time < 50) {
       if (ratio > 1.25) return 0.4;
       if (ratio > 1.05) return 0.62;
@@ -1567,6 +2408,59 @@ export class World {
     if (ratio > 1.7) return 0.75;
     if (ratio > 1.35) return 0.88;
     return 1;
+  }
+
+  /**
+   * When the player drifts over sparse outskirts, point faintly back toward denser
+   * city and ease a soft inland nudge — never a hard rubber-band.
+   */
+  _updateDensityHint() {
+    const p = this.player;
+    if (!p || !p.alive) {
+      this.densityHint = null;
+      if (p) {
+        p._nudgeX = 0;
+        p._nudgeY = 0;
+      }
+      return;
+    }
+    const near = this.grid.queryCircle(p.x, p.y, 160, this._nearBuf);
+    let edible = 0;
+    const maxR = p.radius * SWALLOW_RATIO;
+    for (let i = 0; i < near.length; i++) {
+      const o = near[i];
+      if (
+        o.alive &&
+        o.state !== 'falling' &&
+        o.state !== 'tipping' &&
+        o.state !== 'gone' &&
+        o.radius <= maxR &&
+        dist2(o.x, o.y, p.x, p.y) <= 160 * 160
+      ) {
+        edible++;
+      }
+    }
+    const { N, M, C } = LAYOUT;
+    const cx = M + ((N - 1) / 2) * C;
+    const cy = M + ((N - 1) / 2) * C;
+    const onRim = p.x < M + C * 1.2 || p.y < M + C * 1.2 || p.x > this.width - M - C * 1.2 || p.y > this.height - M - C * 1.2;
+    if (edible >= 6 && !onRim) {
+      this.densityHint = null;
+      p._nudgeX = 0;
+      p._nudgeY = 0;
+      return;
+    }
+    this.densityHint = { x: cx, y: cy, label: 'Town', sparse: edible < 4 };
+    if (edible < 4 && onRim) {
+      const dx = cx - p.x;
+      const dy = cy - p.y;
+      const len = Math.hypot(dx, dy) || 1;
+      p._nudgeX = (dx / len) * 26;
+      p._nudgeY = (dy / len) * 26;
+    } else {
+      p._nudgeX = 0;
+      p._nudgeY = 0;
+    }
   }
 
   _emitTrails(dt) {
@@ -1589,57 +2483,191 @@ export class World {
     for (let hi = 0; hi < this.holes.length; hi++) {
       const hole = this.holes[hi];
       if (!hole.alive) continue;
-      const near = this.grid.queryCircle(hole.x, hole.y, hole.radius + 12, this._nearBuf);
+      const effR = this.effectiveRim(hole);
+      const near = this.grid.queryCircle(hole.x, hole.y, effR + 48, this._nearBuf);
       for (let i = 0; i < near.length; i++) {
         const o = near[i];
-        if (o.alive && o.state !== 'falling') this._trySwallowObject(hole, o, rng);
+        if (o.alive && o.state !== 'falling' && o.state !== 'tipping') this._trySwallowObject(hole, o, rng, effR);
       }
     }
   }
 
-  _trySwallowObject(hole, obj, rng) {
-    if (obj.state === 'falling' || obj.state === 'gone') return;
+  /**
+   * Pure physical overhang check — ZERO suction.
+   * - Too big for the opening: sits on solid ground or wobbles gently at the rim.
+   * - Partial overhang: tips toward the hole and catches on the lip until more overhangs.
+   * - Majority overhang (center of mass crosses inside the rim): topples over the edge
+   *   and accelerates downward under gravity.
+   */
+  _trySwallowObject(hole, obj, rng, effR = this.effectiveRim(hole)) {
+    if (obj.state === 'falling' || obj.state === 'tipping' || obj.state === 'gone') return;
+    const footR = Math.max(obj.fw, obj.halfD * 2) * 0.5;
+    const edgeTouch = effR + footR * 0.82;
     const d2 = dist2(hole.x, hole.y, obj.x, obj.y);
-    const r = hole.radius;
-    const rim = r + obj.radius * 0.4;
-    if (d2 > rim * rim) return;
-    // Too big: tip on the lip so the player sees the refusal.
-    if (obj.radius > r * 0.92) {
+    if (d2 > edgeTouch * edgeTouch) return;
+    const d = Math.sqrt(d2);
+
+    // Too big to fit through the opening: stays on solid ground, only wobbles lightly at the rim.
+    if (obj.radius > effR * SWALLOW_RATIO) {
+      const rimOver = clamp((edgeTouch - d) / Math.max(footR * 0.9, 10), 0, 0.55);
       if (obj.state === 'idle') {
-        obj.beginWobble(hole);
+        obj.beginWobble(hole, rimOver);
         this.wobbling.push(obj);
+      } else if (obj.state === 'wobbling' && obj.wobbleHole === hole) {
+        obj.overhang = rimOver;
       }
       return;
     }
-    // Swallowable: start the tip/fall as soon as the object overlaps the opening
-    // so the tip, tilt and drop are visible outside the rim (~250–400 ms).
-    if (d2 < (r * 1.06) * (r * 1.06)) {
-      obj.beginFall(hole, rng);
-      this.falling.push(obj);
-      this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 40), this.reducedMotion ? 2 : 5);
-    } else if (obj.state === 'idle') {
-      obj.beginWobble(hole);
-      this.wobbling.push(obj);
+
+    // Overhang threshold: center of mass must cross past the effective rim to commit a tip.
+    // Small props tip sooner; bulkier props catch/wobble on the rim first.
+    const tipR = footR < effR * 0.35 ? effR * 0.98 : effR * 0.92;
+    if (d <= tipR) {
+      this._startPropTip(obj, hole, rng);
+    } else {
+      const span = Math.max(edgeTouch - tipR, 6);
+      const over = clamp((edgeTouch - d) / span, 0.08, 1);
+      if (obj.state === 'idle') {
+        obj.beginWobble(hole, over);
+        this.wobbling.push(obj);
+      } else if (obj.state === 'wobbling' && obj.wobbleHole === hole) {
+        obj.overhang = over;
+      }
     }
+  }
+
+  /** Begin the readable rim-lean tip; gravity drop follows after ~250–400ms. */
+  _startPropTip(obj, hole, rng) {
+    if (!obj || !obj.alive || obj.state === 'tipping' || obj.state === 'falling' || obj.state === 'gone') return;
+    // Drop out of the wobble list if present.
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    if (this.reducedMotion) {
+      // Reduced motion: skip the long lean, still tip briefly then fall.
+      obj.beginTip(hole, rng || this.rng);
+      obj.tipCommitDur = 0.08;
+      this.wobbling.push(obj);
+      return;
+    }
+    obj.beginTip(hole, rng || this.rng);
+    this.wobbling.push(obj);
+    if (this.online && !this.isClient) {
+      this._netFallDelta.push([obj.id, hole.id]);
+      this._netAllEaten.push(obj.id);
+    }
+    this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 28), 2);
+  }
+
+  _releaseTipIntoFall(obj) {
+    if (!obj || obj.state !== 'tipping') return;
+    const hole = obj.wobbleHole;
+    if (!hole || !hole.alive) {
+      this._removeObject(obj);
+      return;
+    }
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    obj.beginFall(hole, this.rng);
+    this.falling.push(obj);
+    this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 36), this.reducedMotion ? 2 : 4);
+  }
+
+  /** Online client hook: mirror a host-confirmed prop tip-and-fall locally. */
+  triggerRemoteFall(objId, holeId) {
+    const obj = this.objectById(objId);
+    if (!obj || !obj.alive || obj.state === 'tipping' || obj.state === 'falling' || obj.state === 'gone') return;
+    const hole = this.holeById(holeId) || this.player;
+    if (!hole) {
+      this._removeObject(obj);
+      return;
+    }
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    obj.beginTip(hole, this.rng);
+    this.wobbling.push(obj);
   }
 
   _updateWobbling(dt) {
     const list = this.wobbling;
+    const rm = this.reducedMotion ? 0.35 : 1;
     for (let i = list.length - 1; i >= 0; i--) {
       const o = list[i];
       const h = o.wobbleHole;
-      let keep = o.state === 'wobbling' && o.alive && h && h.alive;
-      if (keep) {
-        const rim = h.radius + o.radius * 0.5;
-        keep = dist2(h.x, h.y, o.x, o.y) < rim * rim;
+
+      // Committed tip: ramp a big readable lean, then release into the pit.
+      if (o.state === 'tipping') {
+        if (!h || !h.alive || !o.alive) {
+          list[i] = list[list.length - 1];
+          list.pop();
+          continue;
+        }
+        o.tipCommitT += dt;
+        const dur = Math.max(0.18, o.tipCommitDur || 0.32);
+        const u = Math.min(1, o.tipCommitT / dur);
+        // Ease-out lean so the tip settles visibly before the drop.
+        const ease = 1 - (1 - u) * (1 - u);
+        const target = (o.tipTargetAngle || 0.7) * rm;
+        o.tipAngle = o.tipAngle * (1 - ease) + target * ease;
+        o.angle = o.tipAngle;
+        // Tiny settle into the lip while tipping (not suction — just losing support).
+        o.fallZ = Math.min(6, u * u * 5);
+        if (u >= 1) {
+          this._releaseTipIntoFall(o);
+          // Object moved to falling list; remove from wobbling.
+          if (list[i] === o) {
+            list[i] = list[list.length - 1];
+            list.pop();
+          }
+        }
+        continue;
       }
-      if (keep) {
-        o.wobbleT += dt;
-      } else {
-        if (o.state === 'wobbling') {
+
+      let touching = o.state === 'wobbling' && o.alive && h && h.alive;
+      let targetLean = 0;
+      if (touching) {
+        const effR = this.effectiveRim(h);
+        const footR = Math.max(o.fw, o.halfD * 2) * 0.5;
+        const rim = effR + footR * 0.85;
+        const d = Math.hypot(h.x - o.x, h.y - o.y);
+        if (d < rim) {
+          o.wobbleT += dt;
+          const tooBig = o.radius > effR * SWALLOW_RATIO;
+          // Bigger props rock harder at the rim so partial overhang is obvious.
+          const sizeBoost = clamp(o.radius / 55, 0.7, 1.55);
+          const maxLean = (tooBig ? 0.22 : 0.48) * sizeBoost;
+          const side = Math.abs(h.x - o.x) > 2 ? Math.sign(h.x - o.x) : (o.id & 1 ? 1 : -1);
+          const rock = Math.sin(o.wobbleT * 11 + o.id) * (tooBig ? 0.07 : 0.09) * sizeBoost;
+          targetLean = (side * (0.08 + o.overhang * maxLean) + rock) * rm;
+        } else {
+          touching = false;
+        }
+      }
+      if (o.state === 'wobbling') {
+        // Spring-damper tilts toward rim while overhanging, rocks back upright when released.
+        const kSpring = touching ? 28 : 48;
+        const kDamp = touching ? 5.5 : 9;
+        o.tipVel += ((targetLean - o.tipAngle) * kSpring - o.tipVel * kDamp) * dt;
+        o.tipAngle += o.tipVel * dt;
+        o.angle = o.tipAngle;
+        if (!touching && Math.abs(o.tipAngle) < 0.01 && Math.abs(o.tipVel) < 0.05) {
           o.state = 'idle';
           o.wobbleHole = null;
+          o.tipAngle = 0;
+          o.tipVel = 0;
+          o.overhang = 0;
+          list[i] = list[list.length - 1];
+          list.pop();
         }
+      } else {
         list[i] = list[list.length - 1];
         list.pop();
       }
@@ -1657,6 +2685,7 @@ export class World {
 
   _trySwallowHole(a, b) {
     if (!a.alive || !b.alive) return;
+    if (a.team >= 0 && a.team === b.team) return;
     if (b._protectUntil > this.time) return;
     const needRatio = a.isPlayer ? 1.02 : 1.05;
     if (a.radius < b.radius * needRatio) return;
@@ -1666,7 +2695,7 @@ export class World {
     const scale = this._botGainScale(a);
     const mass = b.radius * 0.45;
     let bonus = Math.round(b.score * 0.35) + 50;
-    if (!a.isPlayer) {
+    if (!a.isHuman) {
       // Hole-on-hole transfers are the main snowball — keep them modest for bots.
       bonus = Math.round(bonus * (this.time < 45 ? 0.22 : 0.4) * scale);
     }
@@ -1674,7 +2703,7 @@ export class World {
     a.score += bonus;
     const victimR = b.radius;
     b.alive = false;
-    if (b.isPlayer) {
+    if (b.isHuman) {
       // Soft respawn: keep score, come back at ~60% prior size with protection.
       b._deathRadius = victimR;
       b._respawnRadius = Math.max(24, victimR * 0.6);
@@ -1694,9 +2723,18 @@ export class World {
     if (this.onGulp) this.onGulp(a, 'hole', b);
   }
 
-  _updateFalling(dt) {
-    const slow = this.reducedMotion ? 0.7 : 1;
+  /**
+   * Lightweight rigid-body tip-and-drop simulation (60fps, zero per-frame allocations):
+   *  - Gravity accelerates props downward (vz += g*dt, fallZ += vz*dt).
+   *  - Rim-edge torque tips props around the lip, then tumbles freely as they clear the rim.
+   *  - Inner pit wall keeps falling props inside the moving hole without horizontal suction.
+   *  - Light O(k^2) collisions between props falling together jostle & impart counter-spin.
+   */
+  _updateFalling(dt, visualOnly = false) {
+    const rm = this.reducedMotion;
     const list = this.falling;
+
+    // 1) Integrate gravity, rim torque, and inner pit-wall containment.
     for (let i = list.length - 1; i >= 0; i--) {
       const o = list[i];
       const h = o.wobbleHole;
@@ -1706,17 +2744,96 @@ export class World {
         list.pop();
         continue;
       }
-      // ~350–450 ms: lean in, slide to center, then drop.
-      const sizeK = 1 / (1 + o.radius / 220);
-      const rate = (2.35 + 0.45 * sizeK) * slow;
-      o.fallDepth += dt * rate;
-      // base slides from where it stood toward the (moving) hole center
-      const k = Math.min(1, o.fallDepth / 0.78);
-      const e = k * k * (3 - 2 * k) * 0.98;
-      o.x = o.fx0 + (h.x - o.fx0) * e;
-      o.y = o.fy0 + (h.y - o.fy0) * e;
+      o.fallTime += dt;
+      // Soft early gravity so the tipped prop stays readable as it sinks; then accelerates.
+      const early = o.fallZ < 28;
+      const grav = rm ? (early ? 220 : 400) : (early ? 260 : 480);
+      o.vz += grav * dt;
+      o.fallZ += o.vz * dt;
 
-      if (o.fallDepth >= 1) {
+      // Torque about the rim edge while clearing the lip, then damped free tumble.
+      const lipClearZ = Math.max(22, o.height * 0.55);
+      if (o.fallZ < lipClearZ) {
+        o.angVel += o.spin * 7.5 * dt;
+      } else {
+        o.angVel *= Math.max(0, 1 - 1.2 * dt);
+      }
+      o.angle += o.angVel * dt * (rm ? 0.28 : 1);
+
+      // Pure topple momentum + air drag (NO suction toward center!).
+      o.x += o.vx * dt;
+      o.y += o.vy * dt;
+      const drag = Math.max(0, 1 - 2.4 * dt);
+      o.vx *= drag;
+      o.vy *= drag;
+
+      // Inner pit wall containment: once below ground, the hole's moving wall nudges
+      // the falling body inward rather than letting it clip through solid earth.
+      if (o.fallZ > 3) {
+        const wallR = Math.max(2, h.radius - Math.min(o.radius * 0.38, h.radius * 0.62));
+        const dx = o.x - h.x;
+        const dy = o.y - h.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > wallR && dist > 1e-4) {
+          const nx = dx / dist;
+          const ny = dy / dist;
+          o.x = h.x + nx * wallR;
+          o.y = h.y + ny * wallR;
+          const vOut = o.vx * nx + o.vy * ny;
+          if (vOut > 0) {
+            o.vx -= nx * vOut * 1.25;
+            o.vy -= ny * vOut * 1.25;
+            o.angVel += (nx * o.vy - ny * o.vx) * 0.015;
+          }
+        }
+      }
+
+      // Deeper pit so props stay partially visible longer while scaling into darkness.
+      const pitDepth = Math.max(78, h.radius * 1.85 + o.height * 0.85);
+      o.fallDepth = Math.min(1, o.fallZ / pitDepth);
+    }
+
+    // 2) Light collisions between props falling together into the same hole.
+    if (!rm && list.length > 1) {
+      const cap = Math.min(list.length, 24);
+      for (let i = 0; i < cap; i++) {
+        const a = list[i];
+        for (let j = i + 1; j < cap; j++) {
+          const b = list[j];
+          if (a.wobbleHole !== b.wobbleHole) continue;
+          const dz = Math.abs(a.fallZ - b.fallZ);
+          const zBand = Math.max(16, (a.radius + b.radius) * 0.65);
+          if (dz > zBand) continue;
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const minSep = Math.max(6, (a.radius + b.radius) * 0.52);
+          const d2 = dx * dx + dy * dy;
+          if (d2 >= minSep * minSep || d2 < 1e-4) continue;
+          const d = Math.sqrt(d2);
+          const nx = dx / d;
+          const ny = dy / d;
+          const push = (minSep - d) * 0.45;
+          a.x -= nx * push;
+          a.y -= ny * push;
+          b.x += nx * push;
+          b.y += ny * push;
+          const imp = 28;
+          a.vx -= nx * imp;
+          a.vy -= ny * imp;
+          b.vx += nx * imp;
+          b.vy += ny * imp;
+          a.angVel -= 1.4;
+          b.angVel += 1.4;
+        }
+      }
+    }
+
+    // 3) Finish props that reached the bottom of the pit.
+    for (let i = list.length - 1; i >= 0; i--) {
+      const o = list[i];
+      if (o.fallDepth < 1) continue;
+      const h = o.wobbleHole;
+      if (!visualOnly && h && h.alive) {
         const scale = this._botGainScale(h);
         h.growFromMass(o.mass, scale);
         const pts = Math.round(o.score * scale);
@@ -1733,23 +2850,48 @@ export class World {
         h.eaten++;
         if (h.isPlayer) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(h, o.kind, o);
-        this._removeObject(o);
-        list[i] = list[list.length - 1];
-        list.pop();
+      } else if (visualOnly && h && h.alive) {
+        const big = o.radius > h.radius * 0.32 || o.radius > 22;
+        if (this.time - (h.puffAt || -1) > 0.16 || big) {
+          h.puffAt = this.time;
+          this.particles.puff(h.x, h.y, h.radius, Math.min(1.1, 0.55 + o.radius / h.radius), this.reducedMotion, puffFx(h));
+        }
+        if (h.isPlayer) this.sfx.gulp(o.radius);
       }
+      this._removeObject(o);
+      list[i] = list[list.length - 1];
+      list.pop();
     }
   }
 
-  /** Soft respawn: keep score, return at ~60% prior radius with 2s protection. */
   _respawnPlayer() {
-    const p = this.player;
+    this._respawnHole(this.player);
+  }
+
+  /** Soft respawn: keep score, return at ~60% prior radius with safe protection. */
+  _respawnHole(p) {
     if (!p || p.alive) return;
+    const r = Math.max(24, p._respawnRadius || (p._deathRadius || 40) * 0.6);
     let bestX = p.x;
     let bestY = p.y;
     let best = -1;
-    for (let t = 0; t < 28; t++) {
+    for (let t = 0; t < 36; t++) {
       const x = 180 + this.rng() * (this.width - 360);
       const y = 180 + this.rng() * (this.height - 360);
+      if (this._inRiver(x, y, 28)) continue;
+      // Avoid respawning inside a solid unswallowable building.
+      const near = this.grid.queryCircle(x, y, r + 80, this._refillBuf);
+      let blocked = false;
+      for (let k = 0; k < near.length; k++) {
+        const o = near[k];
+        if (o.alive && o.radius >= SOLID_MIN_RADIUS && o.radius > r * SWALLOW_RATIO) {
+          if (Math.abs(o.x - x) < o.fw * 0.5 + r && Math.abs(o.y - y) < o.halfD + r) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) continue;
       let md = Infinity;
       for (let i = 0; i < this.holes.length; i++) {
         const h = this.holes[i];
@@ -1763,7 +2905,6 @@ export class World {
         bestY = y;
       }
     }
-    const r = Math.max(24, p._respawnRadius || (p._deathRadius || 40) * 0.6);
     p.x = bestX;
     p.y = bestY;
     p.vx = 0;
@@ -1774,7 +2915,8 @@ export class World {
     p.squash = 1;
     p.squashT = 0;
     p._respawnAt = 0;
-    p._protectUntil = this.time + 2;
+    const prot = p.mods && p.mods.respawnProtect ? p.mods.respawnProtect : 2;
+    p._protectUntil = this.time + prot;
     p.clearTarget();
   }
 
@@ -1785,6 +2927,7 @@ export class World {
     }
     o.alive = false;
     o.state = 'gone';
+    this.objectByIdMap.delete(o.id);
     this.grid.remove(o);
   }
 
@@ -1793,11 +2936,13 @@ export class World {
       .filter((h) => h.alive || h.score > 0)
       .map((h) => ({
         id: h.id,
+        sid: h.sid || '',
         name: h.name,
         score: h.score,
         radius: h.radius,
         alive: h.alive,
         isPlayer: h.isPlayer,
+        team: h.team,
       }))
       .sort((a, b) => b.score - a.score || b.radius - a.radius);
   }
