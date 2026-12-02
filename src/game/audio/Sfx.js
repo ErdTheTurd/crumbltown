@@ -1,0 +1,79 @@
+/**
+ * Tiny original WebAudio gulps — no external samples, no copied game sounds.
+ */
+export class Sfx {
+  constructor() {
+    this.ctx = null;
+    this.enabled = true;
+    this.reduced = false;
+  }
+
+  ensure() {
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    this.ctx = new AC();
+  }
+
+  resume() {
+    this.ensure();
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  }
+
+  gulp(size = 1) {
+    if (!this.enabled || this.reduced) return;
+    this.ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    osc.type = 'triangle';
+    const base = 180 + Math.min(size, 80) * 1.2;
+    osc.frequency.setValueAtTime(base * 1.6, t0);
+    osc.frequency.exponentialRampToValueAtTime(base * 0.55, t0 + 0.12);
+    filter.type = 'lowpass';
+    filter.frequency.value = 900;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.2);
+
+    // soft noise puff
+    const len = Math.floor(ctx.sampleRate * 0.08);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const noise = ctx.createBufferSource();
+    noise.buffer = buf;
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.04, t0);
+    ng.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.08);
+    noise.connect(ng);
+    ng.connect(ctx.destination);
+    noise.start(t0);
+  }
+
+  ui() {
+    if (!this.enabled) return;
+    this.ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 520;
+    gain.gain.setValueAtTime(0.06, t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.1);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.12);
+  }
+}
