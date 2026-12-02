@@ -124,6 +124,7 @@ function testRespawn() {
   p.score = 1800;
   p.radius = p.targetRadius = 40;
   const kept = p.score;
+  const expectR = 40 * 0.6;
 
   let predator = null;
   for (const h of world.holes) {
@@ -141,20 +142,34 @@ function testRespawn() {
   if (p.alive) throw new Error('player should be dead after swallow');
   if (p._respawnAt <= 0) throw new Error('respawn not scheduled');
   if (p.score !== kept) throw new Error(`score not kept: ${p.score} vs ${kept}`);
-  if (p.radius > 24.01) throw new Error('player should shrink while waiting to respawn');
+  if (Math.abs(p._respawnRadius - expectR) > 0.01) {
+    throw new Error(`respawn radius should be 60%: ${p._respawnRadius}`);
+  }
 
   const deadline = world.time + 2.05;
   while (world.time < deadline && !p.alive) {
-    // Bots still move; player is dead.
     world.step(DT);
   }
   if (!p.alive) throw new Error(`player did not respawn by t=${world.time.toFixed(2)}`);
   if (p.score !== kept) throw new Error(`score lost on respawn: ${p.score}`);
-  if (p.radius > 26 || p.targetRadius > 26) throw new Error(`respawn not small: r=${p.radius}`);
+  if (Math.abs(p.radius - expectR) > 0.5) {
+    throw new Error(`respawn not ~60%: r=${p.radius}`);
+  }
+  if (p._protectUntil < world.time + 1.5) {
+    throw new Error(`missing spawn protection: until=${p._protectUntil} t=${world.time}`);
+  }
+
+  // Protection blocks swallows.
+  predator.x = p.x;
+  predator.y = p.y;
+  predator.radius = predator.targetRadius = 80;
+  world._trySwallowHole(predator, p);
+  if (!p.alive) throw new Error('protected player was swallowed');
 
   // Round-end path should also revive if still dead.
   p.alive = false;
   p._respawnAt = world.time + 5;
+  p._respawnRadius = expectR;
   p.score = kept;
   world.timeLeft = 0;
   world.running = true;
@@ -162,7 +177,7 @@ function testRespawn() {
   if (!p.alive) throw new Error('round-end did not force respawn');
   if (p.score !== kept) throw new Error('round-end respawn lost score');
 
-  return { ok: true, kept, radius: p.radius };
+  return { ok: true, kept, radius: p.radius, protectUntil: p._protectUntil };
 }
 
 console.log('Running respawn test…');

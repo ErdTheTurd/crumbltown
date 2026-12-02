@@ -7,7 +7,7 @@ export const BOT_PROFILES = [
   },
   {
     type: 'hunter',
-    names: ['Pounce', 'Snap', 'Gulp', 'Chase'],
+    names: ['Pounce', 'Snap', 'Burrow', 'Chase'],
   },
   {
     type: 'cautious',
@@ -40,6 +40,7 @@ export function updateBot(hole, world, dt, rng) {
   for (let i = 0; i < holes.length; i++) {
     const other = holes[i];
     if (!other.alive || other === hole) continue;
+    const spawnProtected = other._protectUntil > world.time;
     const d2 = dist2(hole.x, hole.y, other.x, other.y);
 
     // Fear — cautious reacts farther and harder
@@ -57,7 +58,8 @@ export function updateBot(hole, world, dt, rng) {
       fleeW += w;
     }
 
-    // Hunt — only hunters, and they commit hard
+    // Hunt — only hunters, and they commit hard. Skip spawn-protected players.
+    if (spawnProtected && other.isPlayer) continue;
     if (type === 'hunter' && other.radius < hole.radius * 0.92) {
       const huntRange = 720 + hole.radius * 5;
       if (d2 < huntRange * huntRange) {

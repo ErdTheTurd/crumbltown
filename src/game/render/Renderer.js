@@ -145,18 +145,16 @@ export class Renderer {
     this.ground.warm(this.camera, this.level);
   }
 
-  /** Pick the bake level for the camera's zoom and ease the drawn zoom onto it. */
+  /** Pick the bake level for the camera's zoom. Drawn zoom snaps to it for 1:1 blits. */
   _updateLevel(dt, snap) {
     const zd = this.camera.zoom * this.dpr;
-    if (snap || this._snapLevel || Math.abs(zd / this.level - 1) > 0.06) {
+    // Wider hysteresis so growth zoom-out doesn't thrash bake levels every few seconds.
+    if (snap || this._snapLevel || Math.abs(zd / this.level - 1) > 0.1) {
       this.level = quantize(zd);
-      if (snap || this._snapLevel) this.zr = this.level;
       this._snapLevel = false;
     }
-    if (this.zr !== this.level) {
-      this.zr *= Math.pow(this.level / this.zr, Math.min(1, dt * 7));
-      if (Math.abs(this.zr / this.level - 1) < 0.004) this.zr = this.level;
-    }
+    // Always draw at the bake level — scaled blits during zoom easing caused 38–45 fps dips.
+    this.zr = this.level;
     this.sprites.setLevel(this.level);
     this.camera.vz = this.zr / this.dpr;
   }
@@ -186,11 +184,12 @@ export class Renderer {
     const oy = Math.round((cam.viewH / 2) * dpr - cam.y * T * z);
     const sprites = this.sprites;
     const early = world.time < 22;
-    sprites.beginFrame(exact ? (early ? 10 : 6) : early ? 4 : 2);
+    const title = this._titleMode;
+    sprites.beginFrame(exact ? (early || title ? 8 : 10) : title ? 2 : 4);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    this.ground.draw(ctx, cam, z, this.level, ox, oy, early);
+    this.ground.draw(ctx, cam, z, this.level, ox, oy, early && !title);
 
     // hole draw slots in the depth order (their far rim)
     const holes = this._holeOrder;
@@ -219,7 +218,25 @@ export class Renderer {
       if (objs[mid].key < topY) lo = mid + 1;
       else hi = mid;
     }
-    const tinyCut = z < 0.7 ? 7 : 0;
+    // LOD uses CSS zoom (cam.vz), not device bake scale — zoom-out is when fill hurts.
+    const lodZ = cam.vz;
+    const tinyCut = title
+      ? lodZ < 1.1
+        ? 16
+        : 12
+      : lodZ < 0.55
+        ? 24
+        : lodZ < 0.7
+          ? 18
+          : lodZ < 0.9
+            ? 13
+            : lodZ < 1.1
+              ? 9
+              : lodZ < 1.3
+                ? 6
+                : 0;
+    const lodStride = title || lodZ < 0.9 ? 2 : lodZ < 1.15 ? 2 : 1;
+    const lodMaxR = lodZ < 0.7 ? 42 : lodZ < 0.9 ? 30 : 20;
     let hiIdx = 0;
     let drawn = 0;
     for (let i = lo; i < objs.length; i++) {
@@ -232,6 +249,8 @@ export class Renderer {
       if (!o.alive || o.state === 'falling') continue;
       if (o.x < cam.x - halfW || o.x > cam.x + halfW) continue;
       if (o.radius < tinyCut) continue;
+      // At low zoom, skip every other mid-size idle prop to cut fill.
+      if (lodStride > 1 && o.state === 'idle' && o.radius < lodMaxR && (o.id & 1) === 1) continue;
       const s = sprites.get(o);
       const sc = z / s.scale;
       const bx = o.x * z + ox;
@@ -431,21 +450,23 @@ export class Renderer {
   _drawFalling(ctx, o, h, z, ox, oy) {
     const s = this.sprites.get(o);
     const d = o.fallDepth;
-    // Tip 0–0.4, then sink below the rim — readable over ~250–400 ms.
-    const tip = Math.min(1, d / 0.4);
-    const u = Math.max(0, Math.min(1, (d - 0.22) / 0.78));
+    // Lean in (0–0.35), hold with a slight scale-up, then drop — ~350–450 ms.
+    const tip = Math.min(1, d / 0.35);
+    const u = Math.max(0, Math.min(1, (d - 0.28) / 0.72));
     const sink = u * u * (3 - 2 * u);
     const bx = o.x * z + ox;
-    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.45) * z;
-    const angle = o.fallDirX * tip * 1.65 + o.spin * (tip * 0.35 + sink * 0.85);
-    const sc = 1 - 0.2 * tip - 0.5 * sink;
-    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.55 - tip * 0.12;
+    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.55) * z;
+    const angle = o.fallDirX * tip * 1.85 + o.spin * (tip * 0.4 + sink * 0.9);
+    // Scale up while tipping so the gulp reads, then shrink as it drops.
+    const plump = 1 + 0.22 * tip * (1 - sink);
+    const sc = plump * (1 - 0.58 * sink);
+    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.5 - tip * 0.1;
     const cos = Math.cos(angle) * sc;
     const sin = Math.sin(angle) * sc;
     ctx.setTransform(cos, sin, -sin * squashY, cos * squashY, bx, by);
     const ks = z / s.scale;
     ctx.drawImage(s.canvas, -s.ax * ks, -s.ay * ks, s.cw * ks, s.ch * ks);
-    const dark = 0.18 * tip + 0.82 * sink;
+    const dark = 0.12 * tip + 0.88 * sink;
     if (dark > 0.02) {
       const ds = this.sprites.dark(o);
       const kd = z / ds.scale;
@@ -498,6 +519,7 @@ export class Renderer {
   _drawParticles(ctx, world, z, ox, oy) {
     const items = world.particles.items;
     const dpr = this.dpr;
+    const crumbs = this._crumbs || (this._crumbs = makeCrumbSprites());
     for (let i = 0; i < items.length; i++) {
       const p = items[i];
       if (!p.alive) continue;
@@ -507,7 +529,12 @@ export class Renderer {
       if (p.kind === 'dust') {
         const size = p.size * z * (1 + t * 0.9);
         ctx.globalAlpha = (1 - t) * 0.75;
-        ctx.drawImage(this._dust[p.tone], sx - size, sy - size * 0.8, size * 2, size * 1.6);
+        ctx.drawImage(this._dust[p.tone % this._dust.length], sx - size, sy - size * 0.8, size * 2, size * 1.6);
+      } else if (p.kind === 'crumb') {
+        const size = p.size * z * (1 + t * 0.35);
+        ctx.globalAlpha = (1 - t) * 0.9;
+        const spr = crumbs[p.tone % crumbs.length];
+        ctx.drawImage(spr, sx - size, sy - size, size * 2, size * 2);
       } else {
         const c = this._popCanvas(p.text);
         ctx.globalAlpha = t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3;
@@ -543,6 +570,7 @@ export class Renderer {
   }
 
   _drawChips(ctx, world, z, ox, oy) {
+    if (this._titleMode) return;
     const dpr = this.dpr;
     for (let i = 0; i < world.holes.length; i++) {
       const h = world.holes[i];
@@ -573,6 +601,27 @@ function irregular(ctx, cx, cy, rx, ry, seed, wobble) {
     else ctx.lineTo(px, py);
   }
   ctx.closePath();
+}
+
+function makeCrumbSprites() {
+  const tones = ['#C9B8A0', '#8B6B4A', '#5C4A3A', '#E8DCC8', '#B86B52'];
+  return tones.map((tone) => {
+    const c = document.createElement('canvas');
+    c.width = 16;
+    c.height = 16;
+    const g = c.getContext('2d');
+    g.fillStyle = tone;
+    g.beginPath();
+    g.moveTo(8, 2);
+    g.quadraticCurveTo(14, 5, 12, 12);
+    g.quadraticCurveTo(8, 15, 4, 11);
+    g.quadraticCurveTo(2, 6, 8, 2);
+    g.fill();
+    g.strokeStyle = 'rgba(42,36,31,0.45)';
+    g.lineWidth = 1;
+    g.stroke();
+    return c;
+  });
 }
 
 function makeDustSprites() {

@@ -89,6 +89,28 @@ export class ParticlePool {
     }
   }
 
+  /** Hand-drawn crumb flecks on the rim when something big goes in. */
+  rimCrumbs(x, y, r, reduced) {
+    const count = reduced ? 4 : 9;
+    for (let i = 0; i < count; i++) {
+      const p = this._next();
+      const a = Math.random() * Math.PI * 2;
+      const sp = 8 + Math.random() * 22;
+      p.alive = true;
+      p.kind = 'crumb';
+      p.x = x + Math.cos(a) * r * (0.88 + Math.random() * 0.18);
+      p.y = y + Math.sin(a) * r * (0.88 + Math.random() * 0.18);
+      p.z = 2 + Math.random() * 6;
+      p.vx = Math.cos(a) * sp;
+      p.vy = Math.sin(a) * sp * 0.7;
+      p.vz = 22 + Math.random() * 28;
+      p.life = 0;
+      p.maxLife = 0.5 + Math.random() * 0.4;
+      p.size = 2.4 + Math.random() * 3.2 + Math.min(r, 90) * 0.03;
+      p.tone = (Math.random() * 5) | 0;
+    }
+  }
+
   scorePop(x, y, r, text) {
     const p = this._next();
     p.alive = true;
@@ -119,11 +141,11 @@ export class ParticlePool {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.z += p.vz * dt;
-      if (p.kind === 'dust') {
+      if (p.kind === 'dust' || p.kind === 'crumb') {
         const drag = 1 - Math.min(0.9, 3 * dt);
         p.vx *= drag;
         p.vy *= drag;
-        p.vz -= 60 * dt;
+        p.vz -= (p.kind === 'crumb' ? 75 : 60) * dt;
         if (p.z < 0 && p.vz < 0) {
           p.z = 0;
           p.vz = 0;

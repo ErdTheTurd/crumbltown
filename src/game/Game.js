@@ -77,6 +77,7 @@ export class Game {
     this.world.start('', 99);
     this.world.running = true;
     if (this.world.player) this.world.player.name = '';
+    this.renderer._titleMode = true;
   }
 
   toTitle() {
@@ -95,6 +96,7 @@ export class Game {
     this.el.nick.value = name;
     saveNickname(name);
 
+    this.renderer._titleMode = false;
     this.world.start(name);
     this.state = 'playing';
     this.el.title.classList.add('hidden');
@@ -148,10 +150,15 @@ export class Game {
       }
       if (!this.world.running) this.endRound();
     } else if (this.state === 'title') {
-      // gentle bot-only ambience
-      this.world.step(dt * 0.85);
+      // Gentle ambience — half-rate step so the title stays near 60 fps.
+      this._titleAcc = (this._titleAcc || 0) + dt;
+      if (this._titleAcc >= 1 / 30) {
+        this.world.step(Math.min(0.05, this._titleAcc * 0.7));
+        this._titleAcc = 0;
+      }
       this.world.timeLeft = this.world.roundSeconds;
       this.world.running = true;
+      this.renderer._titleMode = true;
     }
 
     this.renderer.draw(

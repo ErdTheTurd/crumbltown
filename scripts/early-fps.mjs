@@ -1,4 +1,4 @@
-// Measure early-round fps (0–20s) vs later (40–50s) at two viewports.
+// Measure title + early + mid-zoom-out + late fps at two viewports.
 import { chromium } from 'playwright';
 import { createServer } from 'http';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
@@ -22,11 +22,48 @@ const browser = await chromium.launch({
   args: ['--ignore-gpu-blocklist', '--enable-gpu-rasterization', '--disable-renderer-backgrounding'],
 });
 
+const measure = (page, ms) =>
+  page.evaluate(
+    (ms) =>
+      new Promise((res) => {
+        const R = window.__crumbltown.renderer;
+        let n = 0;
+        let slow = 0;
+        let draw = 0;
+        const t0 = performance.now();
+        let last = t0;
+        (function f(t) {
+          const dt = t - last;
+          last = t;
+          if (dt > 20) slow++;
+          n++;
+          draw += R.frameMs;
+          if (t - t0 < ms) requestAnimationFrame(f);
+          else
+            res({
+              fps: +(n / ((t - t0) / 1000)).toFixed(1),
+              overlay: R.fps,
+              slow,
+              drawMs: +(draw / n).toFixed(2),
+              zoom: +R.camera.zoom.toFixed(2),
+              level: +R.level.toFixed(3),
+              t: +window.__crumbltown.world.time.toFixed(1),
+              sprites: R.stats.sprites,
+            });
+        })(t0);
+      }),
+    ms
+  );
+
 async function soak(vw, vh, dpr, label) {
   const ctx = await browser.newContext({ viewport: { width: vw, height: vh }, deviceScaleFactor: dpr });
   const page = await ctx.newPage();
   await page.goto('http://127.0.0.1:4197/?debug=1', { waitUntil: 'load' });
   await page.waitForFunction(() => window.__crumbltown && document.fonts.status === 'loaded');
+  await page.waitForTimeout(800);
+  const title = await measure(page, 3000);
+  console.log(label, 'title', title);
+
   await page.fill('#nickname', 'Fps');
   await page.click('#btn-play');
   await page.waitForSelector('#hud:not(.hidden)');
@@ -35,65 +72,39 @@ async function soak(vw, vh, dpr, label) {
     const end = Date.now() + ms;
     let a = 0;
     while (Date.now() < end) {
-      a += 0.11;
-      await page.mouse.move(vw / 2 + Math.cos(a) * vw * 0.3, vh / 2 + Math.sin(a) * vh * 0.24);
-      await page.waitForTimeout(60);
+      a += 0.14;
+      await page.mouse.move(vw / 2 + Math.cos(a) * vw * 0.32, vh / 2 + Math.sin(a) * vh * 0.26);
+      await page.waitForTimeout(50);
     }
   };
 
-  const measure = (ms) =>
-    page.evaluate(
-      (ms) =>
-        new Promise((res) => {
-          const R = window.__crumbltown.renderer;
-          let n = 0;
-          let slow = 0;
-          let draw = 0;
-          const t0 = performance.now();
-          let last = t0;
-          (function f(t) {
-            const dt = t - last;
-            last = t;
-            if (dt > 20) slow++;
-            n++;
-            draw += R.frameMs;
-            if (t - t0 < ms) requestAnimationFrame(f);
-            else
-              res({
-                fps: +(n / ((t - t0) / 1000)).toFixed(1),
-                overlay: R.fps,
-                slow,
-                drawMs: +(draw / n).toFixed(2),
-                t: +window.__crumbltown.world.time.toFixed(1),
-              });
-          })(t0);
-        }),
-      ms
-    );
+  const early = await Promise.all([measure(page, 6000), mover(6000)]).then((r) => r[0]);
+  console.log(label, 'early0-6', early);
 
-  // First ~8s window right after start (the hitch band).
-  const early = await Promise.all([measure(8000), mover(8000)]).then((r) => r[0]);
-  console.log(label, 'early0-8', early);
-
-  // Keep moving through the early period.
-  await mover(10000);
-  const early2 = await Promise.all([measure(4000), mover(4000)]).then((r) => r[0]);
-  console.log(label, 'early12-16', early2);
-
-  // Later steady state
+  // Force growth into the zoom-out hitch band (~25–40s feel).
   await page.evaluate(() => {
-    const w = window.__crumbltown.world;
-    w.time = 45;
-    const p = w.player;
-    if (p) p.targetRadius = Math.max(p.targetRadius, 60);
+    const p = window.__crumbltown.world.player;
+    p.targetRadius = 70;
+    p.radius = 70;
+    window.__crumbltown.world.time = 30;
   });
-  await mover(1500);
-  const late = await Promise.all([measure(4000), mover(4000)]).then((r) => r[0]);
-  console.log(label, 'late45+', late);
+  await mover(1200);
+  const mid = await Promise.all([measure(page, 5000), mover(5000)]).then((r) => r[0]);
+  console.log(label, 'midZoom', mid);
 
-  await page.screenshot({ path: join(out, `${label}-early.png`) });
+  await page.evaluate(() => {
+    const p = window.__crumbltown.world.player;
+    p.targetRadius = 110;
+    p.radius = 110;
+    window.__crumbltown.world.time = 70;
+  });
+  await mover(1000);
+  const late = await Promise.all([measure(page, 4000), mover(4000)]).then((r) => r[0]);
+  console.log(label, 'late', late);
+
+  await page.screenshot({ path: join(out, `${label}-mid.png`) });
   await ctx.close();
-  return { early, early2, late };
+  return { title, early, mid, late };
 }
 
 const a = await soak(1280, 800, 2, 'desk1280');

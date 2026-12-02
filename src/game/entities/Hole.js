@@ -39,6 +39,10 @@ export class Hole {
     this._fear = 0;
     this._hunt = 0;
     this._respawnAt = 0;
+    this._deathRadius = 24;
+    this._respawnRadius = 24;
+    this._protectUntil = 0;
+    this._scoreAtPace = 0;
   }
 
   spawn(opts) {
@@ -68,6 +72,10 @@ export class Hole {
     this._fear = 0;
     this._hunt = 0;
     this._respawnAt = 0;
+    this._deathRadius = this.radius;
+    this._respawnRadius = this.radius;
+    this._protectUntil = 0;
+    this._scoreAtPace = 0;
     return this;
   }
 
@@ -117,44 +125,75 @@ export class Hole {
     const minY = margin;
     const maxY = WORLD.height - margin;
 
+    let tvx = 0;
+    let tvy = 0;
+    let blend = 14;
+
     if (this.hasTarget) {
-      // Chase a reachable point — raw cursor may sit off-map near edges.
-      const tx = clamp(this.targetX, minX, maxX);
-      const ty = clamp(this.targetY, minY, maxY);
-      const dx = tx - this.x;
-      const dy = ty - this.y;
+      // Use the raw cursor so inland intent isn't crushed by clamping the target
+      // onto the same wall the hole is already sitting on.
+      const dx = this.targetX - this.x;
+      const dy = this.targetY - this.y;
       const dist = Math.hypot(dx, dy);
       if (dist < 3) {
-        this.vx *= 0.35;
-        this.vy *= 0.35;
-        this.x += this.vx * dt;
-        this.y += this.vy * dt;
+        tvx = 0;
+        tvy = 0;
+        blend = 18;
       } else {
-        // Arrive: full speed until close, then ease in
         const arrive = Math.max(28, this.radius * 0.9);
         const desired = dist < arrive ? spd * (dist / arrive) : spd;
-        const tvx = (dx / dist) * desired;
-        const tvy = (dy / dist) * desired;
-        // Snappy blend (~14/s) — not the old heavy inertia
-        const a = Math.min(1, 14 * dt);
-        this.vx = this.vx * (1 - a) + tvx * a;
-        this.vy = this.vy * (1 - a) + tvy * a;
-        this.x += this.vx * dt;
-        this.y += this.vy * dt;
+        tvx = (dx / dist) * desired;
+        tvy = (dy / dist) * desired;
       }
     } else {
-      // Bot / directional path — still lighter than v1 inertia
-      const ax = this.inputX * spd;
-      const ay = this.inputY * spd;
-      const a = Math.min(1, 10 * dt);
-      this.vx = this.vx * (1 - a) + ax * a;
-      this.vy = this.vy * (1 - a) + ay * a;
-      this.x += this.vx * dt;
-      this.y += this.vy * dt;
+      tvx = this.inputX * spd;
+      tvy = this.inputY * spd;
+      blend = 10;
     }
 
-    // Soft walls: snap onto the playable rim and drop the outward slam so
-    // pointing back into the map never has to fight accumulated wall velocity.
+    const eps = 0.75;
+    const atL = this.x <= minX + eps;
+    const atR = this.x >= maxX - eps;
+    const atT = this.y <= minY + eps;
+    const atB = this.y >= maxY - eps;
+    const onWall = atL || atR || atT || atB;
+
+    // Slide at full tangential speed; leave the wall at full inland speed.
+    if (atL || atR) {
+      if ((atL && tvx < 0) || (atR && tvx > 0)) {
+        tvx = 0;
+        if (Math.abs(tvy) > 1) tvy = Math.sign(tvy) * spd;
+      } else if ((atL && tvx > 0) || (atR && tvx < 0)) {
+        // Leaving: snap to desired so the hole doesn't "stick".
+        blend = 40;
+        const len = Math.hypot(tvx, tvy) || 1;
+        tvx = (tvx / len) * spd;
+        tvy = (tvy / len) * spd;
+      }
+    }
+    if (atT || atB) {
+      if ((atT && tvy < 0) || (atB && tvy > 0)) {
+        tvy = 0;
+        if (Math.abs(tvx) > 1) tvx = Math.sign(tvx) * spd;
+      } else if ((atT && tvy > 0) || (atB && tvy < 0)) {
+        blend = 40;
+        const len = Math.hypot(tvx, tvy) || 1;
+        tvx = (tvx / len) * spd;
+        tvy = (tvy / len) * spd;
+      }
+    }
+
+    const a = Math.min(1, blend * dt);
+    this.vx = this.vx * (1 - a) + tvx * a;
+    this.vy = this.vy * (1 - a) + tvy * a;
+    if (onWall && blend >= 40) {
+      // Instant leave — don't carry residual wall-parallel lag.
+      this.vx = tvx;
+      this.vy = tvy;
+    }
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+
     if (this.x < minX) {
       this.x = minX;
       if (this.vx < 0) this.vx = 0;
