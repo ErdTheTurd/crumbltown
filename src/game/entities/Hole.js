@@ -5,7 +5,8 @@ import { POWERUPS } from './powerups.js';
 
 let holeIds = 1;
 
-const GROW_KNEE = 62;
+/** Soften after car tier (~35) so house tier (~63) still lands mid-round. */
+const GROW_KNEE = 40;
 const GROW_SPAN = 100;
 
 export function resetHoleIds() {
@@ -133,13 +134,15 @@ export class Hole {
 
   growFromMass(mass, scale = 1) {
     const s = scale < 0 ? 0 : scale;
-    // Early rounds reward snacking; later growth softens so the map stays bigger than the hole.
+    // Tuned for a casual ~50%-efficient path: visible growth by 5–10s,
+    // cars around 20s, houses around 50s. Vacuum eaters will sit above that.
     const r = this.targetRadius;
-    const scoreMul = r < 36 ? 2.0 : r < 55 ? 1.55 : r < 80 ? 1.2 : 0.95;
+    const scoreMul = r < 30 ? 2.6 : r < 38 ? 1.9 : r < 52 ? 1.4 : r < 72 ? 1.1 : 0.88;
     this.score += Math.round(mass * scoreMul * s);
-    const ease = r < 34 ? 0.42 : r < 50 ? 0.28 : r < 72 ? 0.16 : r < 95 ? 0.09 : 0.055;
+    // Slow to car tier (~20s casual), then climb so houses land mid-round and the camera opens.
+    const ease = r < 28 ? 0.15 : r < 36 ? 0.13 : r < 48 ? 0.19 : r < 64 ? 0.15 : r < 90 ? 0.095 : 0.058;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.26 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.3 * ease * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;

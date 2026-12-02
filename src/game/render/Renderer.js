@@ -40,12 +40,15 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Clear step-back as the hole grows: start tight, end over a few districts (not the whole map).
-    const base = Math.max(1.2, Math.min(1.9, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    let z = base - (hole.radius - 22) * 0.011 * (base / 1.5);
-    const cap = (Math.min(this.viewW, this.viewH) * 0.4) / Math.max(hole.radius * 2.4, 1);
+    // Start tight; by late round the view is ~3.5× wider (a few districts, not the whole map).
+    const base = Math.max(1.4, Math.min(1.95, Math.min(this.viewW, this.viewH * 1.3) / 640));
+    // Clear stepwise open: ~2× by car tier, ~3.5× by late-round size.
+    const t = clamp((hole.radius - 22) / 70, 0, 1);
+    const eased = t * t * (3 - 2 * t);
+    let z = base * (1 - eased * (1 - 1 / 3.5));
+    const cap = (Math.min(this.viewW, this.viewH) * 0.46) / Math.max(hole.radius * 1.95, 1);
     z = Math.min(z, cap);
-    return z < 0.5 ? 0.5 : z;
+    return Math.max(base / 3.6, z);
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -92,7 +95,9 @@ export class Camera {
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
     this.targetZoom = this._zoomFor(hole);
-    this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3.5 : 2.8) * dt));
+    // Smooth zoom-out with growth; reduced motion snaps instead of lingering.
+    if (this.reduced) this.zoom = this.targetZoom;
+    else this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, 2.2 * dt));
     this.clampToMap();
   }
 
@@ -659,7 +664,7 @@ export class Renderer {
       const p = list[i];
       const sx = p.x * z + ox;
       const sy = p.y * T * z + oy;
-      const r = 34 * z;
+      const r = 46 * z;
       if (sx < -r * 2 || sx > W + r * 2 || sy < -r * 2 || sy > H + r * 2) continue;
       const lift = Math.sin(world.time * 2.4 + p.ph) * 3.2 * z * bob;
       ctx.fillStyle = 'rgba(42,36,31,0.22)';

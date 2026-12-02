@@ -129,19 +129,20 @@ export function updateBot(hole, world, dt, rng) {
   const n = normalize(ix, iy);
   let commit =
     type === 'hunter' && huntW > 0.15
-      ? 0.92
+      ? 0.88
       : type === 'farmer'
-        ? 0.82
+        ? 0.74
         : type === 'cautious'
-          ? 0.72
-          : 0.78;
-  // When a bot is ahead of the player, ease off so a decent human can keep pace.
+          ? 0.64
+          : 0.7;
+  // Early: bots are a bit sleepy so a casual human can seize the lead.
+  if (world.time < 40) commit *= type === 'hunter' ? 0.82 : 0.72;
+  else if (world.time < 70) commit *= 0.9;
+  // Only a light ease-off when way ahead — real leads should stick.
   const player = world.player;
-  if (player && player.score > 0 && hole.score > player.score * 1.08) {
+  if (player && player.score > 0 && hole.score > player.score * 1.4) {
     const lead = hole.score / Math.max(player.score, 1);
-    // Late round: let leaders keep hunting so finishes aren't forced ties.
-    if (world.time > 90) commit *= lead > 1.5 ? 0.8 : 0.95;
-    else commit *= lead > 1.3 ? 0.6 : 0.8;
+    commit *= lead > 2 ? 0.75 : 0.88;
   }
   hole.setInput(n.x * commit, n.y * commit);
 }
@@ -153,8 +154,9 @@ function pickTarget(hole, world, type, rng) {
   let bestScore = -1e9;
   const reach = hole.radius;
 
-  // Slightly shorter snack reach than a focused human so bots don't vacuum the block.
-  const near = world.grid.queryCircle(hole.x, hole.y, 300 + hole.radius * 0.85, nearBuf);
+  // Shorter snack reach early so bots don't vacuum the spawn block before the player.
+  const look = world.time < 40 ? 240 + hole.radius * 0.75 : 300 + hole.radius * 0.85;
+  const near = world.grid.queryCircle(hole.x, hole.y, look, nearBuf);
   const n = near.length;
   const stride = n > 160 ? Math.ceil(n / 160) : 1;
   for (let s = (rng() * stride) | 0; s < n; s += stride) {

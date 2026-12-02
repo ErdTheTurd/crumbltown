@@ -33,6 +33,10 @@ export class Game {
     this._powerHtml = '';
     this._toastUntil = 0;
     this._toastText = '';
+    this._tierCars = false;
+    this._tierHouses = false;
+    this._tierUntil = 0;
+    this._tierText = '';
     this.state = 'title'; // title | playing | results | shop
     this.raf = 0;
     this.last = 0;
@@ -185,6 +189,10 @@ export class Game {
     this._powerHtml = '';
     this._toastUntil = 0;
     this._toastText = '';
+    this._tierCars = false;
+    this._tierHouses = false;
+    this._tierUntil = 0;
+    this._tierText = '';
     if (this.el.powerups) this.el.powerups.innerHTML = '';
     if (this.el.pickupToast) {
       this.el.pickupToast.classList.add('hidden');
@@ -378,17 +386,22 @@ export class Game {
     }
 
     this._updatePowerups();
+    this._updateTierCallouts(p);
 
     if (this.el.callout) {
-      if (this.world.timeLeft <= 10 && this.world.running) {
+      const now = performance.now();
+      let text = '';
+      if (this._tierUntil > now && this._tierText) {
+        text = this._tierText;
+      } else if (this.world.timeLeft <= 10 && this.world.running) {
         const leader = ranked[0];
         const youIdx = ranked.findIndex((e) => e.isPlayer);
         const yourPlace = youIdx < 0 ? ranked.length : youIdx + 1;
-        let text;
         if (leader && leader.isPlayer) text = "You're leading — hold on!";
-        else if (leader)
-          text = `${leader.name} leads · you're ${ordinal(yourPlace)}`;
+        else if (leader) text = `${leader.name} leads · you're ${ordinal(yourPlace)}`;
         else text = 'Final stretch!';
+      }
+      if (text) {
         if (text !== this._calloutHtml) {
           this._calloutHtml = text;
           this.el.callout.textContent = text;
@@ -398,6 +411,22 @@ export class Game {
         this.el.callout.classList.add('hidden');
         this._calloutHtml = '';
       }
+    }
+  }
+
+  /** Celebrate tier jumps: cars ~20s, houses ~50s for a casual player. */
+  _updateTierCallouts(p) {
+    if (!p || !p.alive || this.state !== 'playing') return;
+    if (!this._tierCars && p.radius >= 35) {
+      this._tierCars = true;
+      this._tierText = 'Cars are snack-sized now!';
+      this._tierUntil = performance.now() + 2800;
+      this.sfx.ui();
+    } else if (!this._tierHouses && p.radius >= 63) {
+      this._tierHouses = true;
+      this._tierText = 'Houses are fair game!';
+      this._tierUntil = performance.now() + 2800;
+      this.sfx.ui();
     }
   }
 }

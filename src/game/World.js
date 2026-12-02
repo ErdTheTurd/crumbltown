@@ -13,8 +13,11 @@ import { POWERUPS, BUFF_TYPES, GOLD } from './entities/powerups.js';
 const MAX_OBJECTS = 26000;
 const REFILL_CAP = 420;
 const REFILL_EVERY = 0.35;
-const PICKUP_EVERY = 9;
-const PICKUP_MAX = 8;
+const PICKUP_EVERY = 4;
+const PICKUP_MAX = 14;
+/** World-unit pull when a hole is near a pickup (gentle assist, not a vacuum). */
+const PICKUP_PULL = 150;
+const PICKUP_PULL_SPEED = 95;
 const REFILL_KINDS = [
   ['crumb', 6],
   ['cone', 2],
@@ -148,6 +151,7 @@ export class World {
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
     this.maxHalfD = md;
     this._spawnHoles(playerName);
+    this._seedSpawnSnacks(mulberry32(this.seed ^ 0xb17));
     for (let i = 0; i < this.objects.length; i++) this.objects[i].initial = true;
     this.initialCount = this.objects.length;
     this._spawnStartPickups(mulberry32(this.seed ^ 0x9e3));
@@ -1198,9 +1202,10 @@ export class World {
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._now = this.time;
     this._expireBuffs();
     this._magnet();
+    this._pullPickups(dt);
     this._collectPickups();
 
-    // Hold bots to the player's pace before swallows so they can't eat ahead.
+    // Mild early soft-cap only — real leads are allowed after the opening.
     this._paceBots();
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
     const scoreBefore = p ? p.score : 0;
@@ -1211,7 +1216,6 @@ export class World {
     this._updateFalling(dt);
     this.particles.update(dt);
 
-    // Track the player's recent score rate, then claw back runaway bot gains.
     if (p) {
       const gained = Math.max(0, p.score - scoreBefore);
       const inst = gained / Math.max(dt, 1e-3);
@@ -1223,6 +1227,7 @@ export class World {
     this._paceBots();
     this._refill(dt);
     this._pickupTick(dt);
+    this._ensureNearBuffs();
   }
 
   _inFocus(x, y) {
@@ -1282,27 +1287,66 @@ export class World {
   _spotNearPlayer(rnd, minHole) {
     const h = this.player;
     if (!h) return this._openSpot(rnd, minHole);
-    for (let t = 0; t < 24; t++) {
+    for (let t = 0; t < 32; t++) {
       const ang = rnd() * Math.PI * 2;
-      const dist = minHole + 40 + rnd() * 220;
+      const dist = minHole + 28 + rnd() * 200;
       const x = h.x + Math.cos(ang) * dist;
       const y = h.y + Math.sin(ang) * dist;
       if (x < 80 || y < 80 || x > this.width - 80 || y > this.height - 80) continue;
-      if (this._occupied(x, y, 26)) continue;
+      if (this._occupied(x, y, 22)) continue;
       return { x, y };
     }
     return this._openSpot(rnd, minHole);
   }
 
+  /**
+   * Pack tiny edibles around spawn so a casual wanderer is visibly growing
+   * within the first 5–10 seconds.
+   */
+  _seedSpawnSnacks(rnd) {
+    const h = this.player;
+    if (!h) return;
+    const snacks = [
+      'crumb',
+      'crumb',
+      'crumb',
+      'cone',
+      'cone',
+      'person',
+      'person',
+      'hydrant',
+      'mailbox',
+      'bike',
+      'planter',
+      'bench',
+    ];
+    for (let i = 0; i < 64; i++) {
+      const ang = rnd() * Math.PI * 2;
+      const dist = 28 + rnd() * 240;
+      const kind = snacks[(rnd() * snacks.length) | 0];
+      const opts = kind === 'bike' || kind === 'bench' ? { orient: rnd() < 0.5 ? 'h' : 'v' } : null;
+      this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, opts, 1);
+    }
+    for (let i = 0; i < 28; i++) {
+      const ang = rnd() * Math.PI * 2;
+      const dist = 20 + rnd() * 90;
+      const kind = rnd() < 0.45 ? 'crumb' : rnd() < 0.72 ? 'cone' : 'person';
+      this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, null, 1);
+    }
+  }
+
   _spawnStartPickups(rnd) {
+    // Always seed every buff type close to the player, plus extras.
     for (const type of BUFF_TYPES) {
-      if (!this._spawnPickup(type, rnd, 90, true)) this._spawnPickup(type, rnd, 60, false);
+      if (!this._spawnPickup(type, rnd, 70, true)) this._spawnPickup(type, rnd, 50, false);
     }
     for (let k = 0; k < 2; k++) {
-      if (!this._spawnPickup(GOLD, rnd, 110, true)) this._spawnPickup(GOLD, rnd, 80, false);
+      this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 100 + k * 40, true);
     }
-    this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 200, false);
-    this._spawnPickup(GOLD, rnd, 200, false);
+    for (let k = 0; k < 3; k++) {
+      if (!this._spawnPickup(GOLD, rnd, 90 + k * 30, true)) this._spawnPickup(GOLD, rnd, 70, false);
+    }
+    this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 220, false);
   }
 
   _pickupTick(dt) {
@@ -1311,8 +1355,53 @@ export class World {
     this._pickupT = PICKUP_EVERY;
     if (this.pickups.length >= PICKUP_MAX) return;
     const rnd = this._refillRnd;
-    const type = rnd() < 0.72 ? BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0] : GOLD;
-    this._spawnPickup(type, rnd, 140, true);
+    const type = rnd() < 0.78 ? BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0] : GOLD;
+    this._spawnPickup(type, rnd, 110, true);
+  }
+
+  /** Keep 2–3 buff pickups within a short drive of the player. */
+  _ensureNearBuffs() {
+    const h = this.player;
+    if (!h || !h.alive) return;
+    let near = 0;
+    for (let i = 0; i < this.pickups.length; i++) {
+      const p = this.pickups[i];
+      if (p.type === GOLD) continue;
+      if (dist2(p.x, p.y, h.x, h.y) < 380 * 380) near++;
+    }
+    const rnd = this._refillRnd;
+    let guard = 0;
+    while (near < 3 && this.pickups.length < PICKUP_MAX && guard++ < 4) {
+      const type = BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0];
+      if (this._spawnPickup(type, rnd, 80, true)) near++;
+      else break;
+    }
+  }
+
+  /** Gentle pull so driving near a pickup finishes the grab. */
+  _pullPickups(dt) {
+    const list = this.pickups;
+    if (!list.length) return;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      let best = null;
+      let bestD = PICKUP_PULL;
+      for (let j = 0; j < this.holes.length; j++) {
+        const h = this.holes[j];
+        if (!h.alive) continue;
+        const d = Math.hypot(p.x - h.x, p.y - h.y);
+        const reach = PICKUP_PULL + (h.isPlayer ? 40 : 0);
+        if (d < bestD && d < reach) {
+          bestD = d;
+          best = h;
+        }
+      }
+      if (!best || bestD < 4) continue;
+      const step = Math.min(bestD, PICKUP_PULL_SPEED * dt * (best.isPlayer ? 1.25 : 0.7));
+      const inv = 1 / bestD;
+      p.x += (best.x - p.x) * inv * step;
+      p.y += (best.y - p.y) * inv * step;
+    }
   }
 
   _collectPickups() {
@@ -1325,7 +1414,7 @@ export class World {
       for (let j = 0; j < this.holes.length; j++) {
         const h = this.holes[j];
         if (!h.alive) continue;
-        const reach = h.radius + (h.isPlayer ? 36 : 18);
+        const reach = h.radius + (h.isPlayer ? 58 : 22);
         const d2 = dist2(h.x, h.y, p.x, p.y);
         if (d2 > reach * reach) continue;
         const rank = h.isPlayer ? d2 - 1e9 : d2;
@@ -1424,22 +1513,15 @@ export class World {
   }
 
   /**
-   * Keep bots near a decent human's pace.
-   * First 45s: hard 1.3× score & radius cap (uses respawn-size ref while dead).
-   * Whole round: soft 1.35× radius / 1.4× score ceiling.
+   * Very mild early soft-cap only. After 40s, real leads stand — no late clawback.
    */
   _paceBots() {
     const p = this.player;
-    if (!p) return;
-    const early = this.time < 45;
-    const late = this.time > 90;
+    if (!p || this.time >= 40) return;
     const refR = p.alive ? p.targetRadius : Math.max(24, p._respawnRadius || 24);
     const refS = Math.max(p.score, 1);
-    // Early: keep bots honest. Late: allow real leads so finishes aren't photo-ties.
-    const rMult = early ? 1.28 : late ? 1.7 : 1.45;
-    const sMult = early ? 1.28 : late ? 1.85 : 1.55;
-    const rCap = refR * rMult;
-    const sCap = refS * sMult;
+    const rCap = refR * 1.7;
+    const sCap = refS * 1.75;
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
       if (h.isPlayer || !h.alive) continue;
@@ -1450,51 +1532,40 @@ export class World {
   }
 
   /**
-   * When a bot is ahead, it may gain at most ~1.15× the player's recent rate.
+   * Mild rate leash only while a bot is wildly ahead early/mid. Late round: off.
    */
   _paceRates(dt) {
     const p = this.player;
-    if (!p) return;
-    const leadMul = this.time > 90 ? 1.55 : this.time > 60 ? 1.35 : 1.2;
-    const maxRate = Math.max(40, this._playerRate) * leadMul;
-    const maxGain = maxRate * dt + (this.time > 90 ? 18 : 10);
+    if (!p || this.time > 85) return;
+    const leadMul = this.time > 55 ? 2.4 : 1.85;
+    const maxRate = Math.max(55, this._playerRate) * leadMul;
+    const maxGain = maxRate * dt + 24;
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
       if (h.isPlayer || !h.alive) continue;
       const gained = h.score - (h._scoreAtPace || 0);
-      if (h.score > p.score && gained > maxGain) {
+      if (h.score > p.score * 1.35 && gained > maxGain) {
         h.score = Math.round(h._scoreAtPace + maxGain);
-        // Match radius drift to the clawed score so leaders can't soft-snowball size.
-        const over = gained - maxGain;
-        if (over > 0 && h.targetRadius > p.targetRadius) {
-          h.targetRadius = Math.max(p.targetRadius * 0.95, h.targetRadius - over * 0.0025);
-          if (h.radius > h.targetRadius) h.radius = h.targetRadius;
-        }
       }
       h._scoreAtPace = h.score;
     }
   }
 
-  /** Scale bot gains so leaders don't snowball past the player. */
+  /** Soften only extreme bot snowballs; otherwise full credit. */
   _botGainScale(h) {
     if (!h || h.isPlayer) return 1;
     const p = this.player;
     if (!p) return 1;
     const ref = Math.max(p.score, 1);
     const ratio = h.score / ref;
-    if (this.time < 45) {
-      if (ratio > 1.2) return 0.35;
-      if (ratio > 1.05) return 0.6;
-      return 0.88;
-    }
-    if (this.time > 90) {
+    if (this.time < 35) {
       if (ratio > 1.45) return 0.55;
-      if (ratio > 1.2) return 0.75;
-      return 0.95;
+      if (ratio > 1.2) return 0.78;
+      return 0.92;
     }
-    if (ratio > 1.3) return 0.4;
-    if (ratio > 1.1) return 0.65;
-    return 0.9;
+    if (ratio > 1.8) return 0.7;
+    if (ratio > 1.45) return 0.85;
+    return 1;
   }
 
   _emitTrails(dt) {

@@ -41,7 +41,7 @@ export function roundReward({ score, place, swallows = 0, gold = 0, dailyWin = f
     },
     {
       id: 'swallows',
-      label: 'Rival holes',
+      label: 'Rival holes you swallowed',
       detail: String(safeSwallows),
       value: Math.min(REWARD.swallowCap, safeSwallows * REWARD.swallowEach),
     },
