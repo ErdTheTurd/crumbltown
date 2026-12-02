@@ -137,9 +137,11 @@ export function updateBot(hole, world, dt, rng) {
           : 0.78;
   // When a bot is ahead of the player, ease off so a decent human can keep pace.
   const player = world.player;
-  if (player && player.score > 0 && hole.score > player.score * 1.05) {
+  if (player && player.score > 0 && hole.score > player.score * 1.08) {
     const lead = hole.score / Math.max(player.score, 1);
-    commit *= lead > 1.25 ? 0.55 : 0.75;
+    // Late round: let leaders keep hunting so finishes aren't forced ties.
+    if (world.time > 90) commit *= lead > 1.5 ? 0.8 : 0.95;
+    else commit *= lead > 1.3 ? 0.6 : 0.8;
   }
   hole.setInput(n.x * commit, n.y * commit);
 }

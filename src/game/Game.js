@@ -27,6 +27,8 @@ export class Game {
       if (type === 'gold') this.sfx.coin();
       else this.sfx.ui();
       this._showPickupToast(type);
+      // Refresh chips immediately — don't wait for the next HUD throttle tick.
+      this._updatePowerups();
     };
     this._powerHtml = '';
     this._toastUntil = 0;
@@ -167,6 +169,7 @@ export class Game {
     this.renderer._titleMode = false;
     this.renderer._titleCam = null;
     this.coinReport.cancel();
+    this.profile.sanitize();
     this.world.start(name);
     if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
     this.swallows = 0;
@@ -197,9 +200,12 @@ export class Game {
   }
 
   endRound() {
+    // Only settle once — re-entry would keep earning and re-running the count-up.
+    if (this.state === 'results') return;
     this.state = 'results';
     this.el.hud.classList.add('hidden');
     if (this.el.callout) this.el.callout.classList.add('hidden');
+    if (this.el.pickupToast) this.el.pickupToast.classList.add('hidden');
     this.el.results.classList.remove('hidden');
     const board = this.world.leaderboard();
     const you = board.findIndex((e) => e.isPlayer);
@@ -213,8 +219,10 @@ export class Game {
     const player = this.world.player;
     const score = player ? player.score : 0;
     const gold = player ? player.goldCoins : 0;
+    const swallows = Math.max(this.swallows, player ? player.swallows || 0 : 0);
+    this.swallows = swallows;
     const dailyWin = place === 1 && claimDailyWin(this.profile.storage);
-    const reward = roundReward({ score, place, swallows: this.swallows, gold, dailyWin });
+    const reward = roundReward({ score, place, swallows, gold, dailyWin });
     const before = this.profile.coins;
     this.profile.earn(reward.total);
     this.coinReport.show(reward, before, this.profile.coins);

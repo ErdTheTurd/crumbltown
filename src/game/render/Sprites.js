@@ -92,11 +92,19 @@ export class Sprites {
   prewarm(objects) {
     this.budget = Infinity;
     this._deferPromote = true;
-    for (let i = 0; i < objects.length; i++) this.get(objects[i]);
+    // Unique keys only — 19k props share a few hundred sprites.
+    const seen = new Set();
+    for (let i = 0; i < objects.length; i++) {
+      const o = objects[i];
+      if (seen.has(o.spriteKey)) continue;
+      seen.add(o.spriteKey);
+      this.get(o);
+      if (seen.size >= 420) break;
+    }
     this._deferPromote = false;
     this.prev = null;
-    // Seed a small promote burst so the first view is GPU-resident without a storm.
-    this._flushPromote(12);
+    // Seed a promote burst so the first view is GPU-resident without a storm.
+    this._flushPromote(28);
   }
 
   /** Spend leftover build budget re-baking the old level; drop it when done. */

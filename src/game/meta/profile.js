@@ -128,10 +128,31 @@ export class Profile {
   }
 
   equippedId(cat) {
+    const id = this.data.equipped[cat];
+    if (typeof id === 'string' && ITEMS[id] && ITEMS[id].cat === cat && this.owns(id)) return id;
+    this.data.equipped[cat] = DEFAULT_COSMETICS[cat];
     return this.data.equipped[cat];
   }
 
+  /** Re-apply owned/equipped invariants (stale keys, mid-session corruption). */
+  sanitize() {
+    const owned = new Set(FREE_IDS);
+    for (const id of this.data.owned) {
+      if (typeof id === 'string' && ITEMS[id]) owned.add(id);
+    }
+    this.data.owned = [...owned];
+    for (const cat of CATEGORIES) {
+      const id = this.data.equipped[cat];
+      const ok = typeof id === 'string' && ITEMS[id] && ITEMS[id].cat === cat && owned.has(id);
+      if (!ok) this.data.equipped[cat] = DEFAULT_COSMETICS[cat];
+    }
+    this.data.v = VERSION;
+    this.save();
+    return this.data;
+  }
+
   cosmetics() {
+    this.sanitize();
     return { ...this.data.equipped };
   }
 

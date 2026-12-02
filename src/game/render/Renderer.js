@@ -40,12 +40,12 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Gradual pull-back: start close, end still covering only a few districts.
-    const base = Math.max(1.15, Math.min(1.85, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    let z = base - (hole.radius - 22) * 0.0075 * (base / 1.5);
-    const cap = (Math.min(this.viewW, this.viewH) * 0.42) / Math.max(hole.radius * 2.5, 1);
+    // Clear step-back as the hole grows: start tight, end over a few districts (not the whole map).
+    const base = Math.max(1.2, Math.min(1.9, Math.min(this.viewW, this.viewH * 1.3) / 640));
+    let z = base - (hole.radius - 22) * 0.011 * (base / 1.5);
+    const cap = (Math.min(this.viewW, this.viewH) * 0.4) / Math.max(hole.radius * 2.4, 1);
     z = Math.min(z, cap);
-    return z < 0.58 ? 0.58 : z;
+    return z < 0.5 ? 0.5 : z;
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -236,7 +236,8 @@ export class Renderer {
     const sprites = this.sprites;
     const early = world.time < 22;
     const title = this._titleMode;
-    sprites.beginFrame(exact ? (early || title ? 8 : 10) : title ? 2 : 4);
+    // Higher early budget after a round starts so cold sprites don't hitch the first seconds.
+    sprites.beginFrame(exact ? (early || title ? 16 : 12) : title ? 4 : 6);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
@@ -337,6 +338,7 @@ export class Renderer {
     if (input) this._drawPlayerOutline(ctx, world.player, z, ox, oy);
     this._drawParticles(ctx, world, z, ox, oy);
     this._drawChips(ctx, world, z, ox, oy);
+    this._drawLandmarkHints(ctx, world, z, ox, oy);
 
     if (input) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -657,7 +659,7 @@ export class Renderer {
       const p = list[i];
       const sx = p.x * z + ox;
       const sy = p.y * T * z + oy;
-      const r = 26 * z;
+      const r = 34 * z;
       if (sx < -r * 2 || sx > W + r * 2 || sy < -r * 2 || sy > H + r * 2) continue;
       const lift = Math.sin(world.time * 2.4 + p.ph) * 3.2 * z * bob;
       ctx.fillStyle = 'rgba(42,36,31,0.22)';
@@ -782,6 +784,66 @@ export class Renderer {
         ctx.stroke();
         ctx.restore();
       }
+    }
+  }
+
+  /** Faint edge arrows toward stadium / yard / water tower when off-screen. */
+  _drawLandmarkHints(ctx, world, z, ox, oy) {
+    if (this._titleMode || !world.player) return;
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    const dpr = this.dpr;
+    const marks = [];
+    for (const b of world.blocks) {
+      if (b.type !== 'stadium' && b.type !== 'yard' && b.type !== 'utility') continue;
+      const label = b.type === 'stadium' ? 'Stadium' : b.type === 'yard' ? 'Rail yard' : 'Water tower';
+      marks.push({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, label });
+    }
+    const pad = 28 * dpr;
+    for (const m of marks) {
+      const sx = m.x * z + ox;
+      const sy = m.y * T * z + oy;
+      const on = sx > pad && sx < W - pad && sy > pad && sy < H - pad;
+      if (on) continue;
+      const cx = W / 2;
+      const cy = H / 2;
+      let dx = sx - cx;
+      let dy = sy - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len;
+      dy /= len;
+      // Intersect with inset screen rect.
+      const tx = dx > 0 ? (W - pad - cx) / dx : dx < 0 ? (pad - cx) / dx : Infinity;
+      const ty = dy > 0 ? (H - pad - cy) / dy : dy < 0 ? (pad - cy) / dy : Infinity;
+      const t = Math.min(tx, ty);
+      const ax = cx + dx * t;
+      const ay = cy + dy * t;
+      ctx.save();
+      ctx.translate(ax, ay);
+      ctx.rotate(Math.atan2(dy, dx));
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = '#F2EBE0';
+      ctx.strokeStyle = '#2A241F';
+      ctx.lineWidth = 1.6 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(10 * dpr, 0);
+      ctx.lineTo(-8 * dpr, -7 * dpr);
+      ctx.lineTo(-4 * dpr, 0);
+      ctx.lineTo(-8 * dpr, 7 * dpr);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.rotate(-Math.atan2(dy, dx));
+      ctx.font = `600 ${11 * dpr}px "Shantell Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const ly = dy > 0.35 ? -14 * dpr : 14 * dpr;
+      ctx.lineWidth = 3 * dpr;
+      ctx.strokeStyle = 'rgba(242,235,224,0.9)';
+      ctx.strokeText(m.label, 0, ly);
+      ctx.fillStyle = '#2A241F';
+      ctx.fillText(m.label, 0, ly);
+      ctx.restore();
     }
   }
 

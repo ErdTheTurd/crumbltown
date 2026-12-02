@@ -5,8 +5,8 @@ import { POWERUPS } from './powerups.js';
 
 let holeIds = 1;
 
-const GROW_KNEE = 48;
-const GROW_SPAN = 90;
+const GROW_KNEE = 62;
+const GROW_SPAN = 100;
 
 export function resetHoleIds() {
   holeIds = 1;
@@ -50,6 +50,7 @@ export class Hole {
     this._scoreAtPace = 0;
     this.eaten = 0;
     this.goldCoins = 0;
+    this.swallows = 0;
     /** Round clock mirror (set by World each step) so buffs can read it without a back-reference. */
     this._now = 0;
     this._speedUntil = 0;
@@ -93,6 +94,7 @@ export class Hole {
     this._scoreAtPace = 0;
     this.eaten = 0;
     this.goldCoins = 0;
+    this.swallows = 0;
     this._now = 0;
     this._speedUntil = 0;
     this._magnetUntil = 0;
@@ -131,12 +133,13 @@ export class Hole {
 
   growFromMass(mass, scale = 1) {
     const s = scale < 0 ? 0 : scale;
-    // Score and radius grow slowly so a full round is needed to cover a few districts.
-    this.score += Math.round(mass * 1.15 * s);
+    // Early rounds reward snacking; later growth softens so the map stays bigger than the hole.
     const r = this.targetRadius;
-    const ease = r < 32 ? 0.3 : r < 48 ? 0.18 : r < 68 ? 0.1 : 0.055;
+    const scoreMul = r < 36 ? 2.0 : r < 55 ? 1.55 : r < 80 ? 1.2 : 0.95;
+    this.score += Math.round(mass * scoreMul * s);
+    const ease = r < 34 ? 0.42 : r < 50 ? 0.28 : r < 72 ? 0.16 : r < 95 ? 0.09 : 0.055;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.16 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.26 * ease * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;

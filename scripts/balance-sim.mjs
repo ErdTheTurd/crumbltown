@@ -320,9 +320,11 @@ console.log('summary', summary);
 const errors = [];
 if (top3Rate < 0.4) errors.push(`top3 rate ${top3Rate} < 0.4`);
 if (earlyViolations > 0) errors.push(`${earlyViolations} rounds broke the 1.5× early cap`);
-if (summary.growth.t15 && summary.growth.t15.r > 45) errors.push(`15s radius ${summary.growth.t15.r} too large (want ≤45)`);
-if (summary.growth.t120 && summary.growth.t120.r > 95) errors.push(`120s radius ${summary.growth.t120.r} too large (want ≤95)`);
-if (summary.maxLeaderEaten > 0.2) errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.2)`);
+if (summary.growth.t15 && summary.growth.t15.r < 32) errors.push(`15s radius ${summary.growth.t15.r} too small (want ≥32)`);
+if (summary.growth.t15 && summary.growth.t15.r > 65) errors.push(`15s radius ${summary.growth.t15.r} too large (want ≤65)`);
+if (summary.growth.t120 && summary.growth.t120.r < 70) errors.push(`120s radius ${summary.growth.t120.r} too small (want ≥70)`);
+if (summary.growth.t120 && summary.growth.t120.r > 135) errors.push(`120s radius ${summary.growth.t120.r} too large (want ≤135)`);
+if (summary.maxLeaderEaten > 0.25) errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.25)`);
 if (errors.length) {
   console.error('ASSERT FAIL:', errors.join('; '));
   process.exit(1);

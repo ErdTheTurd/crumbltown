@@ -282,9 +282,32 @@ export class World {
       }
       special.set(k, { ...spec, span });
     };
-    placeSpan(2, 4, null, { type: 'stadium' }, 2);
-    placeSpan(2, 4, null, { type: 'yard' }, 2);
-    placeSpan(2, 4, (t) => t === 'houses' || t === 'park' || t === 'parking', { type: 'utility' }, 2);
+    // Pin a stadium on a cell next to town hall so spawn always sees one landmark early.
+    {
+      const dirs = [[1, 0], [0, 1], [-2, 0], [0, -2], [1, 1], [-2, -2]];
+      let pinned = false;
+      for (const [dx, dy] of dirs) {
+        const gx = c + dx;
+        const gy = c + dy;
+        if (gx < 1 || gy < 1 || gx > N - 3 || gy > N - 3) continue;
+        let ok = true;
+        for (let yy = 0; yy < 2 && ok; yy++) for (let xx = 0; xx < 2 && ok; xx++) {
+          if (taken.has(key(gx + xx, gy + yy))) ok = false;
+        }
+        if (!ok) continue;
+        for (let yy = 0; yy < 2; yy++) for (let xx = 0; xx < 2; xx++) {
+          const kk = key(gx + xx, gy + yy);
+          taken.add(kk);
+          if (xx || yy) special.set(kk, { skip: true });
+        }
+        special.set(key(gx, gy), { type: 'stadium', span: 2 });
+        pinned = true;
+        break;
+      }
+      if (!pinned) placeSpan(1, 2, null, { type: 'stadium' }, 2);
+    }
+    placeSpan(2, 5, null, { type: 'yard' }, 2);
+    placeSpan(2, 5, (t) => t === 'houses' || t === 'park' || t === 'parking', { type: 'utility' }, 2);
     place(3, 6, (t) => t === 'park' || t === 'houses', { type: 'civic', sign: 'MUSEUM' });
     place(2, 5, null, { type: 'civic', sign: 'CLOCK' });
 
@@ -1070,9 +1093,13 @@ export class World {
     const rng = this.rng;
     const { N, M, C } = LAYOUT;
     const cands = [];
-    for (let j = 1; j < N; j++) for (let i = 1; i < N; i++) cands.push({ x: M + i * C, y: M + j * C });
+    for (let j = 1; j < N; j++) for (let i = 1; i < N; i++) cands.push({ x: M + i * C, y: M + j * C, i, j });
     const spots = [];
-    spots.push(cands.splice((rng() * cands.length) | 0, 1)[0]);
+    // Spawn near town center so the first landmark is findable in the opening minutes.
+    const mid = (N / 2) | 0;
+    let centerIdx = cands.findIndex((c) => c.i === mid && c.j === mid);
+    if (centerIdx < 0) centerIdx = (rng() * cands.length) | 0;
+    spots.push(cands.splice(centerIdx, 1)[0]);
     while (spots.length < 8 && cands.length) {
       let best = 0;
       let bestD = -1;
@@ -1292,16 +1319,25 @@ export class World {
     const list = this.pickups;
     for (let i = list.length - 1; i >= 0; i--) {
       const p = list[i];
+      // Prefer the player so a bot sharing the tile can't snatch the toast/HUD feedback.
+      let taker = null;
+      let best = Infinity;
       for (let j = 0; j < this.holes.length; j++) {
         const h = this.holes[j];
         if (!h.alive) continue;
-        const reach = h.radius * 0.8 + 8;
-        if (dist2(h.x, h.y, p.x, p.y) > reach * reach) continue;
-        this._applyPickup(h, p.type);
-        list[i] = list[list.length - 1];
-        list.pop();
-        break;
+        const reach = h.radius + (h.isPlayer ? 36 : 18);
+        const d2 = dist2(h.x, h.y, p.x, p.y);
+        if (d2 > reach * reach) continue;
+        const rank = h.isPlayer ? d2 - 1e9 : d2;
+        if (rank < best) {
+          best = rank;
+          taker = h;
+        }
       }
+      if (!taker) continue;
+      this._applyPickup(taker, p.type);
+      list[i] = list[list.length - 1];
+      list.pop();
     }
   }
 
@@ -1396,10 +1432,12 @@ export class World {
     const p = this.player;
     if (!p) return;
     const early = this.time < 45;
+    const late = this.time > 90;
     const refR = p.alive ? p.targetRadius : Math.max(24, p._respawnRadius || 24);
     const refS = Math.max(p.score, 1);
-    const rMult = early ? 1.3 : 1.35;
-    const sMult = early ? 1.3 : 1.4;
+    // Early: keep bots honest. Late: allow real leads so finishes aren't photo-ties.
+    const rMult = early ? 1.28 : late ? 1.7 : 1.45;
+    const sMult = early ? 1.28 : late ? 1.85 : 1.55;
     const rCap = refR * rMult;
     const sCap = refS * sMult;
     for (let i = 0; i < this.holes.length; i++) {
@@ -1417,8 +1455,9 @@ export class World {
   _paceRates(dt) {
     const p = this.player;
     if (!p) return;
-    const maxRate = Math.max(40, this._playerRate) * 1.15;
-    const maxGain = maxRate * dt + 8;
+    const leadMul = this.time > 90 ? 1.55 : this.time > 60 ? 1.35 : 1.2;
+    const maxRate = Math.max(40, this._playerRate) * leadMul;
+    const maxGain = maxRate * dt + (this.time > 90 ? 18 : 10);
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
       if (h.isPlayer || !h.alive) continue;
@@ -1444,13 +1483,18 @@ export class World {
     const ref = Math.max(p.score, 1);
     const ratio = h.score / ref;
     if (this.time < 45) {
-      if (ratio > 1.15) return 0.28;
-      if (ratio > 1.0) return 0.55;
-      return 0.82;
+      if (ratio > 1.2) return 0.35;
+      if (ratio > 1.05) return 0.6;
+      return 0.88;
     }
-    if (ratio > 1.2) return 0.3;
-    if (ratio > 1.05) return 0.55;
-    return 0.85;
+    if (this.time > 90) {
+      if (ratio > 1.45) return 0.55;
+      if (ratio > 1.2) return 0.75;
+      return 0.95;
+    }
+    if (ratio > 1.3) return 0.4;
+    if (ratio > 1.1) return 0.65;
+    return 0.9;
   }
 
   _emitTrails(dt) {
@@ -1542,9 +1586,10 @@ export class World {
   _trySwallowHole(a, b) {
     if (!a.alive || !b.alive) return;
     if (b._protectUntil > this.time) return;
-    if (a.radius < b.radius * 1.05) return;
+    const needRatio = a.isPlayer ? 1.02 : 1.05;
+    if (a.radius < b.radius * needRatio) return;
     const d2 = dist2(a.x, a.y, b.x, b.y);
-    const need = a.radius * 0.7;
+    const need = a.radius * (a.isPlayer ? 0.78 : 0.7);
     if (d2 > need * need) return;
     const scale = this._botGainScale(a);
     const mass = b.radius * 0.45;
@@ -1570,7 +1615,10 @@ export class World {
     }
     this.particles.puff(b.x, b.y, victimR, 1, this.reducedMotion, puffFx(a));
     this.particles.scorePop(a.x, a.y, a.radius, `+${bonus}`);
-    if (a.isPlayer) this.sfx.gulp(victimR);
+    if (a.isPlayer) {
+      a.swallows = (a.swallows || 0) + 1;
+      this.sfx.gulp(victimR);
+    }
     if (this.onGulp) this.onGulp(a, 'hole', b);
   }
 
