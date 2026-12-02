@@ -160,7 +160,9 @@ async function runProfile(name, viewport, touch) {
     coins = after;
     if (rounds === 1) {
       const lines = await page.$$eval('#coin-lines li', (els) => els.map((e) => e.textContent));
-      check(`${name}: results breakdown has three lines`, lines.length === 3, lines.join(' | '));
+      const hasDaily = lines.some((l) => /Daily first win/.test(l));
+      const expected = hasDaily ? 4 : 3;
+      check(`${name}: results breakdown has ${expected} lines`, lines.length === expected, lines.join(' | '));
       await shot('4-results-final');
     }
     if (coins < target) {
