@@ -57,9 +57,14 @@ const moved = Math.hypot(dx, dy);
 // World point under the cursor should be to the right of the hole.
 const worldX = cam.x + (sx - cam.viewW / 2) / cam.vz;
 const towardRight = worldX > before.x;
-const ok = moved > 18 && after.hasTarget && ((towardRight && dx > 8) || (!towardRight && dx < -8));
+// Require motion aligned with the cursor, not just a matching horizontal sign
+// (a mostly-vertical dodge can still make dx slightly positive).
+const aligned = towardRight
+  ? dx > 8 && Math.abs(dx) >= Math.abs(dy) * 0.55
+  : dx < -8 && Math.abs(dx) >= Math.abs(dy) * 0.55;
+const ok = moved > 18 && after.hasTarget && aligned;
 
-console.log({ before, after, moved: +moved.toFixed(1), dx: +dx.toFixed(1), towardRight, ok, errs });
+console.log({ before, after, moved: +moved.toFixed(1), dx: +dx.toFixed(1), dy: +dy.toFixed(1), towardRight, aligned, ok, errs });
 await browser.close();
 server.close();
 if (!ok) {

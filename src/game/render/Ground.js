@@ -434,34 +434,43 @@ function paintCharacterStreets(g, world, x0, y0, x1, y1) {
   const { ctx, pat } = g;
   const { N, M, C, SHW } = LAYOUT;
   g.flat();
-  const rnd = mulberry32(world.seed ^ 0xc2a1);
+  // Per-feature seeds so chunk culling never desyncs the shared stream —
+  // neighboring chunks must draw the same plaza / alley where they overlap.
   for (let j = 1; j < N; j++) {
     for (let i = 1; i < N; i++) {
-      if (rnd() > 0.22) continue;
+      const fr = mulberry32((world.seed ^ 0xc2a1) + i * 131 + j * 9176);
+      if (fr() > 0.22) continue;
       const cx = M + i * C;
       const cy = M + j * C;
+      const useCobble = fr() < 0.5;
+      const rx = 28 + fr() * 18;
+      const ry = 22 + fr() * 14;
+      const rot = fr() * 0.4;
       if (!overlaps(x0, y0, x1, y1, cx - 50, cy - 50, cx + 50, cy + 50)) continue;
-      ctx.fillStyle = rnd() < 0.5 ? pat.cobble : pat.brick;
+      ctx.fillStyle = useCobble ? pat.cobble : pat.brick;
       ctx.beginPath();
-      ctx.ellipse(cx, cy, 28 + rnd() * 18, 22 + rnd() * 14, rnd() * 0.4, 0, Math.PI * 2);
+      ctx.ellipse(cx, cy, rx, ry, rot, 0, Math.PI * 2);
       ctx.fill();
     }
   }
   // A few diagonal alleys as soft brick strips.
   for (let k = 0; k < 8; k++) {
-    const gx = 1 + ((rnd() * (N - 3)) | 0);
-    const gy = 1 + ((rnd() * (N - 3)) | 0);
+    const fr = mulberry32((world.seed ^ 0xa11e) + k * 4099);
+    const gx = 1 + ((fr() * (N - 3)) | 0);
+    const gy = 1 + ((fr() * (N - 3)) | 0);
     const xA = M + gx * C;
     const yA = M + gy * C;
-    const xB = xA + C * (0.6 + rnd() * 0.8) * (rnd() < 0.5 ? 1 : -1);
-    const yB = yA + C * (0.6 + rnd() * 0.8);
+    const xB = xA + C * (0.6 + fr() * 0.8) * (fr() < 0.5 ? 1 : -1);
+    const yB = yA + C * (0.6 + fr() * 0.8);
+    const cpx = (xA + xB) / 2 + (fr() - 0.5) * 40;
+    const cpy = (yA + yB) / 2 + (fr() - 0.5) * 40;
     if (!overlaps(x0, y0, x1, y1, Math.min(xA, xB) - 20, Math.min(yA, yB) - 20, Math.max(xA, xB) + 20, Math.max(yA, yB) + 20)) continue;
     ctx.strokeStyle = 'rgba(170,140,110,0.85)';
     ctx.lineWidth = 16;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(xA, yA);
-    ctx.quadraticCurveTo((xA + xB) / 2 + (rnd() - 0.5) * 40, (yA + yB) / 2 + (rnd() - 0.5) * 40, xB, yB);
+    ctx.quadraticCurveTo(cpx, cpy, xB, yB);
     ctx.stroke();
   }
 }

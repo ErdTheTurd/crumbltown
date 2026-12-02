@@ -96,9 +96,11 @@ export class Profile {
     }
     // Always rewrite to the current key so equipped/owned stay consistent and
     // stale legacy keys (cookie equipped without ownership, etc.) are retired.
+    // Only drop legacy keys after a successful v2 write so a quota miss can't
+    // erase the only durable copy.
     this.data = parsed;
-    this.save();
-    if (found.from !== PROFILE_KEY) {
+    const wrote = this.save();
+    if (wrote && found.from !== PROFILE_KEY) {
       for (const key of LEGACY_KEYS) {
         try {
           this.storage.removeItem(key);
@@ -110,12 +112,15 @@ export class Profile {
     return parsed;
   }
 
+  /** @returns {boolean} true when the v2 profile was persisted. */
   save() {
-    if (!this.storage) return;
+    if (!this.storage) return false;
     try {
       this.storage.setItem(PROFILE_KEY, JSON.stringify(this.data));
+      return true;
     } catch {
       /* quota or private mode: the session still works */
+      return false;
     }
   }
 
