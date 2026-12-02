@@ -1,0 +1,863 @@
+import { PALETTE, VIEW, WORLD } from '../palette.js';
+import { LAYOUT } from '../World.js';
+import { mulberry32 } from '../util.js';
+
+const T = VIEW.tilt;
+const HS = VIEW.hs;
+export const CHUNK = 256;
+const MIN_CHUNKS = 48;
+// Chrome keeps roughly 64 MB of canvas images resident (sprites take ~20 of it);
+// past that every chunk is re-uploaded each frame, so stay well under it.
+const BYTE_BUDGET = 30e6;
+const INK = '#2A241F';
+
+/**
+ * Static ground baked into projected-space chunks (x, y·tilt) and cached.
+ * Everything here is flat or near-flat, so it never needs per-frame work.
+ */
+export class Ground {
+  constructor() {
+    this.chunks = new Map();
+    this.spare = [];
+    this.world = null;
+    this.seed = -1;
+    this.level = 1;
+    this.frame = 0;
+    this.patterns = null;
+    this.bakedThisFrame = 0;
+    this.maxChunks = MIN_CHUNKS;
+    this.bakeBudget = 1;
+  }
+
+  reset(world) {
+    if (world === this.world && world.seed === this.seed) return;
+    this.world = world;
+    this.seed = world.seed;
+    for (const c of this.chunks.values()) this._release(c);
+    this.chunks.clear();
+  }
+
+  _release(c) {
+    c.gen++;
+    if (c.image && c.image.close) c.image.close();
+    else if (c.image && this.spare.length < 6) this.spare.push(c.image);
+    c.image = null;
+  }
+
+  /** Bake every chunk in view at the renderer's level (right after a world starts). */
+  warm(cam, level) {
+    this.level = level;
+    const r = this._range(cam, 1);
+    for (let j = r.j0; j <= r.j1; j++) for (let i = r.i0; i <= r.i1; i++) this._ensure(i, j, true);
+  }
+
+  _range(cam, margin) {
+    const hw = cam.viewW / 2 / cam.vz;
+    const hh = cam.viewH / 2 / (cam.vz * T);
+    return {
+      i0: Math.floor((cam.x - hw) / CHUNK) - margin,
+      i1: Math.floor((cam.x + hw) / CHUNK) + margin,
+      j0: Math.floor((cam.y - hh) / CHUNK) - margin,
+      j1: Math.floor((cam.y + hh) / CHUNK) + margin,
+    };
+  }
+
+  _ensure(i, j, force) {
+    const key = (i + 64) * 1024 + (j + 64);
+    let c = this.chunks.get(key);
+    if (c && c.level === this.level) return c;
+    if (!force && this.bakedThisFrame >= this.bakeBudget) return c;
+    this.bakedThisFrame++;
+    const canvas = this.spare.pop() || document.createElement('canvas');
+    this._bake(canvas, i, j, this.level);
+    if (!c) {
+      c = { key, image: null, level: this.level, used: this.frame, gen: 0 };
+      this.chunks.set(key, c);
+    } else {
+      this._release(c);
+      c.level = this.level;
+    }
+    c.image = canvas;
+    this._promote(c, canvas);
+    return c;
+  }
+
+  /** Swap the bake canvas for an immutable bitmap — stays resident on the GPU. */
+  _promote(c, canvas) {
+    if (typeof createImageBitmap !== 'function') return;
+    const gen = ++c.gen;
+    createImageBitmap(canvas).then(
+      (bm) => {
+        if (c.gen !== gen || c.image !== canvas) {
+          bm.close();
+          return;
+        }
+        c.image = bm;
+        if (this.spare.length < 6) this.spare.push(canvas);
+      },
+      () => {}
+    );
+  }
+
+  /**
+   * `level` is the bake scale (device px per world unit), `z` the zoom actually
+   * drawn; when they match chunks are blitted 1:1 at whole-pixel offsets.
+   */
+  draw(ctx, cam, z, level, ox, oy) {
+    this.frame++;
+    this.bakedThisFrame = 0;
+    this.level = level;
+    this.bakeBudget = z === level ? 2 : 1;
+    const r = this._range(cam, 0);
+    const exact = z === level;
+    for (let j = r.j0; j <= r.j1; j++) {
+      for (let i = r.i0; i <= r.i1; i++) {
+        const key = (i + 64) * 1024 + (j + 64);
+        let c = this.chunks.get(key);
+        if (!c) c = this._ensure(i, j, true);
+        else if (c.level !== level) c = this._ensure(i, j, false);
+        c.used = this.frame;
+        if (exact && c.level === level) {
+          ctx.drawImage(c.image, i * CHUNK * z + ox, j * CHUNK * T * z + oy);
+        } else {
+          const x0 = Math.floor(i * CHUNK * z + ox);
+          const y0 = Math.floor(j * CHUNK * T * z + oy);
+          const x1 = Math.floor((i + 1) * CHUNK * z + ox);
+          const y1 = Math.floor((j + 1) * CHUNK * T * z + oy);
+          ctx.drawImage(c.image, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        }
+      }
+    }
+    // keep one ring around the view warm; at most one bake per frame
+    const p = this._range(cam, 1);
+    const bytes = CHUNK * this.level * CHUNK * T * this.level * 4;
+    const visible = (r.i1 - r.i0 + 1) * (r.j1 - r.j0 + 1);
+    const ring = (p.i1 - p.i0 + 1) * (p.j1 - p.j0 + 1);
+    this.maxChunks = Math.max(visible + 2, Math.min(ring + 4, Math.floor(BYTE_BUDGET / bytes)));
+    if (ring <= this.maxChunks) {
+      for (let j = p.j0; j <= p.j1; j++) {
+        for (let i = p.i0; i <= p.i1; i++) {
+          const c = this.chunks.get((i + 64) * 1024 + (j + 64));
+          if (c) c.used = this.frame;
+          if ((!c || c.level !== this.level) && this.bakedThisFrame < this.bakeBudget) this._ensure(i, j, false);
+        }
+      }
+    }
+    while (this.chunks.size > this.maxChunks) {
+      let oldK = -1;
+      let oldU = Infinity;
+      for (const [k, c] of this.chunks) {
+        if (c.used < oldU) {
+          oldU = c.used;
+          oldK = k;
+        }
+      }
+      if (oldK < 0 || oldU >= this.frame) break;
+      this._release(this.chunks.get(oldK));
+      this.chunks.delete(oldK);
+    }
+  }
+
+  /* -------------------------------------------------------------- */
+
+  _bake(canvas, i, j, level) {
+    const cw = Math.round(CHUNK * level);
+    const ch = Math.round(CHUNK * T * level);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!this.patterns) this.patterns = makePatterns(ctx);
+    const wx0 = i * CHUNK;
+    const wy0 = j * CHUNK;
+    const g = {
+      ctx,
+      pat: this.patterns,
+      // flat: world coords, y foreshortened by the transform
+      flat() {
+        ctx.setTransform(level, 0, 0, level * T, -wx0 * level, -wy0 * T * level);
+      },
+      // upright: x world, y already projected (for things with height)
+      upright() {
+        ctx.setTransform(level, 0, 0, level, -wx0 * level, -wy0 * T * level);
+      },
+    };
+    g.flat();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    paintGround(g, this.world, wx0, wy0, wx0 + CHUNK, wy0 + CHUNK);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Patterns (tiles defined in world units at 2 px/unit)                 */
+/* ------------------------------------------------------------------ */
+
+function tile(size, draw) {
+  const c = document.createElement('canvas');
+  c.width = size * 2;
+  c.height = size * 2;
+  const g = c.getContext('2d');
+  g.scale(2, 2);
+  draw(g, size, mulberry32(size * 977 + draw.length));
+  return c;
+}
+
+function makePatterns(ctx) {
+  const mk = (canvas) => {
+    const p = ctx.createPattern(canvas, 'repeat');
+    if (p.setTransform) p.setTransform(new DOMMatrix([0.5, 0, 0, 0.5, 0, 0]));
+    return p;
+  };
+  const asphalt = tile(64, (g, s, rng) => {
+    g.fillStyle = '#9C9487';
+    g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 260; i++) {
+      g.fillStyle = rng() < 0.5 ? 'rgba(42,36,31,0.12)' : 'rgba(242,235,224,0.14)';
+      g.fillRect(rng() * s, rng() * s, 0.6 + rng(), 0.6 + rng());
+    }
+  });
+  const lot = tile(64, (g, s, rng) => {
+    g.fillStyle = '#8A8478';
+    g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 220; i++) {
+      g.fillStyle = rng() < 0.5 ? 'rgba(42,36,31,0.13)' : 'rgba(242,235,224,0.12)';
+      g.fillRect(rng() * s, rng() * s, 0.6 + rng(), 0.6 + rng());
+    }
+  });
+  const slab = tile(32, (g, s, rng) => {
+    g.fillStyle = '#D6CAB4';
+    g.fillRect(0, 0, s, s);
+    for (let y = 0; y < 2; y++) {
+      for (let x = 0; x < 2; x++) {
+        g.fillStyle = `rgba(${rng() < 0.5 ? '42,36,31' : '242,235,224'},${0.03 + rng() * 0.06})`;
+        g.fillRect(x * 16 + 0.6, y * 16 + 0.6, 15, 15);
+      }
+    }
+    g.strokeStyle = 'rgba(42,36,31,0.2)';
+    g.lineWidth = 0.7;
+    g.beginPath();
+    g.moveTo(0, 0.3);
+    g.lineTo(s, 0.3);
+    g.moveTo(0, 16.3);
+    g.lineTo(s, 16.3);
+    g.moveTo(0.3, 0);
+    g.lineTo(0.3, s);
+    g.moveTo(16.3, 0);
+    g.lineTo(16.3, s);
+    g.stroke();
+  });
+  const walk = tile(20, (g, s) => {
+    g.fillStyle = '#CFC4B1';
+    g.fillRect(0, 0, s, s);
+    g.strokeStyle = 'rgba(42,36,31,0.16)';
+    g.lineWidth = 0.6;
+    g.strokeRect(0.3, 0.3, s, s);
+  });
+  const cobble = tile(48, (g, s, rng) => {
+    g.fillStyle = '#B3A58E';
+    g.fillRect(0, 0, s, s);
+    const tones = ['#CFC2AB', '#C6B8A0', '#D8CCB6', '#BFB098'];
+    for (let r = 0; r < 8; r++) {
+      for (let c = -1; c < 7; c++) {
+        const x = c * 7 + (r % 2) * 3.5 + 3.5;
+        const y = r * 6 + 3;
+        g.fillStyle = tones[(rng() * 4) | 0];
+        g.beginPath();
+        g.ellipse(x, y, 3 + rng() * 0.4, 2.4 + rng() * 0.3, 0, 0, Math.PI * 2);
+        g.fill();
+        g.strokeStyle = 'rgba(42,36,31,0.18)';
+        g.lineWidth = 0.4;
+        g.stroke();
+      }
+    }
+  });
+  const brick = tile(32, (g, s) => {
+    g.fillStyle = '#A9806A';
+    g.fillRect(0, 0, s, s);
+    g.fillStyle = '#B98E74';
+    for (let r = 0; r < 8; r++) {
+      for (let c = -1; c < 4; c++) {
+        g.fillRect(c * 10 + (r % 2) * 5 + 0.5, r * 4 + 0.5, 9, 3);
+      }
+    }
+  });
+  const lawn = tile(64, (g, s, rng) => {
+    g.fillStyle = '#86A86E';
+    g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 60; i++) {
+      const x = rng() * s;
+      const y = rng() * s;
+      g.strokeStyle = rng() < 0.6 ? 'rgba(79,122,98,0.45)' : 'rgba(190,210,160,0.4)';
+      g.lineWidth = 0.6;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + 0.8, y - 1.6);
+      g.stroke();
+    }
+  });
+  const grass = tile(64, (g, s, rng) => {
+    g.fillStyle = '#79A066';
+    g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 8; i++) {
+      g.fillStyle = rng() < 0.5 ? 'rgba(79,122,98,0.22)' : 'rgba(170,200,140,0.2)';
+      g.beginPath();
+      g.ellipse(rng() * s, rng() * s, 6 + rng() * 10, 4 + rng() * 6, rng() * 3, 0, Math.PI * 2);
+      g.fill();
+    }
+    for (let i = 0; i < 70; i++) {
+      const x = rng() * s;
+      const y = rng() * s;
+      g.strokeStyle = 'rgba(58,106,68,0.5)';
+      g.lineWidth = 0.6;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x - 0.6, y - 1.8);
+      g.stroke();
+    }
+    const blooms = ['#E8DCC8', PALETTE.mustard, '#C45A4A'];
+    for (let i = 0; i < 5; i++) {
+      g.fillStyle = blooms[i % 3];
+      g.fillRect(rng() * s, rng() * s, 1, 1);
+    }
+  });
+  return {
+    asphalt: mk(asphalt),
+    lot: mk(lot),
+    slab: mk(slab),
+    walk: mk(walk),
+    cobble: mk(cobble),
+    brick: mk(brick),
+    lawn: mk(lawn),
+    grass: mk(grass),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Ground painting                                                     */
+/* ------------------------------------------------------------------ */
+
+function hash2(a, b) {
+  let h = Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function overlaps(x0, y0, x1, y1, bx0, by0, bx1, by1) {
+  return x1 > bx0 && x0 < bx1 && y1 > by0 && y0 < by1;
+}
+
+function paintGround(g, world, x0, y0, x1, y1) {
+  const { ctx } = g;
+  const { N, M, C, SHW, WALK } = LAYOUT;
+  const tx0 = M - SHW;
+  const tx1 = WORLD.width - M + SHW;
+
+  paintFields(g, x0, y0, x1, y1, tx0, tx1);
+
+  if (!overlaps(x0, y0, x1, y1, tx0 - 20, tx0 - 20, tx1 + 20, tx1 + 20)) return;
+
+  // verge + low stone wall around town
+  g.flat();
+  ctx.fillStyle = '#9DAA78';
+  ctx.fillRect(tx0 - 14, tx0 - 14, tx1 - tx0 + 28, tx1 - tx0 + 28);
+
+  // roads
+  ctx.fillStyle = g.pat.asphalt;
+  for (let k = 0; k <= N; k++) {
+    const c = M + k * C;
+    if (overlaps(x0, y0, x1, y1, tx0, c - SHW, tx1, c + SHW)) ctx.fillRect(tx0, c - SHW, tx1 - tx0, SHW * 2);
+    if (overlaps(x0, y0, x1, y1, c - SHW, tx0, c + SHW, tx1)) ctx.fillRect(c - SHW, tx0, SHW * 2, tx1 - tx0);
+  }
+  paintRoadMarks(g, x0, y0, x1, y1);
+
+  // town wall (upright)
+  g.upright();
+  ctx.strokeStyle = '#B5AA98';
+  ctx.lineWidth = 3.4;
+  ctx.strokeRect(tx0 - 10, (tx0 - 10) * T - 2, tx1 - tx0 + 20, (tx1 - tx0 + 20) * T);
+  ctx.strokeStyle = 'rgba(42,36,31,0.55)';
+  ctx.lineWidth = 0.8;
+  ctx.strokeRect(tx0 - 11.6, (tx0 - 11.6) * T - 3.6, tx1 - tx0 + 23.2, (tx1 - tx0 + 23.2) * T);
+
+  for (const b of world.blocks) {
+    const bx0 = b.x0 - WALK;
+    const by0 = b.y0 - WALK;
+    const bx1 = b.x1 + WALK;
+    const by1 = b.y1 + WALK;
+    if (!overlaps(x0, y0, x1, y1, bx0 - 4, by0 - 4, bx1 + 4, by1 + 8)) continue;
+    // sidewalk + curb
+    g.flat();
+    ctx.fillStyle = g.pat.walk;
+    ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+    g.upright();
+    ctx.fillStyle = '#9C9282';
+    ctx.fillRect(bx0, by1 * T, bx1 - bx0, 2.2);
+    ctx.strokeStyle = '#E2D8C6';
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(bx0 + 0.8, by0 * T + 0.6, bx1 - bx0 - 1.6, (by1 - by0) * T - 1.2);
+    ctx.strokeStyle = 'rgba(42,36,31,0.4)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(bx0, by1 * T + 2.2);
+    ctx.lineTo(bx1, by1 * T + 2.2);
+    ctx.stroke();
+    // lots
+    for (let k = 0; k < b.decor.length; k++) {
+      const d = b.decor[k];
+      paintDecor(g, d, mulberry32(hash2(b.seed, k)));
+    }
+  }
+}
+
+function paintFields(g, x0, y0, x1, y1, tx0, tx1) {
+  const { ctx } = g;
+  g.flat();
+  ctx.fillStyle = '#93A56E';
+  ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  const S = 300;
+  const tones = ['#9BAA72', '#A9AC76', '#88A06C', '#B8AE7C', '#93A56E'];
+  for (let cy = Math.floor(y0 / S); cy * S < y1; cy++) {
+    for (let cx = Math.floor(x0 / S); cx * S < x1; cx++) {
+      const fx = cx * S;
+      const fy = cy * S;
+      if (fx >= tx0 - 30 && fx + S <= tx1 + 30 && fy >= tx0 - 30 && fy + S <= tx1 + 30) continue;
+      const rng = mulberry32(hash2(cx + 99, cy + 77));
+      g.flat();
+      ctx.fillStyle = tones[(rng() * tones.length) | 0];
+      ctx.fillRect(fx + 3, fy + 3, S - 6, S - 6);
+      ctx.strokeStyle = 'rgba(79,96,58,0.22)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      const vert = rng() < 0.5;
+      for (let k = 8; k < S - 6; k += 9) {
+        if (vert) {
+          ctx.moveTo(fx + k, fy + 6);
+          ctx.lineTo(fx + k + (rng() - 0.5) * 2, fy + S - 6);
+        } else {
+          ctx.moveTo(fx + 6, fy + k);
+          ctx.lineTo(fx + S - 6, fy + k + (rng() - 0.5) * 2);
+        }
+      }
+      ctx.stroke();
+      // hedgerow along the field edge
+      g.upright();
+      ctx.strokeStyle = '#557A52';
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy * T - 2);
+      ctx.lineTo(fx + S, fy * T - 2);
+      ctx.moveTo(fx, fy * T - 2);
+      ctx.lineTo(fx, (fy + S) * T - 2);
+      ctx.stroke();
+      ctx.fillStyle = '#4A6E4A';
+      for (let k = 0; k < 6; k++) {
+        const bx = fx + rng() * S;
+        ctx.beginPath();
+        ctx.ellipse(bx, fy * T - 4, 6 + rng() * 6, 4 + rng() * 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = 'rgba(42,36,31,0.35)';
+      ctx.lineWidth = 0.6;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy * T + 1);
+      ctx.lineTo(fx + S, fy * T + 1);
+      ctx.stroke();
+    }
+  }
+}
+
+function paintRoadMarks(g, x0, y0, x1, y1) {
+  const { ctx } = g;
+  const { N, M, C, SHW } = LAYOUT;
+  g.flat();
+  ctx.fillStyle = 'rgba(236,228,210,0.85)';
+  for (let k = 0; k <= N; k++) {
+    const c = M + k * C;
+    for (let s = 0; s < N; s++) {
+      const a = M + s * C + SHW + 22;
+      const b = M + (s + 1) * C - SHW - 22;
+      if (overlaps(x0, y0, x1, y1, a, c - 3, b, c + 3)) {
+        for (let x = a; x < b - 10; x += 30) ctx.fillRect(x, c - 1.3, 16, 2.6);
+      }
+      if (overlaps(x0, y0, x1, y1, c - 3, a, c + 3, b)) {
+        for (let y = a; y < b - 10; y += 30) ctx.fillRect(c - 1.3, y, 2.6, 16);
+      }
+    }
+  }
+  // zebra crossings on every approach
+  for (let j = 0; j <= N; j++) {
+    for (let i = 0; i <= N; i++) {
+      const ix = M + i * C;
+      const iy = M + j * C;
+      if (!overlaps(x0, y0, x1, y1, ix - SHW - 30, iy - SHW - 30, ix + SHW + 30, iy + SHW + 30)) continue;
+      ctx.fillStyle = 'rgba(236,228,210,0.8)';
+      for (let x = ix - SHW + 5; x < ix + SHW - 4; x += 9) {
+        ctx.fillRect(x, iy - SHW - 16, 5, 13);
+        ctx.fillRect(x, iy + SHW + 3, 5, 13);
+      }
+      for (let y = iy - SHW + 5; y < iy + SHW - 4; y += 9) {
+        ctx.fillRect(ix - SHW - 16, y, 13, 5);
+        ctx.fillRect(ix + SHW + 3, y, 13, 5);
+      }
+      // manhole
+      const rng = mulberry32(hash2(i * 7 + 1, j * 13 + 5));
+      ctx.fillStyle = '#6E675D';
+      ctx.beginPath();
+      ctx.ellipse(ix + (rng() - 0.5) * 30, iy + (rng() - 0.5) * 30, 6, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(42,36,31,0.45)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+  }
+}
+
+function inked(ctx, alpha = 0.45, lw = 0.9) {
+  ctx.strokeStyle = `rgba(42,36,31,${alpha})`;
+  ctx.lineWidth = lw;
+  ctx.stroke();
+}
+
+function wobblyRect(ctx, x, y, w, h, rng, j = 1) {
+  ctx.beginPath();
+  ctx.moveTo(x + (rng() - 0.5) * j, y + (rng() - 0.5) * j);
+  ctx.lineTo(x + w + (rng() - 0.5) * j, y + (rng() - 0.5) * j);
+  ctx.lineTo(x + w + (rng() - 0.5) * j, y + h + (rng() - 0.5) * j);
+  ctx.lineTo(x + (rng() - 0.5) * j, y + h + (rng() - 0.5) * j);
+  ctx.closePath();
+}
+
+function paintDecor(g, d, rng) {
+  const { ctx, pat } = g;
+  switch (d.t) {
+    case 'lawn': {
+      g.flat();
+      ctx.fillStyle = pat.lawn;
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      const tone = ['rgba(255,250,220,0.06)', 'rgba(40,70,40,0.07)', 'rgba(200,190,120,0.08)'][d.tone || 0];
+      ctx.fillStyle = tone;
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = 'rgba(255,255,240,0.06)';
+      for (let y = d.y; y < d.y + d.h; y += 24) ctx.fillRect(d.x, y, d.w, 12);
+      break;
+    }
+    case 'grass': {
+      g.flat();
+      ctx.fillStyle = pat.grass;
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      break;
+    }
+    case 'paving': {
+      g.flat();
+      ctx.fillStyle = pat[d.style] || pat.slab;
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.6);
+      inked(ctx, 0.25, 0.8);
+      break;
+    }
+    case 'asphalt': {
+      g.flat();
+      ctx.fillStyle = pat.lot;
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = 'rgba(42,36,31,0.12)';
+      for (let k = 0; k < 6; k++) {
+        ctx.beginPath();
+        ctx.ellipse(d.x + rng() * d.w, d.y + rng() * d.h, 5 + rng() * 6, 3 + rng() * 4, rng() * 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(236,228,210,0.85)';
+      for (const ry of d.rows) {
+        for (let k = 0; k <= d.n; k++) {
+          ctx.fillRect(d.sx + k * d.pitch - 0.8, ry - d.depth / 2, 1.6, d.depth);
+        }
+        ctx.fillRect(d.sx, ry - d.depth / 2, d.n * d.pitch, 1.2);
+      }
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.5);
+      inked(ctx, 0.35, 1);
+      break;
+    }
+    case 'circle': {
+      g.flat();
+      ctx.fillStyle = pat.slab;
+      ctx.beginPath();
+      ctx.arc(d.cx, d.cy, d.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(42,36,31,0.25)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(d.cx, d.cy, d.r * 0.72, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(42,36,31,0.14)';
+      ctx.stroke();
+      break;
+    }
+    case 'fountain': {
+      g.upright();
+      const cy = d.cy * T;
+      const ry = d.r * T;
+      // outer basin wall
+      ctx.fillStyle = '#A99E8C';
+      ctx.beginPath();
+      ctx.ellipse(d.cx, cy, d.r, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#CFC4B0';
+      ctx.beginPath();
+      ctx.ellipse(d.cx, cy - 4, d.r, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.fillStyle = '#7FA6B0';
+      ctx.beginPath();
+      ctx.ellipse(d.cx, cy - 4, d.r - 5, ry - 3.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      inked(ctx, 0.5, 0.8);
+      ctx.strokeStyle = 'rgba(236,240,236,0.6)';
+      ctx.lineWidth = 0.8;
+      for (let k = 1; k <= 3; k++) {
+        ctx.beginPath();
+        ctx.ellipse(d.cx, cy - 4, (d.r - 5) * k * 0.28, (ry - 3.5) * k * 0.28, 0, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+      }
+      // pedestal + bowl + spout
+      ctx.fillStyle = '#BFB4A0';
+      ctx.fillRect(d.cx - 3, cy - 18, 6, 14);
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(d.cx - 3, cy - 18, 6, 14);
+      ctx.fillStyle = '#CFC4B0';
+      ctx.beginPath();
+      ctx.ellipse(d.cx, cy - 18, 11, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(236,240,236,0.85)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(d.cx, cy - 19);
+      ctx.quadraticCurveTo(d.cx - 2, cy - 30, d.cx - 8, cy - 20);
+      ctx.moveTo(d.cx, cy - 19);
+      ctx.quadraticCurveTo(d.cx + 2, cy - 30, d.cx + 8, cy - 20);
+      ctx.stroke();
+      break;
+    }
+    case 'pond': {
+      g.flat();
+      ctx.fillStyle = '#5F8C88';
+      ctx.beginPath();
+      ctx.ellipse(d.cx, d.cy, d.rx + 4, d.ry + 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7AA6AC';
+      ctx.beginPath();
+      ctx.ellipse(d.cx, d.cy + 1, d.rx, d.ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      inked(ctx, 0.5, 1.2);
+      ctx.strokeStyle = 'rgba(236,240,236,0.55)';
+      ctx.lineWidth = 1.2;
+      for (let k = 0; k < 4; k++) {
+        const x = d.cx - d.rx * 0.5 + rng() * d.rx;
+        const y = d.cy - d.ry * 0.4 + rng() * d.ry * 0.8;
+        ctx.beginPath();
+        ctx.moveTo(x - 6, y);
+        ctx.lineTo(x + 6, y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#5E8A52';
+      for (let k = 0; k < 5; k++) {
+        ctx.beginPath();
+        ctx.ellipse(d.cx + (rng() - 0.5) * d.rx * 1.2, d.cy + (rng() - 0.5) * d.ry, 3.5, 3.5, 0, 0.3, Math.PI * 2);
+        ctx.lineTo(d.cx, d.cy);
+        ctx.fill();
+      }
+      g.upright();
+      ctx.strokeStyle = '#4F7A48';
+      ctx.lineWidth = 0.9;
+      for (let k = 0; k < 16; k++) {
+        const a = rng() * Math.PI * 2;
+        const x = d.cx + Math.cos(a) * (d.rx + 2);
+        const y = (d.cy + Math.sin(a) * (d.ry + 2)) * T;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x - 1, y - 6 - rng() * 3);
+        ctx.moveTo(x + 1.5, y);
+        ctx.lineTo(x + 2.5, y - 5 - rng() * 3);
+        ctx.stroke();
+      }
+      break;
+    }
+    case 'trail': {
+      g.flat();
+      ctx.strokeStyle = '#D6C6A6';
+      ctx.lineWidth = d.w;
+      ctx.beginPath();
+      ctx.moveTo(d.x1, d.y1);
+      ctx.quadraticCurveTo(d.cx, d.cy, d.x2, d.y2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(42,36,31,0.18)';
+      ctx.lineWidth = d.w + 2;
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.stroke();
+      ctx.globalCompositeOperation = 'source-over';
+      break;
+    }
+    case 'fence':
+      paintFence(g, d, rng);
+      break;
+    case 'bed': {
+      g.flat();
+      ctx.fillStyle = '#7A5A44';
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.8);
+      ctx.fill();
+      inked(ctx, 0.4, 0.7);
+      const blooms = [PALETTE.awningAlt, PALETTE.mustard, '#E8DCC8', '#7A5A8A', '#4F8A5A'];
+      for (let k = 0; k < d.w / 2.4; k++) {
+        ctx.fillStyle = blooms[(rng() * blooms.length) | 0];
+        ctx.beginPath();
+        ctx.arc(d.x + 1.5 + rng() * (d.w - 3), d.y + 1.5 + rng() * (d.h - 3), 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+    case 'path': {
+      g.flat();
+      ctx.fillStyle = '#D9CDB7';
+      for (let y = d.y + 2; y < d.y + d.h - 2; y += 7) {
+        ctx.beginPath();
+        ctx.ellipse(d.x + d.w / 2 + (rng() - 0.5) * 2, y + 2.5, d.w / 2 - 0.5, 2.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        inked(ctx, 0.25, 0.5);
+      }
+      break;
+    }
+    case 'drive': {
+      g.flat();
+      ctx.fillStyle = '#C2B7A3';
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.6);
+      ctx.fill();
+      inked(ctx, 0.25, 0.6);
+      ctx.fillStyle = 'rgba(42,36,31,0.15)';
+      for (let k = 0; k < 40; k++) ctx.fillRect(d.x + rng() * d.w, d.y + rng() * d.h, 1, 1);
+      ctx.fillStyle = 'rgba(42,36,31,0.08)';
+      ctx.fillRect(d.x + 5, d.y, 4, d.h);
+      ctx.fillRect(d.x + d.w - 9, d.y, 4, d.h);
+      break;
+    }
+    case 'veg': {
+      g.flat();
+      ctx.fillStyle = '#7A5A44';
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.8);
+      ctx.fill();
+      inked(ctx, 0.35, 0.6);
+      g.upright();
+      for (let y = d.y + 4; y < d.y + d.h - 2; y += 6) {
+        for (let x = d.x + 3; x < d.x + d.w - 2; x += 5) {
+          ctx.fillStyle = rng() < 0.2 ? '#C45A4A' : '#5E8A4E';
+          ctx.beginPath();
+          ctx.ellipse(x + rng(), y * T - 1.5, 2.2, 1.8, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      break;
+    }
+    case 'pad': {
+      g.flat();
+      ctx.fillStyle = '#C9BDA8';
+      ctx.fillRect(d.x, d.y, d.w, d.h + 3);
+      break;
+    }
+    case 'sand': {
+      g.flat();
+      ctx.fillStyle = '#8B6548';
+      ctx.fillRect(d.x - 2, d.y - 2, d.w + 4, d.h + 4);
+      ctx.fillStyle = '#E3D3A8';
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = 'rgba(42,36,31,0.12)';
+      for (let k = 0; k < 30; k++) ctx.fillRect(d.x + rng() * d.w, d.y + rng() * d.h, 1, 1);
+      break;
+    }
+    case 'blanket': {
+      g.flat();
+      ctx.fillStyle = '#EDE4D4';
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = d.tone ? '#5A7A9A' : PALETTE.awningAlt;
+      for (let y = 0; y < 3; y++) {
+        for (let x = 0; x < 4; x++) {
+          if ((x + y) % 2 === 0) ctx.fillRect(d.x + x * (d.w / 4), d.y + y * (d.h / 3), d.w / 4, d.h / 3);
+        }
+      }
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.6);
+      inked(ctx, 0.4, 0.6);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function paintFence(g, d, rng) {
+  const { ctx } = g;
+  g.upright();
+  const horiz = Math.abs(d.y2 - d.y1) < 0.5;
+  const ax = d.x1;
+  const ay = d.y1 * T;
+  const bx = d.x2;
+  const by = d.y2 * T;
+  if (d.style === 'hedge') {
+    const h = 7 * HS;
+    ctx.strokeStyle = '#3F6A48';
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay - h * 0.4);
+    ctx.lineTo(bx, by - h * 0.4);
+    ctx.stroke();
+    ctx.strokeStyle = '#5E8F5C';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay - h * 0.75);
+    ctx.lineTo(bx, by - h * 0.75);
+    ctx.stroke();
+    ctx.fillStyle = '#6E9E66';
+    const len = Math.hypot(bx - ax, by - ay);
+    for (let s = 0; s < len; s += 5) {
+      const t = s / len;
+      ctx.beginPath();
+      ctx.arc(ax + (bx - ax) * t + (rng() - 0.5), ay + (by - ay) * t - h * 0.9 + (rng() - 0.5), 1.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(42,36,31,0.5)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay + 2.5);
+    ctx.lineTo(bx, by + 2.5);
+    ctx.stroke();
+    return;
+  }
+  const h = (d.style === 'rail' ? 6 : 7) * HS;
+  const post = d.style === 'rail' ? '#8B6548' : '#EDE4D4';
+  const step = horiz ? (d.style === 'rail' ? 14 : 4.2) : d.style === 'rail' ? 14 * T : 3.6;
+  const len = horiz ? bx - ax : by - ay;
+  ctx.strokeStyle = post;
+  ctx.lineWidth = d.style === 'rail' ? 1.6 : 1.5;
+  ctx.beginPath();
+  for (let s = 0; s <= len + 0.01; s += step) {
+    const x = horiz ? ax + s : ax;
+    const y = horiz ? ay : ay + s;
+    ctx.moveTo(x, y);
+    ctx.lineTo(x, y - h - (rng() - 0.5) * 0.6);
+  }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(42,36,31,0.55)';
+  ctx.lineWidth = 0.5;
+  ctx.stroke();
+  ctx.strokeStyle = post;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(ax, ay - h * 0.7);
+  ctx.lineTo(bx, by - h * 0.7);
+  if (d.style === 'rail') {
+    ctx.moveTo(ax, ay - h * 0.3);
+    ctx.lineTo(bx, by - h * 0.3);
+  }
+  ctx.stroke();
+}

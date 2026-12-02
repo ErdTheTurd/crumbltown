@@ -46,6 +46,19 @@ export class Game {
     this.renderer.resize();
 
     if (this.showFps) this.el.fps.classList.remove('hidden');
+    this._hudT = 0;
+    this._boardHtml = '';
+    this._fpsT = 0;
+
+    if (document.fonts && document.fonts.load) {
+      Promise.all([
+        document.fonts.load('700 24px "Shantell Sans"'),
+        document.fonts.load('600 13px "Shantell Sans"'),
+        document.fonts.load('700 36px Fredoka'),
+      ])
+        .then(() => this.renderer.relabel())
+        .catch(() => {});
+    }
 
     // idle preview world on title
     this._bootPreview();
@@ -120,16 +133,17 @@ export class Game {
     if (this.state === 'playing') {
       this.input.applyToHole(this.world.player, this.renderer.camera);
       this.world.step(dt);
-      this._updateHud();
+      this._hudT -= dt;
+      if (this._hudT <= 0 || !this.world.running) {
+        this._hudT = 0.2;
+        this._updateHud();
+      }
       if (!this.world.running) this.endRound();
     } else if (this.state === 'title') {
       // gentle bot-only ambience
       this.world.step(dt * 0.85);
       this.world.timeLeft = this.world.roundSeconds;
       this.world.running = true;
-      if (this.world.player) {
-        this.renderer.camera.follow(this.world.player, dt);
-      }
     }
 
     this.renderer.draw(
@@ -139,7 +153,12 @@ export class Game {
     );
 
     if (this.showFps) {
-      this.el.fps.textContent = `${this.renderer.fps} fps`;
+      this._fpsT -= dt;
+      if (this._fpsT <= 0) {
+        this._fpsT = 0.5;
+        const r = this.renderer;
+        this.el.fps.textContent = `${r.fps} fps · ${r.frameMs.toFixed(1)}ms · ${r.stats.sprites}/${r.stats.objects}`;
+      }
     }
 
     this.raf = requestAnimationFrame(this._loop);
@@ -154,12 +173,16 @@ export class Game {
     this.el.score.textContent = p ? String(p.score) : '0';
 
     const board = this.world.leaderboard().slice(0, 6);
-    this.el.board.innerHTML = board
+    const html = board
       .map((e) => {
         const cls = e.isPlayer ? ' class="you"' : '';
         return `<li${cls}><span class="nm">${escapeHtml(e.name)}</span><span class="sc">${e.score}</span></li>`;
       })
       .join('');
+    if (html !== this._boardHtml) {
+      this._boardHtml = html;
+      this.el.board.innerHTML = html;
+    }
   }
 }
 
