@@ -3,7 +3,7 @@
 import { chromium } from 'playwright';
 import { createServer } from 'http';
 import { readFileSync, existsSync, mkdirSync, copyFileSync, rmSync } from 'fs';
-import { extname, join } from 'path';
+import { extname, join, resolve, sep } from 'path';
 
 const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
 const flags = new Set(process.argv.slice(2).filter((a) => a.startsWith('--')));
@@ -20,7 +20,8 @@ const mime = {
 const server = createServer((req, res) => {
   let p = req.url.split('?')[0];
   if (p === '/') p = '/index.html';
-  const file = join(root, p);
+  const file = resolve(root, '.' + p);
+  if (!file.startsWith(root + sep)) return res.writeHead(403).end();
   if (!existsSync(file)) {
     res.writeHead(404);
     res.end('missing');
@@ -29,7 +30,7 @@ const server = createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream' });
   res.end(readFileSync(file));
 });
-await new Promise((r) => server.listen(4181, r));
+await new Promise((r) => server.listen(4181, '127.0.0.1', r));
 const URL = 'http://127.0.0.1:4181/?fps=1';
 
 const browser = await chromium.launch({

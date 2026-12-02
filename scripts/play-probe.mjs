@@ -2,18 +2,19 @@
 import { chromium } from 'playwright';
 import { createServer } from 'http';
 import { readFileSync, existsSync } from 'fs';
-import { extname, join } from 'path';
+import { extname, join, resolve, sep } from 'path';
 const root = join(process.cwd(), process.argv[2] || 'dist');
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' };
 const server = createServer((req, res) => {
   let p = req.url.split('?')[0];
   if (p === '/') p = '/index.html';
-  const f = join(root, p);
+  const f = resolve(root, '.' + p);
+  if (!f.startsWith(root + sep)) return res.writeHead(403).end();
   if (!existsSync(f)) return res.writeHead(404).end();
   res.writeHead(200, { 'Content-Type': mime[extname(f)] || 'application/octet-stream' });
   res.end(readFileSync(f));
 });
-await new Promise((r) => server.listen(4184, r));
+await new Promise((r) => server.listen(4184, '127.0.0.1', r));
 const browser = await chromium.launch({
   args: (process.env.PT_ARGS || '--ignore-gpu-blocklist --enable-gpu-rasterization').split(' '),
 });
@@ -42,12 +43,15 @@ await page.evaluate(() => {
     return sg(o);
   };
   const od = r.draw.bind(r);
-  let last = performance.now();
+  let cur = null;
   r.draw = (...a) => {
     const t = performance.now();
+    if (cur) log.push([+(t - cur.start).toFixed(1), cur.drawMs, cur.bakes, cur.misses, cur.sprites]);
+    bakes = 0;
+    misses = 0;
+    const s = performance.now();
     od(...a);
-    log.push([+(t - last).toFixed(1), +(performance.now() - t).toFixed(1), bakes, misses, r.stats.sprites]);
-    last = t;
+    cur = { start: t, drawMs: +(performance.now() - s).toFixed(1), bakes, misses, sprites: r.stats.sprites };
     bakes = 0;
     misses = 0;
   };
