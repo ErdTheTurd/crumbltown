@@ -23,18 +23,20 @@ const VIEW_H = 720;
 const nearBuf = [];
 
 /** Same mapping as Camera._zoomFor — report view width for playtest. */
-function zoomFor(radius) {
+function zoomFor(radius, score = 0) {
   const base = Math.max(1.4, Math.min(1.95, Math.min(VIEW_W, VIEW_H * 1.3) / 640));
-  const t = clamp((radius - 20) / 52, 0, 1);
+  const tR = clamp((radius - 22) / 48, 0, 1);
+  const tS = clamp((score - 400) / 19600, 0, 1);
+  const t = Math.max(tR, tS);
   const eased = t * t * (3 - 2 * t);
-  let z = base * (1 - eased * (1 - 1 / 2.8));
+  let z = base * (1 - eased * (1 - 1 / 2.2));
   const cap = (Math.min(VIEW_W, VIEW_H) * 0.5) / Math.max(radius * 1.85, 1);
   z = Math.min(z, cap);
-  return Math.max(base / 2.85, z);
+  return Math.max(base / 2.25, z);
 }
 
-function viewWidth(radius) {
-  return +(VIEW_W / zoomFor(radius)).toFixed(0);
+function viewWidth(radius, score = 0) {
+  return +(VIEW_W / zoomFor(radius, score)).toFixed(0);
 }
 
 /**
@@ -102,12 +104,12 @@ function steerCasualPlayer(hole, world, rng) {
 }
 
 function markGrowth(p) {
-  const z = +zoomFor(p.radius).toFixed(3);
+  const z = +zoomFor(p.radius, p.score).toFixed(3);
   return {
     score: p.score,
     r: +p.radius.toFixed(1),
     zoom: z,
-    viewW: viewWidth(p.radius),
+    viewW: viewWidth(p.radius, p.score),
     eaten: 0,
   };
 }
@@ -412,8 +414,8 @@ if (summary.growth.t120 && summary.growth.t120.r < 60) {
 if (summary.growth.t120 && summary.growth.t120.r > 160) {
   errors.push(`120s radius ${summary.growth.t120.r} too large (want ≤160)`);
 }
-if (summary.viewWiden && (summary.viewWiden < 2.2 || summary.viewWiden > 3.2)) {
-  errors.push(`view widen ${summary.viewWiden}× outside 2.2–3.2 (want ~2.8×)`);
+if (summary.viewWiden && (summary.viewWiden < 1.9 || summary.viewWiden > 3.0)) {
+  errors.push(`view widen ${summary.viewWiden}× outside 1.9–3.0 (want ~2×+ by late human growth)`);
 }
 if (summary.maxLeaderEaten > 0.4) {
   errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.4)`);

@@ -38,7 +38,8 @@ export class Game {
     this._tierUntil = 0;
     this._tierText = '';
     this._countdown = 0;
-    this.state = 'title'; // title | countdown | playing | results | shop
+    this._loadT = 0;
+    this.state = 'title'; // title | loading | countdown | playing | results | shop
     this.raf = 0;
     this.last = 0;
     const params = new URLSearchParams(location.search);
@@ -176,20 +177,21 @@ export class Game {
     this.coinReport.cancel();
     this.profile.sanitize();
     this.world.start(name);
-    // Hold the sim during the ready countdown while caches prewarm.
+    // Hold the sim while caches prewarm behind a short loading state.
     this.world.running = false;
     if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
     this.swallows = 0;
-    this.state = 'countdown';
+    this.state = 'loading';
+    this._loadT = 0;
     this._countdown = 3.15;
     this.el.title.classList.add('hidden');
     this.el.results.classList.add('hidden');
     this.el.hud.classList.remove('hidden');
     if (this.el.callout) {
-      this.el.callout.textContent = '3';
+      this.el.callout.textContent = 'Loading…';
       this.el.callout.classList.remove('hidden');
     }
-    this._calloutHtml = '3';
+    this._calloutHtml = 'Loading…';
     this._powerHtml = '';
     this._toastUntil = 0;
     this._toastText = '';
@@ -203,10 +205,11 @@ export class Game {
       this.el.pickupToast.textContent = '';
     }
 
-    // Deep prewarm before the first playable frame (continues during countdown).
+    // Deep prewarm before countdown so 3-2-1 stays near 60 fps.
+    this.renderer.camera.snap(this.world.player);
     this.renderer._prepare(this.world);
-    this.renderer.sprites._flushPromote(120);
-    this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 3);
+    this.renderer.sprites._flushPromote(180);
+    this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 4);
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -214,6 +217,17 @@ export class Game {
       this.el.touchHint.classList.remove('hidden');
       setTimeout(() => this.el.touchHint.classList.add('hidden'), 2800);
     }
+  }
+
+  _beginCountdown() {
+    this.state = 'countdown';
+    this._countdown = 3.15;
+    if (this.el.callout) {
+      this.el.callout.textContent = '3';
+      this.el.callout.classList.remove('hidden');
+    }
+    this._calloutHtml = '3';
+    this.sfx.ui();
   }
 
   endRound() {
@@ -276,12 +290,23 @@ export class Game {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
 
-    if (this.state === 'countdown') {
-      this._countdown -= dt;
-      // Keep uploading sprites / ground while the ready count plays.
-      this.renderer.sprites._flushPromote(36);
+    if (this.state === 'loading') {
+      this._loadT += dt;
+      // Heavy GPU promote + ground bake before the countdown starts.
+      this.renderer.sprites._flushPromote(96);
       this.renderer.sprites.idle();
-      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 3);
+      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 4);
+      const queueLeft = this.renderer.sprites._promoteQ
+        ? this.renderer.sprites._promoteQ.length
+        : 0;
+      if (this._loadT >= 0.55 && queueLeft < 12) this._beginCountdown();
+      else if (this._loadT >= 1.35) this._beginCountdown();
+    } else if (this.state === 'countdown') {
+      this._countdown -= dt;
+      // Light residual warm — bulk work already finished in loading.
+      this.renderer.sprites._flushPromote(12);
+      this.renderer.sprites.idle();
+      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 2);
       const n = Math.ceil(this._countdown);
       const text = n > 0 ? String(n) : 'Go!';
       if (this.el.callout && text !== this._calloutHtml) {

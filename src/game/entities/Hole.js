@@ -127,8 +127,8 @@ export class Hole {
   }
 
   maxSpeed() {
-    // ~30% slower than the old 250→115 curve; slows further as the hole grows.
-    let s = clamp(172 - this.radius * 0.55, 78, 172);
+    // Early feel stays snappy; late map-crossing eases off less harshly than before.
+    let s = clamp(178 - this.radius * 0.42, 88, 178);
     if (this._speedUntil > this._now) s *= POWERUPS.speed.mult;
     return s;
   }
@@ -140,13 +140,14 @@ export class Hole {
     // Late game: tiny props give diminishing returns — bigger bites needed to keep growing.
     const r = this.targetRadius;
     const massNeed = Math.max(1, r * 0.2);
-    const massFactor = mass >= massNeed ? 1 : 0.32 + 0.68 * (mass / massNeed);
+    const massFactor = mass >= massNeed ? 1 : 0.38 + 0.62 * (mass / massNeed);
     const scoreMul =
-      r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.0 : r < 95 ? 0.7 : 0.45;
+      r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.05 : r < 95 ? 0.8 : 0.55;
     this.score += Math.round(mass * scoreMul * massFactor * s);
-    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.15 : r < 85 ? 0.09 : 0.05;
+    // Mild late slowdown — map-crossing still feels productive after mid-round.
+    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.16 : r < 85 ? 0.12 : 0.08;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.32 * ease * massFactor * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.34 * ease * massFactor * s) / (1 + k * k * 0.82);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;
@@ -155,11 +156,14 @@ export class Hole {
   updateMotion(dt) {
     if (!this.alive) return;
     const spd = this.maxSpeed();
-    const margin = Math.max(this.radius * 0.65, 48);
-    const minX = margin;
-    const maxX = WORLD.width - margin;
-    const minY = margin;
-    const maxY = WORLD.height - margin;
+    // Soft playable rim — don't grow the hard wall with radius or mid/late holes
+    // get stuck outside edible farm props near the map edge.
+    const hard = 40;
+    const soft = 110;
+    const minX = hard;
+    const maxX = WORLD.width - hard;
+    const minY = hard;
+    const maxY = WORLD.height - hard;
 
     let tvx = 0;
     let tvy = 0;
@@ -188,7 +192,16 @@ export class Hole {
       blend = 14;
     }
 
-    const eps = 0.75;
+    // Soft inward spring near the rim so corners never pin the hole.
+    const push = (pos, lo, hi) => {
+      if (pos < lo + soft) return ((lo + soft - pos) / soft) * spd * 0.55;
+      if (pos > hi - soft) return -((pos - (hi - soft)) / soft) * spd * 0.55;
+      return 0;
+    };
+    tvx += push(this.x, minX, maxX);
+    tvy += push(this.y, minY, maxY);
+
+    const eps = 1.25;
     const atL = this.x <= minX + eps;
     const atR = this.x >= maxX - eps;
     const atT = this.y <= minY + eps;
@@ -198,10 +211,11 @@ export class Hole {
     // Slide at full tangential speed; leave the wall at full inland speed.
     if (atL || atR) {
       if ((atL && tvx < 0) || (atR && tvx > 0)) {
-        tvx = 0;
+        tvx = atL ? spd * 0.35 : -spd * 0.35; // soft bounce inland
         if (Math.abs(tvy) > 1) tvy = Math.sign(tvy) * spd;
+        else tvy = atT ? spd * 0.55 : atB ? -spd * 0.55 : tvy;
+        blend = 28;
       } else if ((atL && tvx > 0) || (atR && tvx < 0)) {
-        // Leaving: snap to desired so the hole doesn't "stick".
         blend = 60;
         const len = Math.hypot(tvx, tvy) || 1;
         tvx = (tvx / len) * spd;
@@ -210,8 +224,10 @@ export class Hole {
     }
     if (atT || atB) {
       if ((atT && tvy < 0) || (atB && tvy > 0)) {
-        tvy = 0;
+        tvy = atT ? spd * 0.35 : -spd * 0.35;
         if (Math.abs(tvx) > 1) tvx = Math.sign(tvx) * spd;
+        else tvx = atL ? spd * 0.55 : atR ? -spd * 0.55 : tvx;
+        blend = 28;
       } else if ((atT && tvy > 0) || (atB && tvy < 0)) {
         blend = 60;
         const len = Math.hypot(tvx, tvy) || 1;
@@ -233,17 +249,17 @@ export class Hole {
 
     if (this.x < minX) {
       this.x = minX;
-      if (this.vx < 0) this.vx = 0;
+      if (this.vx < 0) this.vx = Math.abs(this.vx) * 0.4 + spd * 0.15;
     } else if (this.x > maxX) {
       this.x = maxX;
-      if (this.vx > 0) this.vx = 0;
+      if (this.vx > 0) this.vx = -Math.abs(this.vx) * 0.4 - spd * 0.15;
     }
     if (this.y < minY) {
       this.y = minY;
-      if (this.vy < 0) this.vy = 0;
+      if (this.vy < 0) this.vy = Math.abs(this.vy) * 0.4 + spd * 0.15;
     } else if (this.y > maxY) {
       this.y = maxY;
-      if (this.vy > 0) this.vy = 0;
+      if (this.vy > 0) this.vy = -Math.abs(this.vy) * 0.4 - spd * 0.15;
     }
 
     const dr = this.targetRadius - this.radius;

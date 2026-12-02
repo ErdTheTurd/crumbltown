@@ -1,5 +1,5 @@
 import { PALETTE, WORLD, VIEW } from '../palette.js';
-import { clamp, lerp, mulberry32, preferReducedMotion } from '../util.js';
+import { clamp, dist2, lerp, mulberry32, preferReducedMotion } from '../util.js';
 import { LAYOUT } from '../World.js';
 import { Sprites } from './Sprites.js';
 import { Ground } from './Ground.js';
@@ -40,14 +40,17 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Start tight; by late-round size opens ~2.5–2.8× — capped so skyline stays readable.
+    // Start tight; widen with real human growth (~2× by ~20k score), not only sim radius.
     const base = Math.max(1.4, Math.min(1.95, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    const t = clamp((hole.radius - 20) / 52, 0, 1);
+    const tR = clamp((hole.radius - 22) / 48, 0, 1);
+    const tS = clamp((hole.score - 400) / 19600, 0, 1);
+    const t = Math.max(tR, tS);
     const eased = t * t * (3 - 2 * t);
-    let z = base * (1 - eased * (1 - 1 / 2.8));
+    // ~2.2× view widen at full ease — readable skyline, clearly wider late round.
+    let z = base * (1 - eased * (1 - 1 / 2.2));
     const cap = (Math.min(this.viewW, this.viewH) * 0.5) / Math.max(hole.radius * 1.85, 1);
     z = Math.min(z, cap);
-    return Math.max(base / 2.85, z);
+    return Math.max(base / 2.25, z);
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -805,13 +808,18 @@ export class Renderer {
     }
   }
 
-  /** Faint edge arrows toward stadium / yard / water tower / denser town when off-screen. */
+  /** Faint edge arrows toward nearest unique landmarks when off-screen. */
   _drawLandmarkHints(ctx, world, z, ox, oy) {
     if (this._titleMode || !world.player) return;
+    const p = world.player;
     const W = this.canvas.width;
     const H = this.canvas.height;
     const dpr = this.dpr;
+    // Fade once the player is inside / next to downtown.
+    let downtownAlpha = 1;
+    let nearDowntown = false;
     const marks = [];
+    const seen = new Set();
     for (const b of world.blocks) {
       if (b.type !== 'stadium' && b.type !== 'yard' && b.type !== 'utility' && b.type !== 'downtown') continue;
       const label =
@@ -822,34 +830,75 @@ export class Renderer {
             : b.type === 'downtown'
               ? 'Downtown'
               : 'Water tower';
-      marks.push({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, label });
+      if (seen.has(label)) continue;
+      seen.add(label);
+      const mx = (b.x0 + b.x1) / 2;
+      const my = (b.y0 + b.y1) / 2;
+      if (b.type === 'downtown') {
+        const inside =
+          p.x > b.x0 - 40 && p.x < b.x1 + 40 && p.y > b.y0 - 40 && p.y < b.y1 + 40;
+        if (inside) {
+          nearDowntown = true;
+          downtownAlpha = 0;
+        } else {
+          const d = Math.hypot(p.x - mx, p.y - my);
+          if (d < 420) {
+            nearDowntown = true;
+            downtownAlpha = Math.min(downtownAlpha, clamp((d - 180) / 240, 0, 1));
+          }
+        }
+      }
+      marks.push({ x: mx, y: my, label, d2: dist2(p.x, p.y, mx, my) });
     }
-    if (world.densityHint && world.densityHint.sparse) {
-      marks.push({ x: world.densityHint.x, y: world.densityHint.y, label: world.densityHint.label || 'Town' });
+    if (world.densityHint && world.densityHint.sparse && !seen.has('Town') && !nearDowntown) {
+      marks.push({
+        x: world.densityHint.x,
+        y: world.densityHint.y,
+        label: world.densityHint.label || 'Town',
+        d2: dist2(p.x, p.y, world.densityHint.x, world.densityHint.y),
+      });
     }
+    marks.sort((a, b) => a.d2 - b.d2);
+
     const pad = 28 * dpr;
+    const cx = W / 2;
+    const cy = H / 2;
+    const placed = [];
+    let shown = 0;
     for (const m of marks) {
+      if (shown >= 3) break;
+      if (m.label === 'Downtown' && downtownAlpha < 0.12) continue;
       const sx = m.x * z + ox;
       const sy = m.y * T * z + oy;
       const on = sx > pad && sx < W - pad && sy > pad && sy < H - pad;
       if (on) continue;
-      const cx = W / 2;
-      const cy = H / 2;
       let dx = sx - cx;
       let dy = sy - cy;
       const len = Math.hypot(dx, dy) || 1;
       dx /= len;
       dy /= len;
-      // Intersect with inset screen rect.
       const tx = dx > 0 ? (W - pad - cx) / dx : dx < 0 ? (pad - cx) / dx : Infinity;
       const ty = dy > 0 ? (H - pad - cy) / dy : dy < 0 ? (pad - cy) / dy : Infinity;
-      const t = Math.min(tx, ty);
-      const ax = cx + dx * t;
-      const ay = cy + dy * t;
+      const tHit = Math.min(tx, ty);
+      const ax = cx + dx * tHit;
+      const ay = cy + dy * tHit;
+      // Keep arrows spaced so labels don't smear into one string.
+      let crowded = false;
+      for (const q of placed) {
+        if (Math.hypot(ax - q.ax, ay - q.ay) < 72 * dpr) {
+          crowded = true;
+          break;
+        }
+      }
+      if (crowded) continue;
+      placed.push({ ax, ay });
+      shown++;
+      const alpha = (m.label === 'Downtown' ? downtownAlpha : 1) * 0.72;
+      if (alpha < 0.08) continue;
       ctx.save();
+      ctx.globalAlpha = alpha;
       ctx.translate(ax, ay);
       ctx.rotate(Math.atan2(dy, dx));
-      ctx.globalAlpha = 0.72;
       ctx.fillStyle = '#F2EBE0';
       ctx.strokeStyle = '#2A241F';
       ctx.lineWidth = 1.6 * dpr;

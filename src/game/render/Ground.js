@@ -454,23 +454,69 @@ function paintCharacterStreets(g, world, x0, y0, x1, y1) {
   }
 
   const feats = world.features || {};
-  // Curving river corridor.
+  // Wide curving river corridor with bridges.
   const river = feats.river || [];
+  const riverW = feats.riverWidth || 78;
   if (river.length > 1) {
-    ctx.strokeStyle = 'rgba(110,150,160,0.92)';
-    ctx.lineWidth = 34;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+    // Bank shadow
+    ctx.strokeStyle = 'rgba(70,96,88,0.35)';
+    ctx.lineWidth = riverW + 18;
     ctx.beginPath();
     ctx.moveTo(river[0].x, river[0].y);
     for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(150,186,190,0.75)';
-    ctx.lineWidth = 18;
+    // Deep water body
+    ctx.strokeStyle = 'rgba(88,132,148,0.95)';
+    ctx.lineWidth = riverW;
     ctx.beginPath();
     ctx.moveTo(river[0].x, river[0].y);
     for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
     ctx.stroke();
+    // Highlight channel
+    ctx.strokeStyle = 'rgba(150,186,190,0.7)';
+    ctx.lineWidth = riverW * 0.42;
+    ctx.beginPath();
+    ctx.moveTo(river[0].x, river[0].y);
+    for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
+    ctx.stroke();
+  }
+  const bridges = feats.bridges || [];
+  for (let i = 0; i < bridges.length; i++) {
+    const br = bridges[i];
+    if (!overlaps(x0, y0, x1, y1, br.x - 60, br.y - 60, br.x + 60, br.y + 60)) continue;
+    ctx.save();
+    ctx.translate(br.x, br.y);
+    ctx.rotate(br.rot || 0);
+    const bw = br.w || 92;
+    const bh = br.h || 28;
+    ctx.fillStyle = 'rgba(160,148,128,0.95)';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.rect(-bw / 2, -bh / 2, bw, bh);
+    ctx.fill();
+    ctx.stroke();
+    // Deck planks
+    ctx.strokeStyle = 'rgba(90,78,68,0.45)';
+    ctx.lineWidth = 1.2;
+    for (let p = -bw / 2 + 8; p < bw / 2 - 4; p += 10) {
+      ctx.beginPath();
+      ctx.moveTo(p, -bh / 2 + 2);
+      ctx.lineTo(p, bh / 2 - 2);
+      ctx.stroke();
+    }
+    // Railings
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-bw / 2, -bh / 2);
+    ctx.lineTo(bw / 2, -bh / 2);
+    ctx.moveTo(-bw / 2, bh / 2);
+    ctx.lineTo(bw / 2, bh / 2);
+    ctx.stroke();
+    ctx.restore();
   }
   // Rail cutting through town.
   const rail = feats.rail || [];

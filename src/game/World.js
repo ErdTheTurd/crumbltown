@@ -114,7 +114,7 @@ export class World {
     this.initialCount = 0;
     this.consumedInitial = 0;
     /** River / rail / avenue polylines painted by Ground (world units). */
-    this.features = { river: [], rail: [], avenues: [] };
+    this.features = { river: [], riverWidth: 78, bridges: [], rail: [], avenues: [] };
     /** Soft HUD nudge toward denser city when the player is over sparse land. */
     this.densityHint = null;
   }
@@ -146,7 +146,7 @@ export class World {
     this._refillRnd = mulberry32(this.seed ^ 0x7f11);
     this.consumedInitial = 0;
     this.focus = null;
-    this.features = { river: [], rail: [], avenues: [] };
+    this.features = { river: [], riverWidth: 78, bridges: [], rail: [], avenues: [] };
     this.densityHint = null;
 
     this._generate();
@@ -212,11 +212,12 @@ export class World {
     const c = (N - 1) / 2;
     const d = Math.max(Math.abs(gx - c), Math.abs(gy - c));
     const onRim = gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1;
-    if (onRim) {
-      // South rim: harbour. Corners: farm. Other rim: park/suburb fringe.
+      if (onRim) {
+      // South rim: harbour. Corners + most of the west/east rim: edible farm.
       if (gy === N - 1 && gx > 1 && gx < N - 2) return 'harbour';
       if ((gx === 0 || gx === N - 1) && (gy === 0 || gy === N - 1)) return 'outskirts';
-      if (rng() < 0.28) return 'outskirts';
+      if (gx === 0 || gx === N - 1) return rng() < 0.72 ? 'outskirts' : 'park';
+      if (rng() < 0.4) return 'outskirts';
       return rng() < 0.45 ? 'park' : 'houses';
     }
     const table =
@@ -447,7 +448,7 @@ export class World {
     // Curving river from NW toward the south harbour.
     const rx0 = M + C * 1.2;
     const ry0 = M + C * 0.6;
-    const steps = 18;
+    const steps = 24;
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const x = rx0 + t * C * (N - 3) + Math.sin(t * Math.PI * 1.4) * C * 0.55;
@@ -455,6 +456,42 @@ export class World {
       river.push({ x, y });
     }
     this.features.river = river;
+    this.features.riverWidth = 78;
+
+    // Road bridges where the river crosses street grid lines.
+    const bridges = [];
+    for (let i = 1; i < river.length; i++) {
+      const a = river[i - 1];
+      const b = river[i];
+      for (let g = 1; g < N; g++) {
+        const line = M + g * C;
+        // Horizontal street crossings (river crosses a constant-y street).
+        if ((a.y - line) * (b.y - line) <= 0 && Math.abs(b.y - a.y) > 1e-3) {
+          const u = (line - a.y) / (b.y - a.y);
+          const x = a.x + (b.x - a.x) * u;
+          if (x > M + 20 && x < WORLD.width - M - 20) {
+            bridges.push({ x, y: line, rot: Math.atan2(b.y - a.y, b.x - a.x), w: 92, h: 28 });
+          }
+        }
+        // Vertical street crossings.
+        if ((a.x - line) * (b.x - line) <= 0 && Math.abs(b.x - a.x) > 1e-3) {
+          const u = (line - a.x) / (b.x - a.x);
+          const y = a.y + (b.y - a.y) * u;
+          if (y > M + 20 && y < WORLD.height - M - 20) {
+            bridges.push({ x: line, y, rot: Math.atan2(b.y - a.y, b.x - a.x), w: 92, h: 28 });
+          }
+        }
+      }
+    }
+    // Cap bridge count — keep a few clear crossings, not a deck of planks.
+    bridges.sort((p, q) => p.y - q.y || p.x - q.x);
+    const kept = [];
+    for (const br of bridges) {
+      if (kept.some((k) => Math.hypot(k.x - br.x, k.y - br.y) < C * 0.85)) continue;
+      kept.push(br);
+      if (kept.length >= 7) break;
+    }
+    this.features.bridges = kept;
 
     const rail = [];
     const rax = M + c * C + (rng() - 0.5) * C;
@@ -527,12 +564,12 @@ export class World {
     b.decor.push({ t: 'fence', x1: x0, y1: y0, x2: x0, y2: y1, style: 'rail' });
     b.decor.push({ t: 'fence', x1: x1, y1: y0, x2: x1, y2: y1, style: 'rail' });
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.72, y: b.y0 + H * 0.1 });
-    for (let k = 0; k < 10; k++) this._place('sheep', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 1);
-    for (let k = 0; k < 8; k++) this._place('hay', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 1);
-    for (let k = 0; k < 10; k++) this._place('fencepost', b.x0 + 18 + rng() * (L - 36), b.y0 + 18 + rng() * (H - 36), rng, null, 0.5);
-    this._place('tractor', b.x0 + L * 0.3, b.y0 + H * 0.7, rng, null, 3);
-    for (let k = 0; k < 8; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
-    for (let k = 0; k < 2; k++) this._place('tree', b.x0 + 24 + rng() * (L - 48), b.y0 + 24 + rng() * (H - 48), rng, null, -4);
+    for (let k = 0; k < 14; k++) this._place('sheep', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.6);
+    for (let k = 0; k < 12; k++) this._place('hay', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.6);
+    for (let k = 0; k < 12; k++) this._place('fencepost', b.x0 + 18 + rng() * (L - 36), b.y0 + 18 + rng() * (H - 36), rng, null, 0.35);
+    this._place('tractor', b.x0 + L * 0.3, b.y0 + H * 0.7, rng, null, 2.5);
+    for (let k = 0; k < 14; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.4);
+    for (let k = 0; k < 6; k++) this._place('crate', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
   }
 
   /** One big tilled field with a shed, tractor, silo and hay along the lane. */
@@ -600,16 +637,27 @@ export class World {
 
   /**
    * Pack the outer ring with snacks so map edges aren't empty dead-ends.
-   * Stays inside the playable margin (~80–320 from the border).
+   * Keeps edible props inside the soft playable rim (~45–280 from the border).
    */
   _edgeScatter(rng) {
-    const band0 = 70;
-    const band1 = 320;
-    const kinds = ['crumb', 'crumb', 'cone', 'planter', 'bench', 'bike', 'hydrant', 'lamp', 'person', 'tree'];
+    const band0 = 48;
+    const band1 = 280;
+    const kinds = [
+      'crumb',
+      'crumb',
+      'hay',
+      'sheep',
+      'crate',
+      'fencepost',
+      'cone',
+      'planter',
+      'person',
+      'hydrant',
+    ];
     const placeRing = (axis) => {
-      for (let i = 0; i < 110; i++) {
-        const t = i / 110;
-        const along = 80 + t * (this.width - 160);
+      for (let i = 0; i < 160; i++) {
+        const t = i / 160;
+        const along = 55 + t * (this.width - 110);
         const depth = band0 + rng() * (band1 - band0);
         let x;
         let y;
@@ -621,20 +669,21 @@ export class World {
           x = rng() < 0.5 ? depth : this.width - depth;
         }
         const kind = kinds[(rng() * kinds.length) | 0];
-        const gap = kind === 'tree' ? -4 : kind === 'crumb' ? 0.5 : 1;
-        this._place(kind, x, y, rng, kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null, gap);
+        const gap = kind === 'crumb' || kind === 'fencepost' ? 0.4 : 0.7;
+        this._place(kind, x, y, rng, null, gap);
       }
     };
     placeRing('x');
     placeRing('y');
-    // Extra crumb clusters so sliding the wall always finds something to gulp.
-    for (let i = 0; i < 90; i++) {
+    // Extra snack clusters so sliding the wall always finds something to gulp.
+    for (let i = 0; i < 160; i++) {
       const side = (rng() * 4) | 0;
-      const along = 60 + rng() * (this.width - 120);
-      const depth = 55 + rng() * 200;
+      const along = 50 + rng() * (this.width - 100);
+      const depth = 48 + rng() * 180;
       const x = side === 0 ? depth : side === 1 ? this.width - depth : along;
       const y = side === 2 ? depth : side === 3 ? this.height - depth : along;
-      this._place('crumb', x + (rng() - 0.5) * 18, y + (rng() - 0.5) * 18, rng, null, 0.5);
+      const kind = rng() < 0.55 ? 'crumb' : rng() < 0.75 ? 'hay' : rng() < 0.9 ? 'sheep' : 'crate';
+      this._place(kind, x + (rng() - 0.5) * 18, y + (rng() - 0.5) * 18, rng, null, 0.4);
     }
   }
 
@@ -768,25 +817,54 @@ export class World {
 
   /** Dense edible farm props so outskirts never stall growth. */
   _packFarmFringe(rng) {
-    const farmKinds = ['hay', 'hay', 'sheep', 'crate', 'fencepost', 'crumb', 'planter', 'tractor', 'silo'];
+    // Bias hard toward props edible at the opening radius — no dead sheep corners.
+    const farmKinds = [
+      'hay',
+      'hay',
+      'hay',
+      'sheep',
+      'sheep',
+      'crate',
+      'crate',
+      'fencepost',
+      'fencepost',
+      'crumb',
+      'crumb',
+      'planter',
+      'cone',
+      'person',
+    ];
     for (const b of this.blocks) {
-      if (b.type !== 'outskirts') continue;
+      if (b.type !== 'outskirts' && b.type !== 'park' && b.type !== 'harbour') continue;
       const L = b.x1 - b.x0;
       const H = b.y1 - b.y0;
-      const n = 18 + ((rng() * 14) | 0);
+      const dense = b.type === 'outskirts';
+      const n = dense ? 36 + ((rng() * 18) | 0) : 10 + ((rng() * 8) | 0);
       for (let i = 0; i < n; i++) {
         const kind = farmKinds[(rng() * farmKinds.length) | 0];
-        const x = b.x0 + 16 + rng() * (L - 32);
-        const y = b.y0 + 16 + rng() * (H - 32);
-        const gap = kind === 'silo' || kind === 'tractor' ? 3 : kind === 'hay' ? 1 : 0.8;
-        this._place(kind, x, y, rng, null, gap);
+        const x = b.x0 + 14 + rng() * (L - 28);
+        const y = b.y0 + 14 + rng() * (H - 28);
+        this._place(kind, x, y, rng, null, 0.45);
       }
-      if (rng() < 0.55) this._place('silo', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.25, rng, null, 4);
-      if (rng() < 0.65) this._place('tractor', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.6, rng, null, 3);
-      // Fence posts along a paddock edge
-      const fy = b.y0 + H * (0.35 + rng() * 0.3);
-      for (let i = 0; i < 8; i++) {
-        this._place('fencepost', b.x0 + 20 + i * ((L - 40) / 7), fy, rng, null, 0.5);
+      if (dense) {
+        if (rng() < 0.7) this._place('silo', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.25, rng, null, 3);
+        if (rng() < 0.8) this._place('tractor', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.6, rng, null, 2.5);
+        const fy = b.y0 + H * (0.35 + rng() * 0.3);
+        for (let i = 0; i < 10; i++) {
+          this._place('fencepost', b.x0 + 16 + i * ((L - 32) / 9), fy, rng, null, 0.35);
+        }
+        // Corner clusters — NE/NW/SE/SW dead zones get guaranteed snacks.
+        for (const [fx, fy2] of [
+          [0.18, 0.18],
+          [0.82, 0.18],
+          [0.18, 0.82],
+          [0.82, 0.82],
+        ]) {
+          for (let k = 0; k < 8; k++) {
+            const kind = farmKinds[(rng() * farmKinds.length) | 0];
+            this._place(kind, b.x0 + L * fx + (rng() - 0.5) * 48, b.y0 + H * fy2 + (rng() - 0.5) * 48, rng, null, 0.35);
+          }
+        }
       }
     }
   }
@@ -1630,6 +1708,10 @@ export class World {
     for (const type of BUFF_TYPES) {
       if (!this._spawnPickup(type, rnd, 70, true)) this._spawnPickup(type, rnd, 50, false);
     }
+    // Extra Speed pickups so map-crossing stays lively.
+    for (let k = 0; k < 2; k++) {
+      if (!this._spawnPickup('speed', rnd, 90 + k * 35, true)) this._spawnPickup('speed', rnd, 60, false);
+    }
     for (let k = 0; k < 2; k++) {
       this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 100 + k * 40, true);
     }
@@ -1639,13 +1721,22 @@ export class World {
     this._spawnPickup(BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0], rnd, 220, false);
   }
 
+  _rollBuffType(rnd) {
+    // Bias Speed ~2× vs other buffs.
+    const roll = rnd();
+    if (roll < 0.42) return 'speed';
+    if (roll < 0.62) return 'magnet';
+    if (roll < 0.81) return 'grow';
+    return 'shield';
+  }
+
   _pickupTick(dt) {
     this._pickupT -= dt;
     if (this._pickupT > 0) return;
-    this._pickupT = PICKUP_EVERY;
+    this._pickupT = PICKUP_EVERY * 0.85;
     if (this.pickups.length >= PICKUP_MAX) return;
     const rnd = this._refillRnd;
-    const type = rnd() < 0.78 ? BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0] : GOLD;
+    const type = rnd() < 0.82 ? this._rollBuffType(rnd) : GOLD;
     this._spawnPickup(type, rnd, 110, true);
   }
 
@@ -1654,17 +1745,23 @@ export class World {
     const h = this.player;
     if (!h || !h.alive) return;
     let near = 0;
+    let nearSpeed = 0;
     for (let i = 0; i < this.pickups.length; i++) {
       const p = this.pickups[i];
       if (p.type === GOLD) continue;
-      if (dist2(p.x, p.y, h.x, h.y) < 380 * 380) near++;
+      if (dist2(p.x, p.y, h.x, h.y) < 380 * 380) {
+        near++;
+        if (p.type === 'speed') nearSpeed++;
+      }
     }
     const rnd = this._refillRnd;
     let guard = 0;
     while (near < 3 && this.pickups.length < PICKUP_MAX && guard++ < 4) {
-      const type = BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0];
-      if (this._spawnPickup(type, rnd, 80, true)) near++;
-      else break;
+      const type = nearSpeed < 1 && rnd() < 0.7 ? 'speed' : this._rollBuffType(rnd);
+      if (this._spawnPickup(type, rnd, 80, true)) {
+        near++;
+        if (type === 'speed') nearSpeed++;
+      } else break;
     }
   }
 
