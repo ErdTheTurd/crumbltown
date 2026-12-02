@@ -395,8 +395,8 @@ const SPECS = {
   lamp: (def, v) => ({
     x0: -6,
     y0: -34,
-    x1: 16,
-    y1: 5,
+    x1: 20,
+    y1: 9,
     draw(ctx, rng) {
       ctx.fillStyle = SHADOW;
       poly(ctx, [0, 0, 18, 6.5, 19, 7.5, 1, 1.4], rng, 0.2);
@@ -443,7 +443,7 @@ const SPECS = {
 
   person: (def, v) => ({
     x0: -8,
-    y0: -21,
+    y0: v % 10 === 8 ? -26 : -21,
     x1: 14,
     y1: 6,
     draw(ctx, rng) {
