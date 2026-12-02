@@ -96,6 +96,27 @@ export class Sfx {
     osc.stop(t0 + 0.06);
   }
 
+  /** Soft dull thud when bumping a building that's too big to swallow. */
+  bump() {
+    if (!this.enabled || this.reduced) return;
+    this.ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(145, t0);
+    osc.frequency.exponentialRampToValueAtTime(72, t0 + 0.08);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.06, t0 + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.09);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.1);
+  }
+
   /** Two bright blips for a purchase. */
   coin() {
     if (!this.enabled) return;

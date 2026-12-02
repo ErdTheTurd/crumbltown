@@ -24,7 +24,7 @@ export const BOT_PROFILES = [
  * cautious bots flee bigger ones from farther out.
  */
 export function updateBot(hole, world, dt, rng) {
-  if (!hole.alive || hole.isPlayer) return;
+  if (!hole.alive || hole.isHuman) return;
 
   hole._aiTimer -= dt;
   const type = hole.botType || 'farmer';
@@ -45,6 +45,7 @@ export function updateBot(hole, world, dt, rng) {
   for (let i = 0; i < holes.length; i++) {
     const other = holes[i];
     if (!other.alive || other === hole) continue;
+    if (hole.team >= 0 && other.team === hole.team) continue;
     const spawnProtected = other._protectUntil > world.time;
     const d2 = dist2(hole.x, hole.y, other.x, other.y);
 
@@ -63,14 +64,14 @@ export function updateBot(hole, world, dt, rng) {
       fleeW += w;
     }
 
-    // Hunt — hunters commit hard; others lightly pressure a runaway score leader.
+    // Hunt — hunters commit hard; others lightly pressure a runaway score leader (bot or human).
     if (spawnProtected && other.isPlayer) continue;
     const canHunt =
       type === 'hunter'
         ? other.radius < hole.radius * 0.92
         : world.time >= 50 &&
-          other.score > playerScore * 1.15 &&
-          other.score >= hole.score * 0.9 &&
+          other.score >= leadScore * 0.92 &&
+          other.score >= hole.score * 0.95 &&
           other.radius < hole.radius * 1.02;
     if (canHunt) {
       const huntRange = (type === 'hunter' ? 720 : 480) + hole.radius * 5;
@@ -155,25 +156,23 @@ export function updateBot(hole, world, dt, rng) {
   const n = normalize(ix, iy);
   let commit =
     type === 'hunter' && huntW > 0.15
-      ? 0.84
+      ? 0.74
       : type === 'farmer'
-        ? 0.68
+        ? 0.63
         : type === 'cautious'
-          ? 0.58
-          : 0.64;
-  // Early: sleepy so a decent human can take top 3; not so sleepy that careless wins 2×.
-  if (world.time < 50) {
-    commit *= type === 'hunter' ? 0.52 : 0.42;
-    if (rng() < 0.12) commit *= 0.2;
-  } else if (world.time < 80) {
-    commit *= 0.82;
+          ? 0.59
+          : 0.61;
+  // Slightly softer in the opening 40s so a human can ramp into cars; steady hustle after.
+  if (world.time < 40) {
+    commit *= type === 'hunter' ? 0.8 : 0.74;
+  } else if (world.time < 75) {
+    commit *= 0.84;
   }
   // No late rubber-band clawback — only a mild ease if wildly ahead mid-round.
   const player = world.player;
-  if (player && player.score > 0 && world.time < 85 && hole.score > player.score * 1.55) {
-    commit *= 0.82;
+  if (player && player.score > 0 && world.time < 80 && hole.score > player.score * 1.55) {
+    commit *= 0.84;
   }
-  // Match the player's slower top speed (~30% down) so bot chase pressure stays fair.
   hole.setInput(n.x * commit, n.y * commit);
 }
 
@@ -215,8 +214,8 @@ function pickTarget(hole, world, type, rng) {
   for (let i = 0; i < world.pickups.length; i++) {
     const p = world.pickups[i];
     const d = Math.hypot(p.x - hole.x, p.y - hole.y);
-    if (d > 420 + hole.radius) continue;
-    let value = (p.type === 'gold' ? 60 : 150) / Math.max(d, 1);
+    if (d > 300 + hole.radius) continue;
+    let value = (p.type === 'gold' ? 50 : 120) / Math.max(d, 1);
     if (type === 'hunter' && world.time >= 45) value *= 0.6;
     if (value > pickScore) {
       pickScore = value;

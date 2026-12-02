@@ -2,9 +2,11 @@
 const INK = '#2A241F';
 
 const ICONS = {
+  // Expanding rim / wider tip zone (no suction!)
   magnet:
-    `<path d="M-6 -8 L-6 1 Q-6 8 0 8 Q6 8 6 1 L6 -8" fill="none" stroke="#B86B52" stroke-width="4.2" stroke-linecap="round"/>` +
-    `<path d="M-6 -5 L-6 -8 M6 -5 L6 -8" stroke="${INK}" stroke-width="1.4" stroke-linecap="round"/>`,
+    `<circle r="8.2" fill="none" stroke="#B86B52" stroke-width="2.2" stroke-dasharray="3.5 2"/>` +
+    `<circle r="4.4" fill="none" stroke="${INK}" stroke-width="1.8"/>` +
+    `<path d="M-9.5 0 L-6.2 0 M6.2 0 L9.5 0 M0 -9.5 L0 -6.2 M0 6.2 L0 9.5" stroke="#B86B52" stroke-width="1.8" stroke-linecap="round"/>`,
   speed:
     `<path d="M-9 -5 L5 -5 M-7 0 L9 0 M-9 5 L5 5" stroke="${INK}" stroke-width="2.2" stroke-linecap="round" fill="none"/>`,
   grow:

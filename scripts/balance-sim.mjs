@@ -12,27 +12,19 @@
  *  5) Win-margin spread is bounded (no habitual 2× runaways).
  */
 import { World } from '../src/game/World.js';
-import { dist2, normalize, clamp } from '../src/game/util.js';
+import { dist2, normalize, zoomFor as sharedZoomFor } from '../src/game/util.js';
 import { roundReward } from '../src/game/meta/rewards.js';
+import { buildRoundModifiers, maxUpgradesMap } from '../src/game/meta/catalog.js';
 
-const sfx = { gulp() {}, ui() {}, reduced: true };
+const sfx = { gulp() {}, ui() {}, bump() {}, reduced: true };
 const DT = 1 / 30;
 const ROUNDS = 32;
 const VIEW_W = 1280;
 const VIEW_H = 720;
 const nearBuf = [];
 
-/** Same mapping as Camera._zoomFor — report view width for playtest. */
 function zoomFor(radius, score = 0) {
-  const base = Math.max(1.4, Math.min(1.95, Math.min(VIEW_W, VIEW_H * 1.3) / 640));
-  const tR = clamp((radius - 22) / 48, 0, 1);
-  const tS = clamp((score - 400) / 19600, 0, 1);
-  const t = Math.max(tR, tS);
-  const eased = t * t * (3 - 2 * t);
-  let z = base * (1 - eased * (1 - 1 / 2.2));
-  const cap = (Math.min(VIEW_W, VIEW_H) * 0.5) / Math.max(radius * 1.85, 1);
-  z = Math.min(z, cap);
-  return Math.max(base / 2.25, z);
+  return sharedZoomFor(radius, score, VIEW_W, VIEW_H);
 }
 
 function viewWidth(radius, score = 0) {
@@ -100,7 +92,7 @@ function steerCasualPlayer(hole, world, rng) {
     }
   }
   const n = normalize(ix, iy);
-  hole.setInput(n.x * 0.45, n.y * 0.45);
+  hole.setInput(n.x * 0.95, n.y * 0.95);
 }
 
 function markGrowth(p) {
@@ -109,14 +101,15 @@ function markGrowth(p) {
     score: p.score,
     r: +p.radius.toFixed(1),
     zoom: z,
+    screenPx: +(p.radius * z).toFixed(1),
     viewW: viewWidth(p.radius, p.score),
     eaten: 0,
   };
 }
 
-function runRound(seed) {
+function runRound(seed, playerMods = null) {
   const world = new World(sfx);
-  world.start('Sim', seed | 0);
+  world.start('Sim', seed | 0, playerMods);
   const p = world.player;
   const rng = (() => {
     let s = (seed ^ 0x9e3779b9) >>> 0;
@@ -333,6 +326,7 @@ const avgGrowth = (key) => {
     score: +(rows.reduce((a, r) => a + r.score, 0) / rows.length).toFixed(0),
     r: +(rows.reduce((a, r) => a + r.r, 0) / rows.length).toFixed(1),
     zoom: +(rows.reduce((a, r) => a + r.zoom, 0) / rows.length).toFixed(3),
+    screenPx: +(rows.reduce((a, r) => a + r.screenPx, 0) / rows.length).toFixed(1),
     viewW: +(rows.reduce((a, r) => a + r.viewW, 0) / rows.length).toFixed(0),
     eaten: +(rows.reduce((a, r) => a + r.eaten, 0) / rows.length).toFixed(3),
   };
@@ -384,8 +378,13 @@ const summary = {
 };
 
 const startView = viewWidth(24);
+const startScreenPx = +(24 * zoomFor(24, 0)).toFixed(1);
 if (summary.growth.t120) {
   summary.viewWiden = +(summary.growth.t120.viewW / startView).toFixed(2);
+}
+if (summary.growth.t10) {
+  summary.startScreenPx = startScreenPx;
+  summary.t10ScreenRatio = +(summary.growth.t10.screenPx / startScreenPx).toFixed(2);
 }
 
 console.log('summary', summary);
@@ -393,8 +392,13 @@ console.log('summary', summary);
 const errors = [];
 if (top3Rate < 0.25) errors.push(`top3 rate ${top3Rate} < 0.25 (casual path)`);
 if (earlyViolations > 6) errors.push(`${earlyViolations} rounds broke the 1.8× early soft leash`);
-if (summary.growth.t10 && summary.growth.t10.r < 26) {
-  errors.push(`10s radius ${summary.growth.t10.r} too small (want ≥26)`);
+if (summary.growth.t10 && summary.growth.t10.r < 30) {
+  errors.push(`10s radius ${summary.growth.t10.r} too small (want ≥30 for clearly visible early growth)`);
+}
+if (summary.growth.t10 && summary.growth.t10.screenPx < startScreenPx * 1.25) {
+  errors.push(
+    `10s on-screen pixel radius ${summary.growth.t10.screenPx}px vs start ${startScreenPx}px (${summary.t10ScreenRatio}× < 1.25× — camera zoom hides early growth)`
+  );
 }
 if (summary.growth.t30 && summary.growth.t30.r < 30) {
   errors.push(`30s radius ${summary.growth.t30.r} too small (want ≥30)`);
@@ -425,6 +429,33 @@ if (summary.p90WinMargin > 2.2) {
 }
 if (errors.length) {
   console.error('ASSERT FAIL:', errors.join('; '));
+  process.exit(1);
+}
+
+// Also test a fully maxed-out upgrade profile against un-upgraded bots.
+const maxMods = buildRoundModifiers(maxUpgradesMap(), []);
+console.log('\nRunning 16 rounds with MAX-UPGRADED player vs base bots…');
+const upgResults = [];
+for (let i = 0; i < 16; i++) {
+  upgResults.push(runRound(5000 + i * 101, maxMods));
+}
+const upgWins = upgResults.filter((r) => r.place === 1).length;
+const upgTop3 = upgResults.filter((r) => r.place <= 3).length;
+const upgAvgPlace = +(upgResults.reduce((s, r) => s + r.place, 0) / upgResults.length).toFixed(2);
+const upgAvgScore = +(upgResults.reduce((s, r) => s + r.score, 0) / upgResults.length).toFixed(0);
+const upgBotWins = upgResults.length - upgWins;
+const upgMargins = upgResults.map((r) => r.winMargin).sort((a, b) => a - b);
+console.log('maxUpgraded summary', {
+  rounds: upgResults.length,
+  wins: upgWins,
+  botWins: upgBotWins,
+  top3: upgTop3,
+  avgPlace: upgAvgPlace,
+  avgScore: upgAvgScore,
+  p90WinMargin: upgMargins[Math.min(upgMargins.length - 1, Math.floor(upgMargins.length * 0.9))],
+});
+if (upgBotWins === 0) {
+  console.error('ASSERT FAIL: max-upgraded player won 100% of rounds — bots could not fight back');
   process.exit(1);
 }
 console.log('ASSERT OK');

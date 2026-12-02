@@ -4,11 +4,13 @@ import { Input } from './input/Input.js';
 import { Sfx } from './audio/Sfx.js';
 import { loadNickname, saveNickname, preferReducedMotion } from './util.js';
 import { Profile } from './meta/profile.js';
+import { BOOSTS } from './meta/catalog.js';
 import { roundReward, claimDailyWin } from './meta/rewards.js';
 import { POWERUPS } from './entities/powerups.js';
 import { powerIconSvg } from './ui/powerIcons.js';
 import { CoinReport } from './ui/CoinReport.js';
 import { Shop } from './ui/Shop.js';
+import { OnlineSession } from '../net/onlineSession.js';
 
 export class Game {
   constructor() {
@@ -19,6 +21,12 @@ export class Game {
     this.renderer = new Renderer(this.canvas);
     this.input = new Input(this.canvas);
     this.profile = new Profile();
+    this.online = new OnlineSession();
+    this.netMode = 'offline'; // 'offline' | 'online'
+    this.onlineKind = 'ffa'; // 'ffa' | 'teams'
+    this._matchCfg = null;
+    this._onlineFallbackNote = '';
+    this._activeMods = null;
     this.swallows = 0;
     this.world.onGulp = (h, kind) => {
       if (h.isPlayer && kind === 'hole') this.swallows++;
@@ -27,7 +35,6 @@ export class Game {
       if (type === 'gold') this.sfx.coin();
       else this.sfx.ui();
       this._showPickupToast(type);
-      // Refresh chips immediately — don't wait for the next HUD throttle tick.
       this._updatePowerups();
     };
     this._powerHtml = '';
@@ -38,7 +45,8 @@ export class Game {
     this._tierUntil = 0;
     this._tierText = '';
     this._countdown = 0;
-    this._loadT = 0;
+    this._loadPhase = 0;
+    this._pendingName = 'Wanderer';
     this.state = 'title'; // title | loading | countdown | playing | results | shop
     this.raf = 0;
     this.last = 0;
@@ -47,6 +55,26 @@ export class Game {
 
     this.el = {
       title: document.getElementById('title-screen'),
+      lobby: document.getElementById('lobby-screen'),
+      lobbyTitle: document.getElementById('lobby-title'),
+      lobbyRoom: document.getElementById('lobby-room'),
+      lobbyStatus: document.getElementById('lobby-status'),
+      lobbyRoster: document.getElementById('lobby-roster'),
+      lobbyStart: document.getElementById('btn-lobby-start'),
+      lobbyLeave: document.getElementById('btn-lobby-leave'),
+      modeOffline: document.getElementById('mode-offline'),
+      modeOnline: document.getElementById('mode-online'),
+      onlineSubmodes: document.getElementById('online-submodes'),
+      subQuick: document.getElementById('sub-quick'),
+      subTeams: document.getElementById('sub-teams'),
+      modeDesc: document.getElementById('mode-desc'),
+      onlineNotice: document.getElementById('online-notice'),
+      teamScores: document.getElementById('team-scores'),
+      teamRedScore: document.getElementById('team-red-score'),
+      teamBlueScore: document.getElementById('team-blue-score'),
+      loading: document.getElementById('loading-screen'),
+      loadingLabel: document.getElementById('loading-label'),
+      loadingBar: document.getElementById('loading-bar'),
       results: document.getElementById('results-screen'),
       hud: document.getElementById('hud'),
       timer: document.getElementById('timer'),
@@ -61,6 +89,8 @@ export class Game {
       shopOpen: document.getElementById('btn-shop'),
       resultsShop: document.getElementById('btn-results-shop'),
       titleWallet: document.getElementById('title-wallet'),
+      titleBoosts: document.getElementById('title-boosts'),
+      resultsBoosts: document.getElementById('results-boosts'),
       menu: document.getElementById('btn-menu'),
       resultsRank: document.getElementById('results-rank'),
       resultsPodium: document.getElementById('results-podium'),
@@ -73,11 +103,71 @@ export class Game {
     this.el.play.addEventListener('click', () => this.startRound());
     this.el.again.addEventListener('click', () => this.startRound());
     this.el.menu.addEventListener('click', () => this.toTitle());
-    this.el.shopOpen.addEventListener('click', () => this.openShop());
-    this.el.resultsShop.addEventListener('click', () => this.openShop());
+    this.el.shopOpen.addEventListener('click', () => this.openShop('upgrade'));
+    this.el.resultsShop.addEventListener('click', () => this.openShop('upgrade'));
     this.el.nick.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') this.startRound();
     });
+
+    if (this.el.modeOffline) {
+      this.el.modeOffline.addEventListener('click', () => this._setNetMode('offline'));
+    }
+    if (this.el.modeOnline) {
+      this.el.modeOnline.addEventListener('click', () => this._setNetMode('online'));
+    }
+    if (this.el.subQuick) {
+      this.el.subQuick.addEventListener('click', () => this._setOnlineKind('ffa'));
+    }
+    if (this.el.subTeams) {
+      this.el.subTeams.addEventListener('click', () => this._setOnlineKind('teams'));
+    }
+    if (this.el.lobbyStart) {
+      this.el.lobbyStart.addEventListener('click', () => {
+        this.sfx.ui();
+        this.online.requestStart();
+      });
+    }
+    if (this.el.lobbyLeave) {
+      this.el.lobbyLeave.addEventListener('click', () => {
+        this.online.leave();
+        this.toTitle();
+      });
+    }
+
+    this.online.onLobbyUpdate = (st) => this._renderLobby(st);
+    this.online.onMatchStart = (cfg) => this._startOnlineMatch(cfg);
+    this.online.onSnapshot = (snap) => {
+      if (this.world.isClient) {
+        this.world.applyHostSnapshot(snap);
+        if (this.state === 'countdown' && snap.run === 1) {
+          this._countdown = 0;
+        }
+      }
+    };
+    this.online.onDisconnect = (msg) => {
+      if (this.state === 'lobby') {
+        this._fallbackToOffline(msg || 'Online connection lost — switched to Offline solo play.');
+      }
+    };
+    this._syncModeUi();
+
+    const wireBoostBar = (el) => {
+      if (!el) return;
+      el.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-boost]');
+        if (!btn) return;
+        const id = btn.dataset.boost;
+        if (this.profile.boostCount(id) > 0) {
+          this.profile.toggleBoost(id);
+          this.sfx.ui();
+          this._renderBoostBars();
+        } else {
+          this.openShop('boost', id);
+        }
+      });
+    };
+    wireBoostBar(this.el.titleBoosts);
+    wireBoostBar(this.el.resultsBoosts);
 
     window.addEventListener('resize', () => this.renderer.resize());
     this.renderer.resize();
@@ -95,6 +185,7 @@ export class Game {
       onBack: () => this.leaveShop(),
     });
     this._renderWallet();
+    this._renderBoostBars();
 
     if (document.fonts && document.fonts.load) {
       for (const face of ['700 24px "Shantell Sans"', '600 13px "Shantell Sans"', '700 36px Fredoka']) {
@@ -102,8 +193,12 @@ export class Game {
           .load(face)
           .then(() => {
             this.renderer.relabel();
-            // Re-bake while deferred so a mid-round font load doesn't hitch for seconds.
-            if (this.world && this.world.objects && this.world.objects.length) {
+            if (
+              (this.state === 'countdown' || this.state === 'playing') &&
+              this.world &&
+              this.world.objects &&
+              this.world.objects.length
+            ) {
               this.renderer.sprites.prewarm(this.world.objects);
             }
           })
@@ -111,47 +206,170 @@ export class Game {
       }
     }
 
-    // idle preview world on title
-    this._bootPreview();
     this._loop = this._loop.bind(this);
     this.last = performance.now();
     this.raf = requestAnimationFrame(this._loop);
   }
 
-  _bootPreview() {
-    this.world.start('', 99);
-    // Freeze the preview world — redraw + gentle camera sway only (60 fps idle).
-    this.world.running = false;
-    if (this.world.player) this.world.player.name = '';
-    this.renderer._titleMode = true;
-    this.renderer._titleCam = null;
-    this.renderer._titleT = 0;
+  _setNetMode(mode) {
+    this.netMode = mode === 'online' ? 'online' : 'offline';
+    if (this.netMode === 'online') this._setOnlineNotice('');
+    this.sfx.ui();
+    this._syncModeUi();
+  }
+
+  _setOnlineKind(kind) {
+    this.onlineKind = kind === 'teams' ? 'teams' : 'ffa';
+    this.sfx.ui();
+    this._syncModeUi();
+  }
+
+  _setOnlineNotice(msg) {
+    this._onlineFallbackNote = msg || '';
+    if (!this.el.onlineNotice) return;
+    if (msg) {
+      this.el.onlineNotice.textContent = msg;
+      this.el.onlineNotice.classList.remove('hidden');
+    } else {
+      this.el.onlineNotice.textContent = '';
+      this.el.onlineNotice.classList.add('hidden');
+    }
+  }
+
+  _syncModeUi() {
+    const isOnline = this.netMode === 'online';
+    if (this.el.modeOffline) {
+      this.el.modeOffline.classList.toggle('active', !isOnline);
+      this.el.modeOffline.setAttribute('aria-pressed', String(!isOnline));
+    }
+    if (this.el.modeOnline) {
+      this.el.modeOnline.classList.toggle('active', isOnline);
+      this.el.modeOnline.setAttribute('aria-pressed', String(isOnline));
+    }
+    if (this.el.onlineSubmodes) {
+      this.el.onlineSubmodes.classList.toggle('hidden', !isOnline);
+    }
+    if (this.el.subQuick) {
+      const q = this.onlineKind === 'ffa';
+      this.el.subQuick.classList.toggle('active', q);
+      this.el.subQuick.setAttribute('aria-pressed', String(q));
+    }
+    if (this.el.subTeams) {
+      const tm = this.onlineKind === 'teams';
+      this.el.subTeams.classList.toggle('active', tm);
+      this.el.subTeams.setAttribute('aria-pressed', String(tm));
+    }
+    if (this.el.modeDesc) {
+      this.el.modeDesc.textContent = !isOnline
+        ? 'Solo against bots · no network'
+        : this.onlineKind === 'teams'
+          ? 'Online Red vs Blue · 60s lobby + [BOT] fill · no chat'
+          : 'Online Quick Play · 60s lobby + [BOT] fill · no chat';
+    }
+    if (this.el.play) {
+      this.el.play.textContent = !isOnline
+        ? 'Play Offline'
+        : this.onlineKind === 'teams'
+          ? 'Join Teams Lobby'
+          : 'Join Quick Play';
+    }
+  }
+
+  _renderLobby(st) {
+    if (!st || !this.el.lobby) return;
+    if (this.el.lobbyTitle) {
+      this.el.lobbyTitle.textContent = st.mode === 'teams' ? 'Red / Blue Teams Lobby' : 'Quick Play Lobby';
+    }
+    if (this.el.lobbyRoom) {
+      this.el.lobbyRoom.textContent = `Room #${st.roomIndex}`;
+    }
+    if (this.el.lobbyStatus) {
+      const hostTag = st.isHost ? 'You are host' : 'Waiting for host';
+      this.el.lobbyStatus.textContent = `Starting in ${st.secsLeft}s · ${st.members.length}/${st.capacity} players · ${hostTag}`;
+    }
+    if (this.el.lobbyRoster) {
+      const botNames = ['Pebble', 'Clover', 'Pip', 'Waffle', 'Biscuit', 'Mochi', 'Truffle', 'Bramble'];
+      if (st.mode === 'teams') {
+        this.el.lobbyRoster.classList.add('teams');
+        const red = st.members.filter((m) => m.team === 0);
+        const blue = st.members.filter((m) => m.team === 1);
+        let bi = 0;
+        const fillCol = (list, label, cls) => {
+          const seats = list.map((m) => {
+            const you = m.sid === st.sid;
+            const host = m.sid === st.hostSid;
+            return `<li class="lobby-seat${you ? ' you' : ''}"><span>${escapeHtml(m.name)}${you ? ' (you)' : ''}</span>${host ? '<span class="lobby-tag">Host</span>' : ''}</li>`;
+          });
+          while (seats.length < 4) {
+            const bn = `${botNames[bi++ % botNames.length]} [BOT]`;
+            seats.push(`<li class="lobby-seat bot"><span>${bn}</span><span class="lobby-tag">Bot</span></li>`);
+          }
+          return `<div class="lobby-col ${cls}"><h3 class="lobby-col-head">${label}</h3><ul class="lobby-list">${seats.join('')}</ul></div>`;
+        };
+        this.el.lobbyRoster.innerHTML = fillCol(red, 'Red Team', 'red') + fillCol(blue, 'Blue Team', 'blue');
+      } else {
+        this.el.lobbyRoster.classList.remove('teams');
+        const seats = st.members.map((m) => {
+          const you = m.sid === st.sid;
+          const host = m.sid === st.hostSid;
+          return `<li class="lobby-seat${you ? ' you' : ''}"><span>${escapeHtml(m.name)}${you ? ' (you)' : ''}</span>${host ? '<span class="lobby-tag">Host</span>' : ''}</li>`;
+        });
+        let bi = 0;
+        while (seats.length < st.capacity) {
+          const bn = `${botNames[bi++ % botNames.length]} [BOT]`;
+          seats.push(`<li class="lobby-seat bot"><span>${bn}</span><span class="lobby-tag">Bot</span></li>`);
+        }
+        this.el.lobbyRoster.innerHTML = `<div class="lobby-col"><ul class="lobby-list">${seats.join('')}</ul></div>`;
+      }
+    }
+  }
+
+  _fallbackToOffline(reason) {
+    this.online.leave();
+    this._matchCfg = null;
+    this.netMode = 'offline';
+    this._syncModeUi();
+    const note = reason || 'Online unavailable right now — switched to Offline solo play.';
+    this._setOnlineNotice(note);
+    if (this.el.lobby) this.el.lobby.classList.add('hidden');
+    if (this.el.loading) this.el.loading.classList.add('hidden');
+    // Launch offline round seamlessly AND show friendly notice toast.
+    this._beginOfflineRound(note);
   }
 
   toTitle() {
     this.sfx.ui();
+    this.online.leave();
+    this._matchCfg = null;
     this.state = 'title';
+    this.world.running = false;
     this.el.title.classList.remove('hidden');
+    if (this.el.lobby) this.el.lobby.classList.add('hidden');
+    if (this.el.loading) this.el.loading.classList.add('hidden');
     this.el.results.classList.add('hidden');
     this.el.hud.classList.add('hidden');
+    if (this.el.teamScores) this.el.teamScores.classList.add('hidden');
     if (this.el.callout) this.el.callout.classList.add('hidden');
+    this._syncModeUi();
     this._renderWallet();
-    this._bootPreview();
+    this._renderBoostBars();
   }
 
-  openShop() {
+  openShop(tab = 'skin', selectId = null) {
     this.sfx.ui();
     this._shopFrom = this.state === 'results' ? 'results' : 'title';
     this.state = 'shop';
     this.el.title.classList.add('hidden');
     this.el.results.classList.add('hidden');
-    this.shop.open('skin');
+    this.shop.open(tab);
+    if (selectId) this.shop.select(selectId);
   }
 
   leaveShop() {
     this.shop.close();
     this.sfx.ui();
     this._renderWallet();
+    this._renderBoostBars();
     if (this._shopFrom === 'results') {
       this.state = 'results';
       this.el.results.classList.remove('hidden');
@@ -165,33 +383,93 @@ export class Game {
     this.el.titleWallet.textContent = `${this.profile.coins.toLocaleString('en-US')} coins`;
   }
 
+  _renderBoostBars() {
+    const html = `<div class="boost-bar-head"><span>Next-round boosts</span></div><div class="boost-pills">${BOOSTS.map(
+      (b) => {
+        const count = this.profile.boostCount(b.id);
+        const armed = this.profile.isBoostArmed(b.id);
+        const cls = ['boost-pill', armed ? 'armed' : '', count === 0 ? 'empty' : '']
+          .filter(Boolean)
+          .join(' ');
+        const tag = armed ? `ON · ×${count}` : count > 0 ? `×${count}` : '+ Shop';
+        return `<button type="button" class="${cls}" data-boost="${b.id}" title="${escapeHtml(
+          b.blurb
+        )}"><span class="bp-name">${escapeHtml(b.name)}</span><span class="bp-tag">${tag}</span></button>`;
+      }
+    ).join('')}</div>`;
+    if (this.el.titleBoosts) this.el.titleBoosts.innerHTML = html;
+    if (this.el.resultsBoosts) this.el.resultsBoosts.innerHTML = html;
+  }
+
+  _setLoadingProgress(pct, label) {
+    if (this.el.loadingLabel && label) this.el.loadingLabel.textContent = label;
+    if (this.el.loadingBar) {
+      const p = Math.max(0, Math.min(100, Math.round(pct * 100)));
+      this.el.loadingBar.style.width = `${p}%`;
+      const track = this.el.loadingBar.parentElement;
+      if (track) track.setAttribute('aria-valuenow', String(p));
+    }
+  }
+
   startRound() {
     this.sfx.resume();
     this.sfx.ui();
     const name = (this.el.nick.value || 'Wanderer').trim().slice(0, 14) || 'Wanderer';
     this.el.nick.value = name;
     saveNickname(name);
+    this._pendingName = name;
 
+    if (this.netMode === 'online') {
+      this._joinOnlineLobby(name);
+      return;
+    }
+    this._beginOfflineRound('');
+  }
+
+  async _joinOnlineLobby(name) {
+    this.online.leave();
+    this._matchCfg = null;
+    this._setOnlineNotice('');
+    this.state = 'lobby';
+    this.el.title.classList.add('hidden');
+    this.el.results.classList.add('hidden');
+    this.el.hud.classList.add('hidden');
+    if (this.el.loading) this.el.loading.classList.add('hidden');
+    if (this.el.lobby) this.el.lobby.classList.remove('hidden');
+    if (this.el.lobbyStatus) this.el.lobbyStatus.textContent = 'Connecting to Crumbltown online…';
+    if (this.el.lobbyRoster) this.el.lobbyRoster.innerHTML = '';
+
+    const cos = this.profile.cosmetics();
+    try {
+      const st = await this.online.join({
+        nickname: name,
+        mode: this.onlineKind,
+        skin: cos.skin,
+        rim: cos.rim,
+        trail: cos.trail,
+      });
+      if (this.state === 'lobby') this._renderLobby(st);
+    } catch (err) {
+      if (this.state !== 'lobby') return;
+      this._fallbackToOffline(
+        `Couldn't reach online server (${err && err.message ? err.message : 'offline'}) — playing Offline solo instead.`,
+      );
+    }
+  }
+
+  _startOnlineMatch(cfg) {
+    this._matchCfg = cfg;
     this.renderer._titleMode = false;
     this.renderer._titleCam = null;
     this.coinReport.cancel();
     this.profile.sanitize();
-    this.world.start(name);
-    // Hold the sim while caches prewarm behind a short loading state.
-    this.world.running = false;
-    if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
+    this._activeMods = null;
+
     this.swallows = 0;
     this.state = 'loading';
-    this._loadT = 0;
-    this._countdown = 3.15;
-    this.el.title.classList.add('hidden');
-    this.el.results.classList.add('hidden');
-    this.el.hud.classList.remove('hidden');
-    if (this.el.callout) {
-      this.el.callout.textContent = 'Loading…';
-      this.el.callout.classList.remove('hidden');
-    }
-    this._calloutHtml = 'Loading…';
+    this._loadPhase = 0;
+    this._countdown = 2.15;
+    this._calloutHtml = '';
     this._powerHtml = '';
     this._toastUntil = 0;
     this._toastText = '';
@@ -199,17 +477,82 @@ export class Game {
     this._tierHouses = false;
     this._tierUntil = 0;
     this._tierText = '';
+
+    this.el.title.classList.add('hidden');
+    if (this.el.lobby) this.el.lobby.classList.add('hidden');
+    this.el.results.classList.add('hidden');
+    this.el.hud.classList.add('hidden');
+    if (this.el.callout) this.el.callout.classList.add('hidden');
     if (this.el.powerups) this.el.powerups.innerHTML = '';
     if (this.el.pickupToast) {
       this.el.pickupToast.classList.add('hidden');
       this.el.pickupToast.textContent = '';
     }
+    if (this.el.loading) this.el.loading.classList.remove('hidden');
+    this._setLoadingProgress(0.06, 'Syncing Crumbltown room…');
+  }
 
-    // Deep prewarm before countdown so 3-2-1 stays near 60 fps.
-    this.renderer.camera.snap(this.world.player);
-    this.renderer._prepare(this.world);
-    this.renderer.sprites._flushPromote(180);
-    this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 4);
+  _beginOfflineRound(fallbackToast = '') {
+    this.online.leave();
+    this._matchCfg = null;
+    this.renderer._titleMode = false;
+    this.renderer._titleCam = null;
+    this.coinReport.cancel();
+    this.profile.sanitize();
+    this._activeMods = this.profile.consumeForRound();
+    this._renderBoostBars();
+
+    this.swallows = 0;
+    this.state = 'loading';
+    this._loadPhase = 0;
+    this._countdown = 3.15;
+    this._calloutHtml = '';
+    this._powerHtml = '';
+    this._toastUntil = 0;
+    this._toastText = '';
+    this._pendingFallbackToast = fallbackToast;
+    this._tierCars = false;
+    this._tierHouses = false;
+    this._tierUntil = 0;
+    this._tierText = '';
+
+    this.el.title.classList.add('hidden');
+    if (this.el.lobby) this.el.lobby.classList.add('hidden');
+    this.el.results.classList.add('hidden');
+    this.el.hud.classList.add('hidden');
+    if (this.el.callout) this.el.callout.classList.add('hidden');
+    if (this.el.powerups) this.el.powerups.innerHTML = '';
+    if (this.el.pickupToast) {
+      this.el.pickupToast.classList.add('hidden');
+      this.el.pickupToast.textContent = '';
+    }
+    if (this.el.loading) this.el.loading.classList.remove('hidden');
+    this._setLoadingProgress(0.06, 'Building Crumbltown…');
+  }
+
+  _beginCountdown() {
+    if (this.el.loading) this.el.loading.classList.add('hidden');
+    this.el.hud.classList.remove('hidden');
+    if (this.el.teamScores) {
+      this.el.teamScores.classList.toggle('hidden', this.world.mode !== 'teams');
+    }
+    this.state = 'countdown';
+    this._countdown = this._matchCfg ? 1.85 : 3.15;
+    if (this._pendingFallbackToast && this.el.pickupToast) {
+      this._toastText = this._pendingFallbackToast;
+      this._toastUntil = performance.now() + 4500;
+      this.el.pickupToast.textContent = this._pendingFallbackToast;
+      this.el.pickupToast.classList.remove('hidden');
+      this._pendingFallbackToast = '';
+    }
+    if (this.el.callout) {
+      const startNum = String(Math.ceil(this._countdown));
+      this.el.callout.textContent = startNum;
+      this.el.callout.classList.remove('hidden');
+      this._calloutHtml = startNum;
+    }
+    this._updateHud();
+    this.sfx.ui();
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -219,19 +562,7 @@ export class Game {
     }
   }
 
-  _beginCountdown() {
-    this.state = 'countdown';
-    this._countdown = 3.15;
-    if (this.el.callout) {
-      this.el.callout.textContent = '3';
-      this.el.callout.classList.remove('hidden');
-    }
-    this._calloutHtml = '3';
-    this.sfx.ui();
-  }
-
   endRound() {
-    // Only settle once — re-entry would keep earning and re-running the count-up.
     if (this.state === 'results') return;
     this.state = 'results';
     this.el.hud.classList.add('hidden');
@@ -241,11 +572,24 @@ export class Game {
     const board = this.world.leaderboard();
     const you = board.findIndex((e) => e.isPlayer);
     const place = you < 0 ? board.length : you + 1;
-    const ordinal = place === 1 ? '1st' : place === 2 ? '2nd' : place === 3 ? '3rd' : `${place}th`;
-    this.el.resultsRank.textContent =
-      place === 1
-        ? 'You gulped the town — first place!'
-        : `You finished ${ordinal} this round.`;
+    const ordinalLabel = place === 1 ? '1st' : place === 2 ? '2nd' : place === 3 ? '3rd' : `${place}th`;
+    if (this.world.mode === 'teams') {
+      const ts = this.world.teamScores();
+      const myTeam = this.world.player ? this.world.player.team : 0;
+      const winTeam = ts.red === ts.blue ? -1 : ts.red > ts.blue ? 0 : 1;
+      const label = winTeam < 0
+        ? `Tie game — Red ${ts.red} vs Blue ${ts.blue}!`
+        : winTeam === myTeam
+          ? `${winTeam === 0 ? 'Red' : 'Blue'} Team wins (${ts.red} – ${ts.blue})!`
+          : `${winTeam === 0 ? 'Red' : 'Blue'} Team took it (${ts.red} – ${ts.blue}) · You placed ${ordinalLabel}.`;
+      this.el.resultsRank.textContent = label;
+    } else {
+      this.el.resultsRank.textContent =
+        place === 1
+          ? 'You gulped the town — first place!'
+          : `You finished ${ordinalLabel} this round.`;
+    }
+    this.online.leave();
 
     const player = this.world.player;
     const score = player ? player.score : 0;
@@ -253,10 +597,22 @@ export class Game {
     const swallows = Math.max(this.swallows, player ? player.swallows || 0 : 0);
     this.swallows = swallows;
     const dailyWin = place === 1 && claimDailyWin(this.profile.storage);
-    const reward = roundReward({ score, place, swallows, gold, dailyWin });
+    const mods = this._activeMods || {};
+    const reward = roundReward({
+      score,
+      place,
+      swallows,
+      gold,
+      dailyWin,
+      coinBonusPct: mods.coinBonusPct || 0,
+      doubleCoins: !!mods.doubleCoins,
+    });
     const before = this.profile.coins;
     this.profile.earn(reward.total);
     this.coinReport.show(reward, before, this.profile.coins);
+    this._renderWallet();
+    this._renderBoostBars();
+
     const top = board.slice(0, 3);
     const podiumSlots = [
       { e: top[1], label: '2nd', cls: 'p2' },
@@ -277,7 +633,6 @@ export class Game {
     this.el.resultsBoard.innerHTML = board
       .map((e, i) => {
         const cls = e.isPlayer ? ' class="you"' : '';
-        // Solo soft-respawn: the local player is never shown as '(out)'.
         const out = !e.alive && !e.isPlayer ? ' (out)' : '';
         return `<li${cls}><span><span class="place">${i + 1}.</span> ${escapeHtml(
           e.name
@@ -290,23 +645,51 @@ export class Game {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
 
-    if (this.state === 'loading') {
-      this._loadT += dt;
-      // Heavy GPU promote + ground bake before the countdown starts.
-      this.renderer.sprites._flushPromote(96);
-      this.renderer.sprites.idle();
-      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 4);
-      const queueLeft = this.renderer.sprites._promoteQ
-        ? this.renderer.sprites._promoteQ.length
-        : 0;
-      if (this._loadT >= 0.55 && queueLeft < 12) this._beginCountdown();
-      else if (this._loadT >= 1.35) this._beginCountdown();
+    if (this.state === 'title' || this.state === 'shop' || this.state === 'lobby') {
+      // Lightweight storybook backdrop only — rock-solid 60 FPS on title, lobby, and shop.
+      this.renderer.drawBackdrop(dt);
+    } else if (this.state === 'loading') {
+      // Draw lightweight loading backdrop (never the un-warmed 20k-object city!).
+      this.renderer.drawBackdrop(dt);
+      if (this._loadPhase === 0) {
+        // Phase 0: let the loading card paint on screen first, then build world on next tick.
+        this._loadPhase = 1;
+      } else if (this._loadPhase === 1) {
+        if (this._matchCfg) {
+          const cfg = this._matchCfg;
+          const humans = cfg.humans.map((m) => ({
+            ...m,
+            isLocal: m.sid === cfg.localSid,
+          }));
+          this.world.start(this._pendingName, cfg.seed, null, {
+            online: true,
+            isClient: !cfg.isHost,
+            mode: cfg.mode,
+            humans,
+          });
+          // Apply each online human's cosmetics.
+          for (const h of this.world.holes) {
+            if (!h.isHuman) continue;
+            const hm = humans.find((m) => m.sid === h.sid);
+            if (hm) h.cosmetics = { skin: hm.skin || 'classic', rim: hm.rim || 'classic', trail: hm.trail || 'none' };
+          }
+        } else {
+          this.world.start(this._pendingName, undefined, this._activeMods);
+          if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
+        }
+        this.world.running = false;
+        this.renderer.beginPrewarm(this.world);
+        this._loadPhase = 2;
+        this._setLoadingProgress(0.16, 'Drawing the town…');
+      } else {
+        const res = this.renderer.stepPrewarm(7);
+        this._setLoadingProgress(0.16 + res.progress * 0.84, res.label);
+        if (res.done) {
+          this._beginCountdown();
+        }
+      }
     } else if (this.state === 'countdown') {
       this._countdown -= dt;
-      // Light residual warm — bulk work already finished in loading.
-      this.renderer.sprites._flushPromote(12);
-      this.renderer.sprites.idle();
-      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 2);
       const n = Math.ceil(this._countdown);
       const text = n > 0 ? String(n) : 'Go!';
       if (this.el.callout && text !== this._calloutHtml) {
@@ -323,28 +706,45 @@ export class Game {
           this.el.callout.classList.add('hidden');
           this.el.callout.textContent = '';
         }
+        this._updatePowerups();
       }
+      this.renderer.draw(this.world, dt, null);
     } else if (this.state === 'playing') {
-      this.input.applyToHole(this.world.player, this.renderer.camera);
-      this.world.step(dt);
+      if (this.world.online && this.world.isClient) {
+        const steer = this.input.getSteer(this.renderer.camera);
+        this.online.tickClientInput(dt, steer);
+        this.world.step(dt);
+      } else {
+        this.input.applyToHole(this.world.player, this.renderer.camera);
+        if (this.world.online && this.online.isHost) {
+          // Apply remote human steering inputs from clients.
+          const nowMs = Date.now();
+          for (const h of this.world.holes) {
+            if (!h.isHuman || h.isPlayer) continue;
+            const inp = this.online.remoteInputs.get(h.sid);
+            if (inp && inp.hasTarget && nowMs - inp.at < 2500) {
+              h.setTarget(inp.tx, inp.ty);
+            } else {
+              h.clearTarget();
+            }
+          }
+        }
+        this.world.step(dt);
+        if (this.world.online && this.online.isHost) {
+          this.online.tickHost(dt, this.world);
+        }
+      }
       this._hudT -= dt;
       if (this._hudT <= 0 || !this.world.running) {
         this._hudT = 0.2;
         this._updateHud();
       }
       if (!this.world.running) this.endRound();
-    } else if (this.state === 'title' || this.state === 'shop') {
-      // Frozen preview + camera sway only — keeps idle redraw at ~60 fps.
-      this.world.timeLeft = this.world.roundSeconds;
-      this.world.running = false;
-      this.renderer._titleMode = true;
+      this.renderer.draw(this.world, dt, this.state === 'playing' ? this.input : null);
+    } else if (this.state === 'results') {
+      // Keep the finished city calmly drawn behind the results card.
+      this.renderer.draw(this.world, dt, null);
     }
-
-    this.renderer.draw(
-      this.world,
-      dt,
-      this.state === 'playing' ? this.input : null
-    );
 
     if (this.showFps) {
       this._fpsT -= dt;
@@ -365,7 +765,7 @@ export class Game {
       type === 'gold'
         ? 'Gold coin — bonus at results'
         : type === 'magnet'
-          ? 'Magnet!'
+          ? 'Wide Rim!'
           : type === 'speed'
             ? 'Speed!'
             : type === 'grow'
@@ -387,6 +787,7 @@ export class Game {
     const t = w.time;
     const chips = [];
     if (p && p.alive && w.running) {
+      const durMul = (p.mods && p.mods.powerDurMult) || 1;
       const timed = [
         ['magnet', p._magnetUntil],
         ['speed', p._speedUntil],
@@ -396,8 +797,12 @@ export class Game {
       for (const [type, until] of timed) {
         if (until <= t) continue;
         const left = until - t;
-        const dur = POWERUPS[type].dur;
-        const pct = Math.max(0, Math.min(100, (left / dur) * 100));
+        const baseDur = POWERUPS[type].dur * durMul;
+        const maxDur =
+          type === 'shield' && p.mods && p.mods.startShieldDur
+            ? Math.max(baseDur, p.mods.startShieldDur)
+            : baseDur;
+        const pct = Math.max(0, Math.min(100, (left / maxDur) * 100));
         chips.push(
           `<div class="power-chip power-${type}">${powerIconSvg(type)}<span class="power-name">${POWERUPS[type].label}</span><span class="power-time">${left.toFixed(1)}s</span><span class="power-bar" aria-hidden="true"><span style="width:${pct.toFixed(1)}%"></span></span></div>`
         );
@@ -427,6 +832,13 @@ export class Game {
     const p = this.world.player;
     this.el.score.textContent = p ? String(p.score) : '0';
 
+    if (this.world.mode === 'teams' && this.el.teamScores) {
+      const ts = this.world.teamScores();
+      this.el.teamScores.classList.remove('hidden');
+      if (this.el.teamRedScore) this.el.teamRedScore.textContent = String(ts.red);
+      if (this.el.teamBlueScore) this.el.teamBlueScore.textContent = String(ts.blue);
+    }
+
     const ranked = this.world.leaderboard();
     let board = ranked.slice(0, 6);
     const you = ranked.find((e) => e.isPlayer);
@@ -434,7 +846,12 @@ export class Game {
     const html = board
       .map((e) => {
         const cls = e.isPlayer ? ' class="you"' : '';
-        return `<li${cls}><span class="nm">${escapeHtml(e.name)}</span><span class="sc">${e.score}</span></li>`;
+        const dot = e.team === 0
+          ? '<span class="team-dot red"></span>'
+          : e.team === 1
+            ? '<span class="team-dot blue"></span>'
+            : '';
+        return `<li${cls}><span class="nm">${dot}${escapeHtml(e.name)}</span><span class="sc">${e.score}</span></li>`;
       })
       .join('');
     if (html !== this._boardHtml) {
@@ -445,7 +862,7 @@ export class Game {
     this._updatePowerups();
     this._updateTierCallouts(p);
 
-    if (this.el.callout) {
+    if (this.el.callout && this.state === 'playing') {
       const now = performance.now();
       let text = '';
       if (this._tierUntil > now && this._tierText) {
@@ -471,10 +888,9 @@ export class Game {
     }
   }
 
-  /** Celebrate tier jumps: cars ~15–20s, houses ~45–50s for a casual player. */
+  /** Celebrate tier jumps: cars ~12–16s, houses ~35–45s for a casual player. */
   _updateTierCallouts(p) {
     if (!p || !p.alive || this.state !== 'playing') return;
-    // Match lowered swallow thresholds (car≈27 → r≈30; house≈46 → r≈50).
     if (!this._tierCars && p.radius >= 30) {
       this._tierCars = true;
       this._tierText = 'Cars are snack-sized now!';
@@ -488,7 +904,6 @@ export class Game {
     }
   }
 }
-
 
 function ordinal(n) {
   if (n === 1) return '1st';

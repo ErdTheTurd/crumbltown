@@ -8,8 +8,13 @@ const LOOKS = {
   'tag:ticket': { fill: '#FBF6EC', text: '#3B3128', stroke: INK, font: 600 },
   'tag:kraft': { fill: '#C9A67A', text: INK, stroke: INK, font: 600 },
   'tag:ribbon': { fill: '#4F7A62', text: PAPER, stroke: INK, font: 600 },
+  'tag:wood': { fill: '#A87D52', text: '#FFF6E8', stroke: '#4A3420', font: 700 },
   'tag:chalk': { fill: '#3B4A44', text: PAPER, stroke: '#8B6548', font: 600 },
   'tag:stamp': { fill: 'rgba(246,239,226,0.96)', text: '#8F4F3C', stroke: '#B86B52', font: 700 },
+  'tag:brass': { fill: '#D4AC58', text: '#2A241F', stroke: '#5E4418', font: 700 },
+  'tag:wax': { fill: '#F4E8D4', text: '#3A261E', stroke: '#7A302A', font: 700 },
+  'tag:gilded': { fill: '#2E2620', text: '#F4D47A', stroke: '#D9A938', font: 700 },
+  'tag:royal': { fill: '#243552', text: '#FFF0B8', stroke: '#E0B44C', font: 700 },
 };
 
 /**
@@ -26,7 +31,14 @@ export function renderNameTag({ name, isPlayer = false, botType = null, alert = 
   const tw = g.measureText(name).width;
   const padX = 8 * dpr;
   const dot = isPlayer ? 9 * dpr : 0;
-  const extra = tag === 'tag:kraft' ? 8 * dpr : tag === 'tag:ribbon' ? 6 * dpr : 0;
+  const extra =
+    tag === 'tag:kraft'
+      ? 8 * dpr
+      : tag === 'tag:wax'
+        ? 10 * dpr
+        : tag === 'tag:ribbon' || tag === 'tag:royal'
+          ? 7 * dpr
+          : 0;
   const w = Math.ceil(tw + padX * 2 + dot + extra) + 4;
   const ht = Math.ceil(21 * dpr) + 4;
   c.width = w;
@@ -54,9 +66,54 @@ export function renderNameTag({ name, isPlayer = false, botType = null, alert = 
   g.strokeStyle = stroke;
   g.stroke();
 
-  if (tag === 'tag:stamp') {
+  if (tag === 'tag:stamp' || tag === 'tag:gilded') {
     g.lineWidth = 1 * dpr;
+    g.strokeStyle = tag === 'tag:gilded' ? 'rgba(244,212,122,0.55)' : stroke;
     g.strokeRect(x + 4 * dpr, y + 4 * dpr, bw - 8 * dpr, bh - 8 * dpr);
+  }
+  if (tag === 'tag:wood') {
+    g.strokeStyle = 'rgba(66,44,24,0.28)';
+    g.lineWidth = 1 * dpr;
+    g.beginPath();
+    g.moveTo(x + 4 * dpr, y + bh * 0.34);
+    g.lineTo(x + bw - 4 * dpr, y + bh * 0.34);
+    g.moveTo(x + 4 * dpr, y + bh * 0.72);
+    g.lineTo(x + bw - 4 * dpr, y + bh * 0.72);
+    g.stroke();
+  }
+  if (tag === 'tag:wood' || tag === 'tag:brass') {
+    g.fillStyle = tag === 'tag:brass' ? '#5E4418' : '#E0B44C';
+    for (const [rx, ry] of [
+      [x + 4 * dpr, y + 4 * dpr],
+      [x + bw - 4 * dpr, y + 4 * dpr],
+      [x + 4 * dpr, y + bh - 4 * dpr],
+      [x + bw - 4 * dpr, y + bh - 4 * dpr],
+    ]) {
+      g.beginPath();
+      g.arc(rx, ry, 1.5 * dpr, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+  if (tag === 'tag:wax') {
+    g.fillStyle = '#9E322C';
+    g.beginPath();
+    g.arc(x + 9 * dpr, yc, 5.2 * dpr, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = '#5E1A16';
+    g.lineWidth = 1 * dpr;
+    g.stroke();
+    g.fillStyle = '#E0B44C';
+    g.beginPath();
+    g.arc(x + 9 * dpr, yc, 1.6 * dpr, 0, Math.PI * 2);
+    g.fill();
+  }
+  if (tag === 'tag:royal') {
+    g.fillStyle = '#FFF0B8';
+    for (const sx of [x + 9 * dpr, x + bw - 9 * dpr]) {
+      g.beginPath();
+      g.arc(sx, yc, 1.8 * dpr, 0, Math.PI * 2);
+      g.fill();
+    }
   }
   if (tag === 'tag:chalk') {
     g.strokeStyle = 'rgba(242,235,224,0.12)';
@@ -78,9 +135,10 @@ export function renderNameTag({ name, isPlayer = false, botType = null, alert = 
     g.stroke();
   }
   if (isPlayer) {
-    g.fillStyle = PALETTE.mustard;
+    g.fillStyle = tag === 'tag:royal' || tag === 'tag:gilded' ? '#FFF0B8' : PALETTE.mustard;
+    const shift = tag === 'tag:kraft' || tag === 'tag:wax' ? extra : tag === 'tag:ribbon' || tag === 'tag:royal' ? 4 * dpr : 0;
     g.beginPath();
-    g.arc(x + padX + 2 * dpr + (tag === 'tag:kraft' ? extra : 0), yc, 3 * dpr, 0, Math.PI * 2);
+    g.arc(x + padX + 2 * dpr + shift, yc, 3 * dpr, 0, Math.PI * 2);
     g.fill();
   }
 
@@ -88,7 +146,7 @@ export function renderNameTag({ name, isPlayer = false, botType = null, alert = 
   g.fillStyle = look.text;
   g.textBaseline = 'middle';
   g.textAlign = 'left';
-  g.fillText(name, x + padX + dot + extra, yc + dpr);
+  g.fillText(name, x + padX + dot + (tag === 'tag:ribbon' || tag === 'tag:royal' ? 4 * dpr : extra), yc + dpr);
   return c;
 }
 
@@ -113,8 +171,8 @@ function tracePath(g, tag, x, y, bw, bh, yc, dpr) {
     g.closePath();
     return;
   }
-  if (tag === 'tag:ribbon') {
-    const n = 8 * dpr;
+  if (tag === 'tag:ribbon' || tag === 'tag:royal') {
+    const n = 7 * dpr;
     g.moveTo(x, y);
     g.lineTo(x + bw, y);
     g.lineTo(x + bw - n, yc);
@@ -124,7 +182,7 @@ function tracePath(g, tag, x, y, bw, bh, yc, dpr) {
     g.closePath();
     return;
   }
-  const r = (tag === 'tag:stamp' ? 2 : tag === 'tag:chalk' ? 6 : 6) * dpr;
+  const r = (tag === 'tag:stamp' || tag === 'tag:brass' ? 2 : 6) * dpr;
   g.moveTo(x + r, y);
   g.arcTo(x + bw, y, x + bw, y + bh, r);
   g.arcTo(x + bw, y + bh, x, y + bh, r);

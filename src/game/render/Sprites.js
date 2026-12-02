@@ -30,6 +30,9 @@ export class Sprites {
     /** Defer GPU uploads so round-start prewarm doesn't GC-hitch for ~20s. */
     this._deferPromote = false;
     this._promoteQ = [];
+    this.pendingPromotes = 0;
+    this._warmList = [];
+    this._warmIdx = 0;
   }
 
   clear() {
@@ -37,6 +40,8 @@ export class Sprites {
     this.prev = null;
     this.darkCache.clear();
     this._promoteQ.length = 0;
+    this._warmList = [];
+    this._warmIdx = 0;
   }
 
   setLevel(level) {
@@ -92,7 +97,6 @@ export class Sprites {
   prewarm(objects) {
     this.budget = Infinity;
     this._deferPromote = true;
-    // Unique keys only — 19k props share a few hundred sprites.
     const seen = new Set();
     for (let i = 0; i < objects.length; i++) {
       const o = objects[i];
@@ -103,8 +107,46 @@ export class Sprites {
     }
     this._deferPromote = false;
     this.prev = null;
-    // Seed a promote burst so the first view is GPU-resident without a storm.
     this._flushPromote(64);
+  }
+
+  /** Deduplicate unique sprite keys for incremental time-budgeted prewarm. */
+  planPrewarm(objects) {
+    const seen = new Set();
+    const list = [];
+    for (let i = 0; i < objects.length; i++) {
+      const o = objects[i];
+      if (seen.has(o.spriteKey)) continue;
+      seen.add(o.spriteKey);
+      if (!this.cache.has(o.spriteKey)) list.push(o);
+      if (seen.size >= 520) break;
+    }
+    this._warmList = list;
+    this._warmIdx = 0;
+    this.prev = null;
+    return list.length;
+  }
+
+  /** Build & promote a time-sliced chunk of planned sprites (keeps loading at 60 FPS). */
+  stepPrewarm(budgetMs = 6) {
+    const start = performance.now();
+    this.budget = Infinity;
+    this._deferPromote = true;
+    while (this._warmIdx < this._warmList.length) {
+      this.get(this._warmList[this._warmIdx++]);
+      if (performance.now() - start >= budgetMs) break;
+    }
+    this._deferPromote = false;
+    // Drain promotions in bounded bursts so GPU uploads finish before countdown.
+    this._flushPromote(24);
+    const builtDone = this._warmIdx >= this._warmList.length;
+    const done = builtDone && this._promoteQ.length === 0;
+    return {
+      done,
+      doneCount: this._warmIdx,
+      total: this._warmList.length,
+      queuedPromotes: this._promoteQ.length,
+    };
   }
 
   /** Spend leftover build budget re-baking the old level; drop it when done. */
@@ -127,32 +169,35 @@ export class Sprites {
       this._promoteQ.push(s);
       return;
     }
-    promote(s);
+    promote(s, this);
   }
 
   _flushPromote(n) {
     let left = n;
     while (left > 0 && this._promoteQ.length) {
-      promote(this._promoteQ.shift());
+      promote(this._promoteQ.shift(), this);
       left--;
     }
   }
 }
 
 /** Small canvases are re-uploaded on every draw; an ImageBitmap stays resident. */
-function promote(s) {
+function promote(s, owner) {
   if (typeof createImageBitmap !== 'function') return;
   if (s._promoting || (typeof ImageBitmap !== 'undefined' && s.canvas instanceof ImageBitmap)) return;
   s._promoting = true;
+  if (owner) owner.pendingPromotes++;
   const src = s.canvas;
   createImageBitmap(src).then(
     (bm) => {
       s._promoting = false;
+      if (owner) owner.pendingPromotes = Math.max(0, owner.pendingPromotes - 1);
       if (s.canvas === src) s.canvas = bm;
       else bm.close();
     },
     () => {
       s._promoting = false;
+      if (owner) owner.pendingPromotes = Math.max(0, owner.pendingPromotes - 1);
     }
   );
 }
@@ -316,13 +361,19 @@ function ellipse(ctx, cx, cy, rx, ry) {
 }
 
 /** Ground shadow for a box footprint: hull of footprint and its offset copy. */
+const MAX_SHADOW_H = 80;
+
+function shadowExt(h) {
+  const sh = Math.min(h, MAX_SHADOW_H);
+  return { dx: sh * SH_X, dy: sh * SH_Y * T };
+}
+
 function boxShadow(ctx, w, d, h, rng, cx = 0, cgy = 0) {
   const x0 = cx - w / 2;
   const x1 = cx + w / 2;
   const yb = (cgy - d / 2) * T;
   const yf = (cgy + d / 2) * T;
-  const dx = h * SH_X;
-  const dy = h * SH_Y * T;
+  const { dx, dy } = shadowExt(h);
   poly(ctx, [x0, yb, x1, yb, x1 + dx, yb + dy, x1 + dx, yf + dy, x0 + dx, yf + dy, x0, yf], rng, 0.8);
   ctx.fillStyle = SHADOW;
   ctx.fill();
@@ -1257,11 +1308,12 @@ function flatsSpec(v) {
   const d = 72;
   const H = [88, 96, 104, 112, 120][v];
   const walls = ['#C4A890', '#B86B52', '#D6CCB8', '#A9B5B6', '#B97A5E'];
+  const sh = shadowExt(H);
   return {
     x0: -w / 2 - 6,
     y0: -(H + 18) * HS - 8,
-    x1: w / 2 + 36,
-    y1: (d / 2) * T + 20,
+    x1: w / 2 + Math.ceil(sh.dx) + 8,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w, d, H, rng);
       const wall = walls[v];
@@ -1313,11 +1365,13 @@ function warehouseSpec(v) {
   const d = 90;
   const H = 48;
   const walls = ['#B8A890', '#A89F90', '#C4B49A'];
+  const f0 = faces(d, H);
+  const sh = shadowExt(H);
   return {
     x0: -w / 2 - 8,
-    y0: -70,
-    x1: w / 2 + 40,
-    y1: (d / 2) * T + 18,
+    y0: Math.floor(f0.bt - 34),
+    x1: w / 2 + Math.ceil(sh.dx) + 10,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w, d, H, rng);
       const wall = walls[v];
@@ -1356,11 +1410,12 @@ function schoolSpec(v) {
   const w = 130;
   const d = 90;
   const H = 56;
+  const sh = shadowExt(H);
   return {
     x0: -w / 2 - 6,
     y0: -86,
-    x1: w / 2 + 36,
-    y1: (d / 2) * T + 18,
+    x1: w / 2 + Math.ceil(sh.dx) + 8,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w, d, H, rng);
       const wall = v ? '#D6CCB8' : '#E2D3B8';
@@ -1392,11 +1447,12 @@ function hospitalSpec(v) {
   const w = 140;
   const d = 100;
   const H = 72;
+  const sh = shadowExt(H);
   return {
     x0: -w / 2 - 6,
     y0: -110,
-    x1: w / 2 + 40,
-    y1: (d / 2) * T + 20,
+    x1: w / 2 + Math.ceil(sh.dx) + 8,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w, d, H, rng);
       const wall = v ? '#D9E0DC' : '#E8DFD0';
@@ -1438,11 +1494,13 @@ function churchSpec(v) {
   const d = 100;
   const H = 56;
   const spire = v ? 70 : 90;
+  const ridge = -(H + 22) * HS;
+  const sh = shadowExt(H + 20);
   return {
     x0: -w / 2 - 8,
-    y0: -(H + spire) * HS - 6,
-    x1: w / 2 + 30,
-    y1: (d / 2) * T + 18,
+    y0: Math.floor(ridge - spire * HS - 14),
+    x1: w / 2 + Math.ceil(sh.dx) + 8,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w, d, H + 20, rng);
       const wall = v ? '#D6CCB8' : '#E8DCC8';
@@ -1500,11 +1558,12 @@ function skyscraperSpec(v) {
             { h: 0.22, s: 0.68 },
           ]
         : [{ h: 1, s: 1 }];
+  const sh = shadowExt(H);
   return {
     x0: -w / 2 - 10,
     y0: -(H + 48) * HS - 4,
-    x1: w / 2 + 42,
-    y1: (d / 2) * T + 22,
+    x1: (w + 6) / 2 + Math.ceil(sh.dx) + 8,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w + 6, d, H, rng);
       const wall = walls[v % walls.length];
@@ -1925,11 +1984,12 @@ function buildingSpec(v, sign) {
   const d = 110;
   const H = 118;
   const walls = ['#D6CCB8', '#B97A5E', '#E2D3B8', '#A9B5B6'];
+  const sh = shadowExt(H);
   return {
     x0: -w / 2 - 6,
     y0: -176,
-    x1: w / 2 + 50,
-    y1: d / 2 * T + 30,
+    x1: w / 2 + Math.ceil(sh.dx) + 8,
+    y1: (d / 2) * T + Math.ceil(sh.dy) + 8,
     draw(ctx, rng) {
       boxShadow(ctx, w, d, H, rng);
       const wall = walls[v];

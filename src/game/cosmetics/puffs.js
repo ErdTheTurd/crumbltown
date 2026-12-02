@@ -9,6 +9,12 @@ export const PUFF_FX = {
   smoke: { tones: ['#D6CFC2', '#B3AB9D', '#E9E4DA'], shape: 'blob', size: 2.2, lift: 0.45, gravity: -8, life: 1.6 },
   confetti: { tones: ['#C9952A', '#B86B52', '#4F7A62', '#5A8490', '#E8DCC8'], shape: 'rect', size: 0.9, lift: 1.25, gravity: 80, life: 1.2 },
   crumbs: { tones: ['#C9B8A0', '#8B6B4A', '#E8DCC8'], shape: 'crumb', size: 0.7, lift: 0.5, gravity: 110, life: 0.7 },
+  bubbles: { tones: ['#8EB8C4', '#B5D6DF', '#E8F4F7', '#D9C8E4'], shape: 'bubble', size: 1.05, lift: 0.75, gravity: -18, life: 1.35 },
+  petals: { tones: ['#E8A8B4', '#F4CED4', '#D97B8A', '#FBF6EC'], shape: 'petal', size: 1.05, lift: 0.9, gravity: 32, life: 1.3 },
+  sparks: { tones: ['#E0A030', '#D96830', '#F2D06B', '#B84A2A'], shape: 'spark', size: 0.85, lift: 1.35, gravity: 90, life: 0.9 },
+  coins: { tones: ['#D9A938', '#C9952A', '#F0CC68'], shape: 'coin', size: 1.0, lift: 1.3, gravity: 115, life: 1.1 },
+  stars: { tones: ['#E0B44C', '#FFF0B8', '#8EB8C4', '#D9A938'], shape: 'star', size: 1.1, lift: 1.1, gravity: 24, life: 1.35 },
+  ink: { tones: ['#2A241F', '#4A4038', '#3B4A58'], shape: 'splat', size: 0.9, lift: 0.6, gravity: 100, life: 0.85 },
 };
 
 const cache = new Map();
@@ -54,6 +60,81 @@ function paintPuff(shape, tone, i) {
     g.translate(16, 16);
     g.rotate(i * 0.9 + 0.3);
     g.fillRect(-6, -3, 12, 6);
+  } else if (shape === 'bubble') {
+    g.globalAlpha = 0.55;
+    g.beginPath();
+    g.arc(16, 16, 9, 0, Math.PI * 2);
+    g.fill();
+    g.globalAlpha = 0.85;
+    g.strokeStyle = '#3B5C6A';
+    g.lineWidth = 1.4;
+    g.stroke();
+    g.fillStyle = '#FFFFFF';
+    g.beginPath();
+    g.ellipse(12.5, 12.5, 2.6, 1.5, -0.6, 0, Math.PI * 2);
+    g.fill();
+  } else if (shape === 'petal') {
+    g.translate(16, 16);
+    g.rotate(i * 1.1);
+    g.beginPath();
+    g.moveTo(0, -9);
+    g.bezierCurveTo(7, -6, 7, 5, 0, 9);
+    g.bezierCurveTo(-7, 5, -7, -6, 0, -9);
+    g.closePath();
+    g.fill();
+    g.strokeStyle = 'rgba(130,62,74,0.35)';
+    g.lineWidth = 1;
+    g.stroke();
+  } else if (shape === 'spark') {
+    g.translate(16, 16);
+    g.rotate(i * 0.7);
+    g.beginPath();
+    g.moveTo(0, -10);
+    g.lineTo(3, 0);
+    g.lineTo(0, 10);
+    g.lineTo(-3, 0);
+    g.closePath();
+    g.fill();
+  } else if (shape === 'coin') {
+    g.beginPath();
+    g.arc(16, 16, 8.5, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = '#2A241F';
+    g.lineWidth = 1.6;
+    g.stroke();
+    g.strokeStyle = '#8F6A1C';
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.arc(16, 16, 5, 0, Math.PI * 2);
+    g.stroke();
+  } else if (shape === 'star') {
+    g.translate(16, 16);
+    g.rotate(i * 0.5);
+    g.beginPath();
+    for (let k = 0; k < 10; k++) {
+      const a = (k / 10) * Math.PI * 2 - Math.PI / 2;
+      const r = k % 2 === 0 ? 10 : 4.2;
+      const px = Math.cos(a) * r;
+      const py = Math.sin(a) * r;
+      if (k === 0) g.moveTo(px, py);
+      else g.lineTo(px, py);
+    }
+    g.closePath();
+    g.fill();
+    g.strokeStyle = 'rgba(42,36,31,0.55)';
+    g.lineWidth = 1.1;
+    g.stroke();
+  } else if (shape === 'splat') {
+    g.beginPath();
+    g.arc(16, 16, 5.5, 0, Math.PI * 2);
+    g.fill();
+    for (let k = 0; k < 5; k++) {
+      const a = rng() * Math.PI * 2;
+      const dist = 6 + rng() * 5;
+      g.beginPath();
+      g.arc(16 + Math.cos(a) * dist, 16 + Math.sin(a) * dist, 1.5 + rng() * 1.8, 0, Math.PI * 2);
+      g.fill();
+    }
   } else {
     g.beginPath();
     for (let k = 0; k < 6; k++) {

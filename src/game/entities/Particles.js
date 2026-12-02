@@ -160,6 +160,22 @@ export class ParticlePool {
     p.text = text;
   }
 
+  tooBigPop(x, y, r) {
+    const p = this._next();
+    p.alive = true;
+    p.kind = 'warn';
+    p.x = x;
+    p.y = y;
+    p.z = r * 0.65 + 16;
+    p.vx = 0;
+    p.vy = 0;
+    p.vz = 40;
+    p.life = 0;
+    p.maxLife = 0.85;
+    p.size = 1;
+    p.text = 'Too big!';
+  }
+
   update(dt) {
     for (let i = 0; i < MAX; i++) {
       const p = this.items[i];

@@ -27,12 +27,17 @@ export class Ground {
     this.bakedThisFrame = 0;
     this.maxChunks = MIN_CHUNKS;
     this.bakeBudget = 1;
+    this.pendingPromotes = 0;
+    this._warmPlan = [];
+    this._warmIdx = 0;
   }
 
   reset(world) {
     if (world === this.world && world.seed === this.seed) return;
     this.world = world;
     this.seed = world.seed;
+    this._warmPlan = [];
+    this._warmIdx = 0;
     for (const c of this.chunks.values()) this._release(c);
     this.chunks.clear();
   }
@@ -44,12 +49,46 @@ export class Ground {
     c.image = null;
   }
 
-  /** Bake every chunk in view at the renderer's level (right after a world starts). */
+  /** Bake every chunk in view at the renderer's level (sync helper). */
   warm(cam, level, rings = 2) {
     this.level = level;
-    // Extra rings during the ready countdown so the first seconds stay warm.
     const r = this._range(cam, Math.max(1, rings | 0));
     for (let j = r.j0; j <= r.j1; j++) for (let i = r.i0; i <= r.i1; i++) this._ensure(i, j, true);
+  }
+
+  /** Plan incremental ground baking around spawn for the lightweight loading screen. */
+  planWarm(cam, level, rings = 2) {
+    this.level = level;
+    const r = this._range(cam, Math.max(1, rings | 0));
+    const list = [];
+    const ci = (r.i0 + r.i1) / 2;
+    const cj = (r.j0 + r.j1) / 2;
+    for (let j = r.j0; j <= r.j1; j++) {
+      for (let i = r.i0; i <= r.i1; i++) {
+        list.push({ i, j, d: Math.hypot(i - ci, j - cj) });
+      }
+    }
+    list.sort((a, b) => a.d - b.d);
+    this._warmPlan = list;
+    this._warmIdx = 0;
+    return list.length;
+  }
+
+  /** Bake queued ground chunks inside `budgetMs` so loading stays at 60 FPS. */
+  stepWarm(budgetMs = 6) {
+    const start = performance.now();
+    this.bakedThisFrame = 0;
+    while (this._warmIdx < this._warmPlan.length) {
+      const item = this._warmPlan[this._warmIdx++];
+      const c = this._ensure(item.i, item.j, true);
+      if (c) c.used = this.frame + 1;
+      if (performance.now() - start >= budgetMs) break;
+    }
+    return {
+      done: this._warmIdx >= this._warmPlan.length,
+      doneCount: this._warmIdx,
+      total: this._warmPlan.length,
+    };
   }
 
   _range(cam, margin) {
@@ -87,8 +126,10 @@ export class Ground {
   _promote(c, canvas) {
     if (typeof createImageBitmap !== 'function') return;
     const gen = ++c.gen;
+    this.pendingPromotes++;
     createImageBitmap(canvas).then(
       (bm) => {
+        this.pendingPromotes = Math.max(0, this.pendingPromotes - 1);
         if (c.gen !== gen || c.image !== canvas) {
           bm.close();
           return;
@@ -96,21 +137,22 @@ export class Ground {
         c.image = bm;
         if (this.spare.length < 6) this.spare.push(canvas);
       },
-      () => {}
+      () => {
+        this.pendingPromotes = Math.max(0, this.pendingPromotes - 1);
+      }
     );
   }
 
   /**
    * `level` is the bake scale (device px per world unit), `z` the zoom actually
    * drawn; when they match chunks are blitted 1:1 at whole-pixel offsets.
-   * `earlyBoost` raises the per-frame bake budget while the player is still
-   * exploring cold chunks (first ~20s).
    */
-  draw(ctx, cam, z, level, ox, oy, earlyBoost = false) {
+  draw(ctx, cam, z, level, ox, oy) {
     this.frame++;
     this.bakedThisFrame = 0;
     this.level = level;
-    this.bakeBudget = earlyBoost ? (z === level ? 5 : 3) : z === level ? 2 : 1;
+    // Always cap runtime background baking to 1 chunk/frame so gameplay holds 60 FPS.
+    this.bakeBudget = 1;
     const r = this._range(cam, 0);
     const exact = z === level;
     for (let j = r.j0; j <= r.j1; j++) {
@@ -426,9 +468,11 @@ function paintGround(g, world, x0, y0, x1, y1) {
       paintDecor(g, d, mulberry32(hash2(b.seed, k)));
     }
   }
+  // Draw river, bridges, and rail over lot fills so corridors stay continuous.
+  paintCorridors(g, world, x0, y0, x1, y1);
 }
 
-/** Soft plazas, diagonal avenues, river and rail so the town is not a tiled waffle. */
+/** Soft plazas and diagonal avenues at street level so the town is not a tiled waffle. */
 function paintCharacterStreets(g, world, x0, y0, x1, y1) {
   const { ctx, pat } = g;
   const { N, M, C } = LAYOUT;
@@ -454,89 +498,6 @@ function paintCharacterStreets(g, world, x0, y0, x1, y1) {
   }
 
   const feats = world.features || {};
-  // Wide curving river corridor with bridges.
-  const river = feats.river || [];
-  const riverW = feats.riverWidth || 78;
-  if (river.length > 1) {
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    // Bank shadow
-    ctx.strokeStyle = 'rgba(70,96,88,0.35)';
-    ctx.lineWidth = riverW + 18;
-    ctx.beginPath();
-    ctx.moveTo(river[0].x, river[0].y);
-    for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
-    ctx.stroke();
-    // Deep water body
-    ctx.strokeStyle = 'rgba(88,132,148,0.95)';
-    ctx.lineWidth = riverW;
-    ctx.beginPath();
-    ctx.moveTo(river[0].x, river[0].y);
-    for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
-    ctx.stroke();
-    // Highlight channel
-    ctx.strokeStyle = 'rgba(150,186,190,0.7)';
-    ctx.lineWidth = riverW * 0.42;
-    ctx.beginPath();
-    ctx.moveTo(river[0].x, river[0].y);
-    for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
-    ctx.stroke();
-  }
-  const bridges = feats.bridges || [];
-  for (let i = 0; i < bridges.length; i++) {
-    const br = bridges[i];
-    if (!overlaps(x0, y0, x1, y1, br.x - 60, br.y - 60, br.x + 60, br.y + 60)) continue;
-    ctx.save();
-    ctx.translate(br.x, br.y);
-    ctx.rotate(br.rot || 0);
-    const bw = br.w || 92;
-    const bh = br.h || 28;
-    ctx.fillStyle = 'rgba(160,148,128,0.95)';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.rect(-bw / 2, -bh / 2, bw, bh);
-    ctx.fill();
-    ctx.stroke();
-    // Deck planks
-    ctx.strokeStyle = 'rgba(90,78,68,0.45)';
-    ctx.lineWidth = 1.2;
-    for (let p = -bw / 2 + 8; p < bw / 2 - 4; p += 10) {
-      ctx.beginPath();
-      ctx.moveTo(p, -bh / 2 + 2);
-      ctx.lineTo(p, bh / 2 - 2);
-      ctx.stroke();
-    }
-    // Railings
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(-bw / 2, -bh / 2);
-    ctx.lineTo(bw / 2, -bh / 2);
-    ctx.moveTo(-bw / 2, bh / 2);
-    ctx.lineTo(bw / 2, bh / 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-  // Rail cutting through town.
-  const rail = feats.rail || [];
-  if (rail.length > 1) {
-    ctx.strokeStyle = 'rgba(90,78,68,0.7)';
-    ctx.lineWidth = 10;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(rail[0].x, rail[0].y);
-    for (let i = 1; i < rail.length; i++) ctx.lineTo(rail[i].x, rail[i].y);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(200,188,168,0.55)';
-    ctx.lineWidth = 2.2;
-    ctx.setLineDash([10, 12]);
-    ctx.beginPath();
-    ctx.moveTo(rail[0].x, rail[0].y);
-    for (let i = 1; i < rail.length; i++) ctx.lineTo(rail[i].x, rail[i].y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
   // Seeded + world avenues (diagonal / curving).
   const avenues = feats.avenues || [];
   for (let k = 0; k < avenues.length; k++) {
@@ -568,6 +529,136 @@ function paintCharacterStreets(g, world, x0, y0, x1, y1) {
     ctx.moveTo(xA, yA);
     ctx.quadraticCurveTo(cpx, cpy, xB, yB);
     ctx.stroke();
+  }
+}
+
+/** Continuous river + bridges + rail drawn above lot fills so they never clip into strips. */
+function paintCorridors(g, world, x0, y0, x1, y1) {
+  const { ctx } = g;
+  const feats = world.features || {};
+  g.flat();
+
+  // Rail cutting through town.
+  const rail = feats.rail || [];
+  if (rail.length > 1) {
+    ctx.strokeStyle = 'rgba(90,78,68,0.72)';
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(rail[0].x, rail[0].y);
+    for (let i = 1; i < rail.length; i++) ctx.lineTo(rail[i].x, rail[i].y);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(200,188,168,0.6)';
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([10, 12]);
+    ctx.beginPath();
+    ctx.moveTo(rail[0].x, rail[0].y);
+    for (let i = 1; i < rail.length; i++) ctx.lineTo(rail[i].x, rail[i].y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Wide multi-lane curving river corridor with stone embankments and ripples.
+  const river = feats.river || [];
+  const riverW = feats.riverWidth || 175;
+  if (river.length > 1) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const traceRiver = () => {
+      ctx.beginPath();
+      ctx.moveTo(river[0].x, river[0].y);
+      for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
+    };
+    // Outer stone quay / promenade
+    ctx.strokeStyle = '#CFC3AE';
+    ctx.lineWidth = riverW + 30;
+    traceRiver();
+    ctx.stroke();
+    // Quay inner ink rim
+    ctx.strokeStyle = 'rgba(42,36,31,0.48)';
+    ctx.lineWidth = riverW + 8;
+    traceRiver();
+    ctx.stroke();
+    // Deep river water
+    ctx.strokeStyle = '#4F879B';
+    ctx.lineWidth = riverW;
+    traceRiver();
+    ctx.stroke();
+    // Mid-channel sunlit band
+    ctx.strokeStyle = 'rgba(136,188,200,0.72)';
+    ctx.lineWidth = riverW * 0.56;
+    traceRiver();
+    ctx.stroke();
+    // Center bright shimmer
+    ctx.strokeStyle = 'rgba(196,224,230,0.42)';
+    ctx.lineWidth = riverW * 0.22;
+    traceRiver();
+    ctx.stroke();
+    // Subtle current ripple dashes
+    ctx.strokeStyle = 'rgba(240,248,250,0.5)';
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([22, 34]);
+    traceRiver();
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Wide road bridges spanning the river.
+  const bridges = feats.bridges || [];
+  for (let i = 0; i < bridges.length; i++) {
+    const br = bridges[i];
+    const bw = br.w || riverW + 46;
+    const bh = br.h || 46;
+    const reach = bw * 0.55 + 40;
+    if (!overlaps(x0, y0, x1, y1, br.x - reach, br.y - reach, br.x + reach, br.y + reach)) continue;
+    ctx.save();
+    ctx.translate(br.x, br.y);
+    ctx.rotate(br.rot || 0);
+    // Drop shadow onto water
+    ctx.fillStyle = 'rgba(28,44,54,0.28)';
+    ctx.fillRect(-bw / 2 + 5, -bh / 2 + 7, bw, bh);
+    // Stone abutments at each bank
+    ctx.fillStyle = '#D8CCB8';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.6;
+    ctx.fillRect(-bw / 2 - 4, -bh / 2 - 4, 16, bh + 8);
+    ctx.strokeRect(-bw / 2 - 4, -bh / 2 - 4, 16, bh + 8);
+    ctx.fillRect(bw / 2 - 12, -bh / 2 - 4, 16, bh + 8);
+    ctx.strokeRect(bw / 2 - 12, -bh / 2 - 4, 16, bh + 8);
+    // Sidewalk strips + asphalt road deck
+    ctx.fillStyle = '#CFC3AE';
+    ctx.fillRect(-bw / 2, -bh / 2, bw, bh);
+    ctx.fillStyle = PALETTE.asphalt;
+    ctx.fillRect(-bw / 2, -bh / 2 + 7, bw, bh - 14);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+    // Center road lane dashes
+    ctx.strokeStyle = 'rgba(244,236,214,0.82)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([12, 10]);
+    ctx.beginPath();
+    ctx.moveTo(-bw / 2 + 10, 0);
+    ctx.lineTo(bw / 2 - 10, 0);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Stone parapets + corner pillars
+    ctx.fillStyle = '#E6DCC8';
+    ctx.fillRect(-bw / 2, -bh / 2 - 4, bw, 5);
+    ctx.fillRect(-bw / 2, bh / 2 - 1, bw, 5);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(-bw / 2, -bh / 2 - 4, bw, 5);
+    ctx.strokeRect(-bw / 2, bh / 2 - 1, bw, 5);
+    for (const px of [-bw / 2 + 6, 0, bw / 2 - 6]) {
+      ctx.fillStyle = '#EFE6D6';
+      ctx.fillRect(px - 3, -bh / 2 - 5, 6, 7);
+      ctx.strokeRect(px - 3, -bh / 2 - 5, 6, 7);
+      ctx.fillRect(px - 3, bh / 2 - 2, 6, 7);
+      ctx.strokeRect(px - 3, bh / 2 - 2, 6, 7);
+    }
+    ctx.restore();
   }
 }
 

@@ -123,11 +123,19 @@ async function runProfile(name, viewport, touch) {
   check(`${name}: title shows wallet`, /0 coins/.test(wallet0), wallet0);
   await shot('1-title');
 
-  // Shop from title: nothing owned beyond the free set, cookie not affordable.
+  // Shop from title: Upgrades is the first tab; check unaffordable upgrade + mobile overflow.
   if (touch) await page.tap('#btn-shop');
   else await page.click('#btn-shop');
   await page.waitForSelector('#shop-screen:not(.hidden)');
   await sleep(300);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  check(`${name}: shop has no horizontal overflow`, overflow <= 1, `overflow=${overflow}px`);
+
+  await page.click('#shop-grid [data-id="upg:size"]');
+  const upgLocked = await shopDetail(page);
+  check(`${name}: unaffordable upgrade is locked`, upgLocked.disabled && /Need 120 more/.test(upgLocked.action), upgLocked.action);
+
+  await tab(page, 'skin');
   await page.click('#shop-grid [data-id="skin:cookie"]');
   const cheap = await shopDetail(page);
   check(`${name}: unaffordable item is locked`, cheap.disabled && /Need 150 more/.test(cheap.action), cheap.action);
@@ -135,8 +143,8 @@ async function runProfile(name, viewport, touch) {
   await page.click('#btn-shop-back');
   await page.waitForSelector('#title-screen:not(.hidden)');
 
-  // Earn coins from real rounds until the two planned purchases are affordable.
-  const target = 270;
+  // Earn coins from real rounds until planned purchases (upgrade + boost + two cosmetics) are affordable.
+  const target = 470;
   let rounds = 0;
   let coins = 0;
   let totalEarned = 0;
@@ -171,11 +179,40 @@ async function runProfile(name, viewport, touch) {
       await page.waitForSelector('#title-screen:not(.hidden)');
     }
   }
-  check(`${name}: earned enough for two purchases`, coins >= target, `coins ${coins} after ${rounds} round(s)`);
+  check(`${name}: earned enough for upgrades, boost, and cosmetics`, coins >= target, `coins ${coins} after ${rounds} round(s)`);
 
-  // Buy and equip from results → shop.
+  // Buy upgrade, boost, and cosmetics from results → shop.
   await page.click('#btn-results-shop');
   await page.waitForSelector('#shop-screen:not(.hidden)');
+
+  // 1) Buy upgrade (Starting Size Lv 1 = 120c)
+  await tab(page, 'upgrade');
+  await page.click('#shop-grid [data-id="upg:size"]');
+  const metaBefore = await page.textContent('#shop-meta');
+  await page.click('#shop-action');
+  const afterUpg = await profile(page);
+  const metaAfter = await page.textContent('#shop-meta');
+  check(
+    `${name}: buy Starting Size Lv 1`,
+    afterUpg.upgrades['upg:size'] === 1 && /→/.test(metaBefore) && metaAfter !== metaBefore,
+    `${metaBefore} | after: ${metaAfter}`,
+  );
+  await shot('5a-shop-upgrades');
+
+  // 2) Buy & arm Head Start boost (60c)
+  await tab(page, 'boost');
+  await page.click('#shop-grid [data-id="boost:headstart"]');
+  await page.click('#shop-action');
+  const afterBoost = await profile(page);
+  check(
+    `${name}: buy & auto-arm Head Start boost`,
+    afterBoost.boosts['boost:headstart'] === 1 && afterBoost.armedBoosts.includes('boost:headstart'),
+    `stock=${afterBoost.boosts['boost:headstart']}, armed=${JSON.stringify(afterBoost.armedBoosts)}`,
+  );
+  await shot('5b-shop-boosts');
+
+  // 3) Buy & equip Cookie skin (150c)
+  await tab(page, 'skin');
   await page.click('#shop-grid [data-id="skin:cookie"]');
   const coinsBefore = (await profile(page)).coins;
   await page.click('#shop-action');
@@ -202,15 +239,27 @@ async function runProfile(name, viewport, touch) {
   );
   await shot('6-shop-ticket');
 
-  // Play with the look and confirm it is what the round uses.
+  // Play with the look + upgrade + armed boost and confirm they take effect and boost consumes 1 stock.
   await page.click('#btn-shop-back');
   await page.waitForSelector('#results-screen:not(.hidden)');
   await page.click('#btn-menu');
   await page.waitForSelector('#title-screen:not(.hidden)');
+  const titleBoostArmed = await page.$eval('#title-boosts [data-boost="boost:headstart"]', (el) => el.classList.contains('armed'));
+  check(`${name}: title boost bar shows armed Head Start`, titleBoostArmed);
   await page.click('#btn-play');
   await page.waitForSelector('#hud:not(.hidden)');
-  const cosmetics = await page.evaluate(() => window.__crumbltown.world.player.cosmetics);
-  check(`${name}: round uses equipped look`, cosmetics.skin === 'skin:cookie' && cosmetics.tag === 'tag:ticket', JSON.stringify(cosmetics));
+  const roundState = await page.evaluate(() => ({
+    cosmetics: window.__crumbltown.world.player.cosmetics,
+    startRadius: window.__crumbltown.world.player.radius,
+    mods: window.__crumbltown.world.player.mods,
+    headstartStock: window.__crumbltown.profile.boostCount('boost:headstart'),
+  }));
+  check(`${name}: round uses equipped look`, roundState.cosmetics.skin === 'skin:cookie' && roundState.cosmetics.tag === 'tag:ticket', JSON.stringify(roundState.cosmetics));
+  check(
+    `${name}: round applies upgrade + consumes Head Start boost`,
+    roundState.startRadius >= 27.5 && roundState.headstartStock === 0,
+    `startR=${roundState.startRadius.toFixed(1)}, remainingStock=${roundState.headstartStock}`,
+  );
   await sleep(2500);
   await steer(page, 2500, touch);
   await shot('7-ingame-cookie-ticket');
@@ -241,6 +290,7 @@ async function runProfile(name, viewport, touch) {
   check(`${name}: title wallet matches saved coins`, walletNow.includes(String(saved.coins)), walletNow);
   if (touch) await page.tap('#btn-shop');
   else await page.click('#btn-shop');
+  await tab(page, 'skin');
   await page.click('#shop-grid [data-id="skin:cookie"]');
   check(`${name}: shop shows cookie equipped after reload`, (await shopDetail(page)).action === 'Equipped');
   await page.click('#btn-shop-back');
@@ -269,6 +319,7 @@ async function runProfile(name, viewport, touch) {
     return { coins: p.coins, skin: p.equippedId('skin'), ownsCookie: p.owns('skin:cookie') };
   });
   check(`${name}: migrates stale equipped cookie`, stale.skin === 'skin:classic' && !stale.ownsCookie && stale.coins === 14, JSON.stringify(stale));
+  await tab(page, 'skin');
   await page.click('#shop-grid [data-id="skin:cookie"]');
   check(`${name}: stale cookie is not Equipped in UI`, (await shopDetail(page)).action !== 'Equipped');
   await page.click('#btn-shop-back');
