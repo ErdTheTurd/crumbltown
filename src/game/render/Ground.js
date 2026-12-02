@@ -172,11 +172,14 @@ export class Ground {
     }
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!this.patterns) this.patterns = makePatterns(ctx);
+    const pats = this.patterns;
     const wx0 = i * CHUNK;
     const wy0 = j * CHUNK;
     const g = {
       ctx,
-      pat: this.patterns,
+      pat: pats[0],
+      /** Each block/decor picks one of the pattern variants, so the same tile never lines up across the town. */
+      pvar: (rng) => pats[(rng() * pats.length) | 0],
       // flat: world coords, y foreshortened by the transform
       flat() {
         ctx.setTransform(level, 0, 0, level * T, -wx0 * level, -wy0 * T * level);
@@ -207,12 +210,21 @@ function tile(size, draw) {
   return c;
 }
 
+/** Tile orientation/offset variants: rotated, mirrored and shifted so repeats don't line up. */
+const PAT_VARIANTS = [
+  { rot: 0, dx: 0, dy: 0, flip: 1 },
+  { rot: 90, dx: 17, dy: 41, flip: 1 },
+  { rot: 0, dx: 33, dy: 9, flip: -1 },
+  { rot: 180, dx: 49, dy: 27, flip: 1 },
+];
+
 function makePatterns(ctx) {
-  const mk = (canvas) => {
-    const p = ctx.createPattern(canvas, 'repeat');
-    if (p.setTransform) p.setTransform(new DOMMatrix([0.5, 0, 0, 0.5, 0, 0]));
-    return p;
-  };
+  const mk = (canvas) =>
+    PAT_VARIANTS.map((v) => {
+      const p = ctx.createPattern(canvas, 'repeat');
+      if (p.setTransform) p.setTransform(new DOMMatrix().translate(v.dx, v.dy).rotate(v.rot).scale(0.5 * v.flip, 0.5));
+      return p;
+    });
   const asphalt = tile(64, (g, s, rng) => {
     g.fillStyle = '#9C9487';
     g.fillRect(0, 0, s, s);
@@ -325,7 +337,7 @@ function makePatterns(ctx) {
       g.fillRect(rng() * s, rng() * s, 1, 1);
     }
   });
-  return {
+  const sets = {
     asphalt: mk(asphalt),
     lot: mk(lot),
     slab: mk(slab),
@@ -335,6 +347,7 @@ function makePatterns(ctx) {
     lawn: mk(lawn),
     grass: mk(grass),
   };
+  return PAT_VARIANTS.map((_, i) => Object.fromEntries(Object.entries(sets).map(([k, arr]) => [k, arr[i]])));
 }
 
 /* ------------------------------------------------------------------ */
@@ -392,7 +405,7 @@ function paintGround(g, world, x0, y0, x1, y1) {
     if (!overlaps(x0, y0, x1, y1, bx0 - 4, by0 - 4, bx1 + 4, by1 + 8)) continue;
     // sidewalk + curb
     g.flat();
-    ctx.fillStyle = g.pat.walk;
+    ctx.fillStyle = g.pvar(mulberry32(b.seed ^ 0x51)).walk;
     ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
     g.upright();
     ctx.fillStyle = '#9C9282';
@@ -635,7 +648,8 @@ function wobblyRect(ctx, x, y, w, h, rng, j = 1) {
 }
 
 function paintDecor(g, d, rng) {
-  const { ctx, pat } = g;
+  const { ctx } = g;
+  const pat = g.pvar(rng);
   switch (d.t) {
     case 'lawn': {
       g.flat();
@@ -747,6 +761,50 @@ function paintDecor(g, d, rng) {
       ctx.stroke();
       break;
     }
+    case 'stadium': {
+      g.flat();
+      const { cx, cy, rx, ry } = d;
+      ctx.fillStyle = '#B5684C';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx + 10, ry + 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = pat.grass;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx - 8, ry - 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(246,238,222,0.9)';
+      ctx.lineWidth = 1.6;
+      for (const k of [3, -3]) {
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx + k, ry + k, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      const sy = cy - ry - 30;
+      const w = rx * 1.4;
+      const x0 = cx - w / 2;
+      ctx.fillStyle = '#7A5A4A';
+      ctx.fillRect(x0, sy, w, 22);
+      const cell = w / 18;
+      for (let row = 0; row < 4; row++) {
+        for (let k = 0; k < 18; k++) {
+          const pick = (k + row * 2) % 4;
+          ctx.fillStyle = pick === 0 ? PALETTE.mustard : pick === 1 ? '#3F7A6A' : pick === 2 ? '#C45A4A' : '#E8DCC8';
+          ctx.fillRect(x0 + k * cell + 0.5, sy + 2 + row * 4.5, cell - 1.2, 3);
+        }
+      }
+      break;
+    }
+    case 'rails': {
+      g.flat();
+      ctx.fillStyle = 'rgba(190,178,156,0.8)';
+      ctx.fillRect(d.x, d.y, d.w, d.h);
+      ctx.fillStyle = '#5E4632';
+      for (let x = d.x + 2; x < d.x + d.w - 2; x += 7) ctx.fillRect(x, d.y + 2, 2.4, d.h - 4);
+      ctx.fillStyle = '#8E8A84';
+      ctx.fillRect(d.x, d.y + d.h * 0.3, d.w, 1.3);
+      ctx.fillRect(d.x, d.y + d.h * 0.7, d.w, 1.3);
+      break;
+    }
     case 'pond': {
       g.flat();
       ctx.fillStyle = '#5F8C88';
@@ -802,6 +860,52 @@ function paintDecor(g, d, rng) {
       ctx.strokeStyle = '#D6C6A6';
       ctx.lineWidth = d.w;
       ctx.stroke();
+      break;
+    }
+    case 'field': {
+      g.flat();
+      const tones = ['#B9A56E', '#8FA060', '#A88A5A'];
+      ctx.fillStyle = tones[d.tone % tones.length];
+      wobblyRect(ctx, d.x, d.y, d.w, d.h, rng, 0.6);
+      ctx.fill();
+      inked(ctx, 0.35, 0.8);
+      ctx.strokeStyle = 'rgba(70,56,36,0.3)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      const rows = d.rows || 8;
+      for (let k = 1; k < rows; k++) {
+        const y = d.y + (d.h * k) / rows + (rng() - 0.5);
+        ctx.moveTo(d.x + 3, y);
+        ctx.lineTo(d.x + d.w - 3, y + (rng() - 0.5) * 1.5);
+      }
+      ctx.stroke();
+      break;
+    }
+    case 'barn': {
+      g.upright();
+      const x = d.x;
+      const base = d.y * T;
+      const w = 46;
+      const h = 26;
+      const roof = 18;
+      ctx.fillStyle = 'rgba(42,36,31,0.2)';
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2, base + 2, w * 0.62, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#9E4B3C';
+      ctx.fillRect(x, base - h, w, h);
+      ctx.fillStyle = '#4E4A47';
+      ctx.beginPath();
+      ctx.moveTo(x - 4, base - h);
+      ctx.lineTo(x + w / 2, base - h - roof);
+      ctx.lineTo(x + w + 4, base - h);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#3A2E28';
+      ctx.fillRect(x + w / 2 - 6, base - 14, 12, 14);
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(x, base - h, w, h);
       break;
     }
     case 'fence':
