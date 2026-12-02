@@ -8,7 +8,7 @@ import { KINDS } from './entities/kinds.js';
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
 
-const MAX_OBJECTS = 5200;
+const MAX_OBJECTS = 6800;
 
 /** Town grid: N×N blocks, streets on every cell boundary. */
 export const LAYOUT = (() => {
@@ -96,6 +96,7 @@ export class World {
 
     this._generate();
     this._edgeScatter(mulberry32(this.seed ^ 0xe06e));
+    this._fillStreetFurniture(mulberry32(this.seed ^ 0xf1a7));
     this.objects.sort((a, b) => a.key - b.key);
     let md = 0;
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
@@ -284,8 +285,10 @@ export class World {
         this._place('tree', driveRight ? fx0 + 14 : fx1 - 14, yardEnd - 14, rng, null, -6);
         if (rng() < 0.6) this._place('planter', doorX + (driveRight ? 13 : -13), front + 8, rng, null, 1);
         if (rng() < 0.55) this._place('person', fx0 + rng() * fw, front + 14 + rng() * 40, rng, null, 1);
-        if (rng() < 0.3) this._place('bike', dx + 14, front + 14, rng, null, 1);
-        if (rng() < 0.25) this._place('bench', (fx0 + fx1) / 2, front + 22, rng, null, 1);
+        if (rng() < 0.35) this._place('bike', dx + 14, front + 14, rng, null, 1);
+        if (rng() < 0.3) this._place('bench', (fx0 + fx1) / 2, front + 22, rng, null, 1);
+        if (rng() < 0.55) this._place('mailbox', doorX + (driveRight ? -16 : 16), front + 4, rng, null, 1);
+        if (fw > 36 && rng() < 0.35) this._place('cafe', fx0 + fw * 0.45, front + 28, rng, null, 1);
         for (let k = 0; k < 2; k++) this._place('crumb', fx0 + rng() * fw, front + 10 + rng() * 60, rng, null, 1);
       }
     }
@@ -312,14 +315,17 @@ export class World {
     shopRow(b.y0 + 42, 0);
     shopRow(b.y1 - 44, 3);
 
-    // shopfront strip: crowds, planters, benches
+    // shopfront strip: crowds, planters, benches, cafe tables
     const sy0 = b.y0 + 86;
     for (let c = 0; c < 3; c++) {
       const cx = b.x0 + lotW * (c + 0.5);
       for (let k = 0; k < 4; k++) this._place('person', cx - 50 + rng() * 100, sy0 + 4 + rng() * 26, rng, null, 1);
       this._place('planter', cx - 44, sy0 + 6, rng, null, 1);
+      this._place('cafe', cx - 18, sy0 + 22, rng, null, 1);
+      if (rng() < 0.55) this._place('cafe', cx + 12, sy0 + 30, rng, null, 1);
       if (rng() < 0.5) this._place('bench', cx + 30, sy0 + 26, rng, null, 1);
       else this._place('bike', cx + 34, sy0 + 26, rng, null, 1);
+      if (rng() < 0.5) this._place('mailbox', cx + 48, sy0 + 4, rng, null, 1);
     }
     for (let c = 1; c < 3; c++) this._place('lamp', b.x0 + lotW * c, sy0 + 8, rng, null, 0);
 
@@ -594,9 +600,13 @@ export class World {
         const p = s.h ? [b.x0 + t * L, s.curb] : [s.curb, b.y0 + t * L];
         this._place('lamp', p[0], p[1], rng, null, 0);
       }
-      if (rng() < 0.5) {
+      if (rng() < 0.55) {
         const p = at(0.3 + rng() * 0.4, (rng() - 0.5) * 6);
         this._place('hydrant', p[0], p[1], rng, null, 1);
+      }
+      if (rng() < 0.45) {
+        const p = at(0.12 + rng() * 0.2, (rng() - 0.5) * 5);
+        this._place('mailbox', p[0], p[1], rng, null, 1);
       }
       const clusters = busy ? 5 : 2;
       for (let c = 0; c < clusters; c++) {
@@ -607,12 +617,66 @@ export class World {
           this._place('person', p[0], p[1], rng, null, 0.5);
         }
       }
-      const extras = busy ? 3 : 1 + ((rng() * 2) | 0);
+      const extras = busy ? 5 : 2 + ((rng() * 2) | 0);
       for (let k = 0; k < extras; k++) {
         const roll = rng();
-        const kind = s.h ? (roll < 0.35 ? 'bench' : roll < 0.6 ? 'bike' : 'planter') : roll < 0.5 ? 'planter' : 'bike';
+        const kind =
+          roll < 0.22
+            ? 'bench'
+            : roll < 0.4
+              ? 'bike'
+              : roll < 0.58
+                ? 'planter'
+                : roll < 0.72
+                  ? 'mailbox'
+                  : roll < 0.86
+                    ? 'cafe'
+                    : 'hydrant';
         const p = at(0.08 + rng() * 0.84, 0);
-        this._place(kind, p[0], p[1], rng, null, 1);
+        this._place(kind, p[0], p[1], rng, kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null, 1);
+      }
+    }
+  }
+
+  /**
+   * Pack dead lots / plazas / parks with small street furniture so zoomed-out
+   * city blocks still read busy.
+   */
+  _fillStreetFurniture(rng) {
+    const small = ['bench', 'hydrant', 'mailbox', 'planter', 'bike', 'cafe', 'cafe', 'planter', 'crumb'];
+    for (const b of this.blocks) {
+      const L = b.x1 - b.x0;
+      const H = b.y1 - b.y0;
+      const dens =
+        b.type === 'park' || b.type === 'civic' || b.type === 'market'
+          ? 22
+          : b.type === 'parking' || b.type === 'main'
+            ? 14
+            : b.type === 'houses'
+              ? 8
+              : 12;
+      let placed = 0;
+      for (let t = 0; t < dens * 3 && placed < dens; t++) {
+        const x = b.x0 + 10 + rng() * (L - 20);
+        const y = b.y0 + 10 + rng() * (H - 20);
+        const kind = small[(rng() * small.length) | 0];
+        const opts = kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null;
+        const gap = kind === 'crumb' ? 0.5 : 1.2;
+        if (this._place(kind, x, y, rng, opts, gap)) placed++;
+      }
+    }
+    // Intersection pocket props — fill the open asphalt corners.
+    const { N, M, C, SHW } = LAYOUT;
+    for (let j = 0; j <= N; j++) {
+      for (let i = 0; i <= N; i++) {
+        const ix = M + i * C;
+        const iy = M + j * C;
+        for (let k = 0; k < 3; k++) {
+          const a = rng() * Math.PI * 2;
+          const d = SHW + 8 + rng() * 26;
+          const kind = small[(rng() * (small.length - 1)) | 0];
+          this._place(kind, ix + Math.cos(a) * d, iy + Math.sin(a) * d, rng, null, 1);
+        }
       }
     }
   }

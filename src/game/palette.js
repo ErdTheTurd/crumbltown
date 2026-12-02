@@ -30,6 +30,8 @@ export const PALETTE = {
   cone: '#D9792F',
   coneStripe: '#F2E8D8',
   hydrant: '#C0453A',
+  mailbox: '#3F6E8A',
+  cafe: '#E8DCC8',
   bench: '#6E533E',
   bike: '#3D6B8A',
   carBody: ['#6B8FA3', '#C4785A', '#7A8B5C', '#B89A4A', '#8A6B7A'],

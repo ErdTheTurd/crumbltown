@@ -475,6 +475,58 @@ const SPECS = {
     },
   }),
 
+  mailbox: (def, v) => ({
+    x0: -7,
+    y0: -18,
+    x1: 12,
+    y1: 6,
+    draw(ctx, rng) {
+      blobShadow(ctx, 12, 4, rng);
+      const blue = v ? '#2F5A72' : PALETTE.mailbox;
+      stroke(ctx, [0, -1, 0, -8], 1.6, '#5A4E44', rng, 0.1);
+      rect(ctx, -4.5, -16, 9, 8, rng, 0.25);
+      paint(ctx, blue, 0.85);
+      rect(ctx, -3.2, -14.5, 6.4, 3.2, rng, 0.15);
+      paint(ctx, shade(blue, 0.75), 0.6);
+      ctx.fillStyle = PALETTE.mustard;
+      ellipse(ctx, 3.2, -12.2, 1.2, 1.2);
+      ctx.fill();
+      stroke(ctx, [4.5, -12, 7, -14], 1.1, '#C0453A', rng, 0.1);
+    },
+  }),
+
+  cafe: (def, v) => ({
+    x0: -11,
+    y0: -12,
+    x1: 14,
+    y1: 7,
+    draw(ctx, rng) {
+      boxShadow(ctx, 14, 14, 6, rng);
+      const cloth = [PALETTE.cafe, '#F2E8D8', '#D9CDB8'][v];
+      const topY = -5.2;
+      ellipse(ctx, 0, topY, 7.2, 3.6);
+      paint(ctx, cloth, 0.85);
+      stroke(ctx, [0, topY, 0, -0.6], 1.2, '#5A4E44', rng, 0.1);
+      const seat = '#6E533E';
+      rect(ctx, -9.2, topY + 1.2, 3.8, 2.4, rng, 0.2);
+      paint(ctx, seat, 0.7);
+      rect(ctx, 5.4, topY + 1.2, 3.8, 2.4, rng, 0.2);
+      paint(ctx, seat, 0.7);
+      stroke(ctx, [-7.4, topY + 3.4, -7.4, -0.4], 1, '#3E3833', rng, 0.1);
+      stroke(ctx, [7.2, topY + 3.4, 7.2, -0.4], 1, '#3E3833', rng, 0.1);
+      if (v === 0) {
+        ellipse(ctx, 0, topY - 1.4, 1.3, 1);
+        paint(ctx, '#8B6548', 0.6);
+      } else if (v === 1) {
+        ctx.fillStyle = PALETTE.awning;
+        ellipse(ctx, -1.5, topY - 0.8, 1, 0.8);
+        ctx.fill();
+        ellipse(ctx, 1.6, topY - 0.8, 1, 0.8);
+        ctx.fill();
+      }
+    },
+  }),
+
   person: (def, v) => ({
     x0: -8,
     y0: v % 10 === 8 ? -26 : -21,

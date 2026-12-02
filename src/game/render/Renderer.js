@@ -1,11 +1,17 @@
 import { PALETTE, WORLD, VIEW } from '../palette.js';
-import { lerp, mulberry32, preferReducedMotion } from '../util.js';
+import { clamp, lerp, mulberry32, preferReducedMotion } from '../util.js';
+import { LAYOUT } from '../World.js';
 import { Sprites } from './Sprites.js';
 import { Ground } from './Ground.js';
 
 const T = VIEW.tilt;
 const HS = VIEW.hs;
 const INK = '#2A241F';
+/** Town asphalt edge (LAYOUT.M − SHW). Clamp against this, not world 0. */
+const TOWN0 = LAYOUT.M - LAYOUT.SHW;
+const TOWN1 = WORLD.width - TOWN0;
+/** Max countryside (world units) past the town wall allowed on screen. */
+const CAM_EDGE_MARGIN = 30;
 // Device zoom steps: a 256-unit ground chunk is then a whole number of pixels
 // both across (256·q) and down (256·0.6·q).
 const ZQ = 5 / 256;
@@ -39,11 +45,28 @@ export class Camera {
     return z < 0.32 ? 0.32 : z;
   }
 
+  /** Keep the view mostly over the city; hole goes off-centre near edges. */
+  clampToMap() {
+    const vz = this.vz || this.zoom;
+    const halfW = this.viewW / 2 / vz;
+    const halfH = this.viewH / 2 / (vz * T);
+    const m = CAM_EDGE_MARGIN;
+    // Left edge of view ≥ town − margin  →  cam.x ≥ halfW + TOWN0 − m
+    const minX = halfW + TOWN0 - m;
+    const maxX = TOWN1 + m - halfW;
+    const minY = halfH + TOWN0 - m;
+    const maxY = TOWN1 + m - halfH;
+    this.x = minX > maxX ? (TOWN0 + TOWN1) / 2 : clamp(this.x, minX, maxX);
+    this.y = minY > maxY ? (TOWN0 + TOWN1) / 2 : clamp(this.y, minY, maxY);
+  }
+
   snap(hole) {
     if (!hole) return;
     this.x = hole.x;
     this.y = hole.y;
     this.zoom = this.targetZoom = this._zoomFor(hole);
+    this.vz = this.zoom;
+    this.clampToMap();
   }
 
   follow(hole, dt) {
@@ -55,8 +78,8 @@ export class Camera {
       this.snap(hole);
       return;
     }
-    // Keep the player centred — including near map edges (no camera soft-clamp).
-    // Extra snappy when the hole is fleeing a wall so steering never looks stalled.
+    // Prefer centering the hole, then clamp so the view stays over the city.
+    // Near edges the hole drifts off-centre instead of showing empty farmland.
     const nearEdge =
       hole.x < 220 ||
       hole.y < 220 ||
@@ -67,6 +90,7 @@ export class Camera {
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
     this.targetZoom = this._zoomFor(hole);
     this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3.5 : 2.8) * dt));
+    this.clampToMap();
   }
 
   /** CSS-pixel screen → world ground point. */
@@ -95,8 +119,11 @@ export class Renderer {
     this.dpr = 1;
     this.fps = 0;
     this.frameMs = 0;
-    this._fpsAcc = 0;
+    this._fpsWall = 0;
     this._fpsFrames = 0;
+    this._titleT = 0;
+    this._titleCam = null;
+    this._titleMode = false;
     this._world = null;
     this._seed = -1;
     this._holeOrder = [];
@@ -162,18 +189,40 @@ export class Renderer {
   draw(world, dt, input) {
     const t0 = performance.now();
     this._dashT = (this._dashT || 0) + dt * 14 * this.dpr;
-    this._fpsAcc += dt;
+    // Wall-clock FPS so the overlay never sticks at 0 during title/boot.
+    if (!this._fpsWall) this._fpsWall = t0;
     this._fpsFrames++;
-    if (this._fpsAcc >= 0.5) {
-      this.fps = Math.round(this._fpsFrames / this._fpsAcc);
-      this._fpsAcc = 0;
+    const wallSpan = t0 - this._fpsWall;
+    if (wallSpan >= 400) {
+      this.fps = Math.round((this._fpsFrames * 1000) / wallSpan);
       this._fpsFrames = 0;
+      this._fpsWall = t0;
     }
     if (world !== this._world || world.seed !== this._seed) this._prepare(world);
 
     const cam = this.camera;
-    if (world.player) cam.follow(world.player, dt);
+    if (this._titleMode) {
+      // Idle title: gentle sway over a frozen preview (no sim step / no edge void).
+      if (!this._titleCam && world.player) {
+        this._titleCam = { x: world.player.x, y: world.player.y };
+        cam.snap(world.player);
+        this._titleCam.x = cam.x;
+        this._titleCam.y = cam.y;
+      }
+      this._titleT += dt;
+      if (this._titleCam) {
+        const sway = this.reduced ? 0 : 1;
+        cam.x = this._titleCam.x + Math.sin(this._titleT * 0.32) * 22 * sway;
+        cam.y = this._titleCam.y + Math.cos(this._titleT * 0.26) * 14 * sway;
+        cam.clampToMap();
+      }
+    } else {
+      this._titleCam = null;
+      this._titleT = 0;
+      if (world.player) cam.follow(world.player, dt);
+    }
     this._updateLevel(dt, false);
+    cam.clampToMap();
     const ctx = this.ctx;
     const dpr = this.dpr;
     const z = this.zr;
