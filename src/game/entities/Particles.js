@@ -95,14 +95,14 @@ export class ParticlePool {
     p.kind = 'score';
     this._popSide = (this._popSide || 0) + 1;
     const side = this._popSide % 3;
-    p.x = x + r * (0.35 + side * 0.25);
+    p.x = x + r * (0.2 + side * 0.2);
     p.y = y - side * 4;
-    p.z = r * 0.55 + 10 + side * 9;
-    p.vx = 10 + side * 8;
+    p.z = r * 0.7 + 14 + side * 10;
+    p.vx = 8 + side * 6;
     p.vy = 0;
-    p.vz = 46;
+    p.vz = 58;
     p.life = 0;
-    p.maxLife = 0.8;
+    p.maxLife = 1.05;
     p.size = 1;
     p.text = text;
   }

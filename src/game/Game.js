@@ -15,7 +15,8 @@ export class Game {
     this.state = 'title'; // title | playing | results
     this.raf = 0;
     this.last = 0;
-    this.showFps = new URLSearchParams(location.search).has('fps');
+    const params = new URLSearchParams(location.search);
+    this.showFps = params.has('fps') || params.get('debug') === '1';
 
     this.el = {
       title: document.getElementById('title-screen'),

@@ -63,7 +63,12 @@ export function updateBot(hole, world, dt, rng) {
       if (d2 < huntRange * huntRange) {
         const d = Math.sqrt(d2) || 1;
         const sizeBonus = hole.radius / Math.max(other.radius, 8);
-        const w = (1.8 + sizeBonus * 0.6) * (1 - d / huntRange);
+        let w = (1.8 + sizeBonus * 0.6) * (1 - d / huntRange);
+        // Early game: prefer other bots and snacks over the player.
+        if (world.time < 45) {
+          if (other.isPlayer) w *= 0.12;
+          else w *= 1.45;
+        }
         huntX += ((other.x - hole.x) / d) * w;
         huntY += ((other.y - hole.y) / d) * w;
         huntW += w;
@@ -152,7 +157,8 @@ function pickTarget(hole, world, type, rng) {
     let value = o.score / d;
     if (type === 'farmer') value *= 1.5 + o.mass * 0.025;
     if (type === 'cautious') value *= 1.25 - Math.min(0.5, o.radius / 80);
-    if (type === 'hunter') value *= 0.55; // snacks are backup
+    // Early on, even hunters lean on snacks so they grow with the player instead of chasing them.
+    if (type === 'hunter') value *= world.time < 45 ? 1.15 : 0.55;
     value += rng() * 0.02;
     if (value > bestScore) {
       bestScore = value;

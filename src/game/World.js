@@ -654,6 +654,11 @@ export class World {
       this.running = false;
     }
 
+    const p = this.player;
+    if (p && !p.alive && p._respawnAt > 0 && this.time >= p._respawnAt) {
+      this._respawnPlayer();
+    }
+
     const rng = this.rng;
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
@@ -664,6 +669,17 @@ export class World {
     this.session.applyCommands(this, cmds);
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
+
+    // Early game: no bot may outgrow the player by more than ~1.5×.
+    if (this.time < 45 && p && p.alive) {
+      const cap = p.targetRadius * 1.5;
+      for (let i = 0; i < this.holes.length; i++) {
+        const h = this.holes[i];
+        if (h.isPlayer || !h.alive) continue;
+        if (h.targetRadius > cap) h.targetRadius = cap;
+        if (h.radius > cap) h.radius = cap;
+      }
+    }
 
     this._resolveSwallows(dt, rng);
     this._resolveHoles();
@@ -685,10 +701,12 @@ export class World {
   }
 
   _trySwallowObject(hole, obj, rng) {
+    if (obj.state === 'falling' || obj.state === 'gone') return;
     const d2 = dist2(hole.x, hole.y, obj.x, obj.y);
     const r = hole.radius;
-    const rim = r + obj.radius * 0.45;
+    const rim = r + obj.radius * 0.4;
     if (d2 > rim * rim) return;
+    // Too big: tip on the lip so the player sees the refusal.
     if (obj.radius > r * 0.92) {
       if (obj.state === 'idle') {
         obj.beginWobble(hole);
@@ -696,11 +714,12 @@ export class World {
       }
       return;
     }
-    const inner = r * 0.86;
-    if (d2 < inner * inner) {
+    // Swallowable: start the tip/fall as soon as the object overlaps the opening
+    // so the tip, tilt and drop are visible outside the rim (~250–400 ms).
+    if (d2 < (r * 1.06) * (r * 1.06)) {
       obj.beginFall(hole, rng);
       this.falling.push(obj);
-      this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 40), this.reducedMotion ? 2 : 4);
+      this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 40), this.reducedMotion ? 2 : 5);
     } else if (obj.state === 'idle') {
       obj.beginWobble(hole);
       this.wobbling.push(obj);
@@ -750,6 +769,7 @@ export class World {
     a.growFromMass(mass);
     a.score += bonus;
     b.alive = false;
+    if (b.isPlayer) b._respawnAt = this.time + 2;
     this.particles.puff(b.x, b.y, b.radius, 1, this.reducedMotion);
     this.particles.scorePop(a.x, a.y, a.radius, `+${bonus}`);
     if (a.isPlayer) this.sfx.gulp(b.radius);
@@ -757,7 +777,7 @@ export class World {
   }
 
   _updateFalling(dt) {
-    const slow = this.reducedMotion ? 0.6 : 1;
+    const slow = this.reducedMotion ? 0.7 : 1;
     const list = this.falling;
     for (let i = list.length - 1; i >= 0; i--) {
       const o = list[i];
@@ -768,23 +788,24 @@ export class World {
         list.pop();
         continue;
       }
-      const sizeK = 1 / (1 + o.radius / 140);
-      const rate = (o.fallDepth < 0.5 ? 1.55 : 1.3) * sizeK * slow;
+      // ~300 ms for crumbs, up to ~400 ms for large props.
+      const sizeK = 1 / (1 + o.radius / 220);
+      const rate = 3.2 * sizeK * slow;
       o.fallDepth += dt * rate;
       // base slides from where it stood toward the (moving) hole center
       const k = Math.min(1, o.fallDepth / 0.85);
-      const e = k * k * (3 - 2 * k) * 0.92;
+      const e = k * k * (3 - 2 * k) * 0.95;
       o.x = o.fx0 + (h.x - o.fx0) * e;
       o.y = o.fy0 + (h.y - o.fy0) * e;
 
       if (o.fallDepth >= 1) {
         h.growFromMass(o.mass);
         h.score += o.score;
-        h.squash = Math.min(h.squash, 0.8 - Math.min(0.12, o.radius / h.radius * 0.12));
-        h.squashT = 0.16;
-        if (this.time - (h.puffAt || -1) > 0.22 || o.radius > h.radius * 0.5) {
+        h.squash = Math.min(h.squash, 0.68 - Math.min(0.1, (o.radius / h.radius) * 0.1));
+        h.squashT = 0.28;
+        if (this.time - (h.puffAt || -1) > 0.18 || o.radius > h.radius * 0.45) {
           h.puffAt = this.time;
-          this.particles.puff(h.x, h.y, h.radius, Math.min(1, 0.4 + o.radius / h.radius), this.reducedMotion);
+          this.particles.puff(h.x, h.y, h.radius, Math.min(1, 0.5 + o.radius / h.radius), this.reducedMotion);
         }
         this.particles.scorePop(h.x, h.y, h.radius, `+${o.score}`);
         if (h.isPlayer) this.sfx.gulp(o.radius);
@@ -794,6 +815,42 @@ export class World {
         list.pop();
       }
     }
+  }
+
+  /** Soft respawn: keep score, shrink, and pick a spot away from big rivals. */
+  _respawnPlayer() {
+    const p = this.player;
+    if (!p || p.alive) return;
+    let bestX = p.x;
+    let bestY = p.y;
+    let best = -1;
+    for (let t = 0; t < 28; t++) {
+      const x = 180 + this.rng() * (this.width - 360);
+      const y = 180 + this.rng() * (this.height - 360);
+      let md = Infinity;
+      for (let i = 0; i < this.holes.length; i++) {
+        const h = this.holes[i];
+        if (h === p || !h.alive) continue;
+        const d = Math.hypot(h.x - x, h.y - y) - h.radius;
+        if (d < md) md = d;
+      }
+      if (md > best) {
+        best = md;
+        bestX = x;
+        bestY = y;
+      }
+    }
+    p.x = bestX;
+    p.y = bestY;
+    p.vx = 0;
+    p.vy = 0;
+    p.radius = 24;
+    p.targetRadius = 24;
+    p.alive = true;
+    p.squash = 1;
+    p.squashT = 0;
+    p._respawnAt = 0;
+    p.clearTarget();
   }
 
   _removeObject(o) {

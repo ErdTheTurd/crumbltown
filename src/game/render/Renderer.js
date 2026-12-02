@@ -31,11 +31,12 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    const base = Math.max(0.95, Math.min(1.6, Math.min(this.viewW, this.viewH * 1.3) / 680));
-    let z = base - (hole.radius - 22) * 0.0042 * (base / 1.6);
-    const cap = (Math.min(this.viewW, this.viewH) * 0.4) / Math.max(hole.radius * 2.2, 1);
+    // Noticeable pull-back as the hole grows: ~1.55 at start → ~0.7 when huge.
+    const base = Math.max(1.05, Math.min(1.75, Math.min(this.viewW, this.viewH * 1.3) / 640));
+    let z = base - (hole.radius - 22) * 0.012 * (base / 1.5);
+    const cap = (Math.min(this.viewW, this.viewH) * 0.38) / Math.max(hole.radius * 2.5, 1);
     z = Math.min(z, cap);
-    return z < 0.34 ? 0.34 : z;
+    return z < 0.32 ? 0.32 : z;
   }
 
   snap(hole) {
@@ -47,11 +48,19 @@ export class Camera {
 
   follow(hole, dt) {
     if (!hole) return;
-    const smooth = this.reduced ? 8 : 6;
+    // Respawn teleports the hole; snap rather than easing across the map.
+    const dx = hole.x - this.x;
+    const dy = hole.y - this.y;
+    if (dx * dx + dy * dy > 380 * 380) {
+      this.snap(hole);
+      return;
+    }
+    // Keep the player centred — snappy enough to feel glued, smooth enough not to jitter.
+    const smooth = this.reduced ? 12 : 10;
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
     this.targetZoom = this._zoomFor(hole);
-    this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3 : 2) * dt));
+    this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3.5 : 2.8) * dt));
   }
 
   /** CSS-pixel screen → world ground point. */
@@ -272,18 +281,30 @@ export class Renderer {
     const W = this.canvas.width;
     if (cx + rx * 1.4 < 0 || cx - rx * 1.4 > W) return;
     const seed = h.id * 7.3;
+    const you = h.isPlayer;
+    // Player rim is a warmer mustard-tan so it reads as the hero against rival browns.
+    const rim = you ? '#D4A84A' : '#8A7058';
+    const clod = you ? '#E0C078' : '#A88B6C';
+    const lip = you ? '#8A5E2E' : '#5C4A3A';
+    const crack = you ? 'rgba(90,55,22,0.75)' : 'rgba(74,59,47,0.75)';
 
     // cracked-earth rim
     ctx.fillStyle = 'rgba(42,36,31,0.16)';
     irregular(ctx, cx + rx * 0.06, cy + ry * 0.1, rx * 1.3, ry * 1.32, seed + 9, 0.08);
     ctx.fill();
-    ctx.fillStyle = '#8A7058';
+    if (you) {
+      // Outer mustard band so the hero hole reads at a glance on asphalt.
+      ctx.fillStyle = '#E2B65A';
+      irregular(ctx, cx, cy, rx * 1.34, ry * 1.36, seed + 1, 0.07);
+      ctx.fill();
+    }
+    ctx.fillStyle = rim;
     irregular(ctx, cx, cy, rx * 1.22, ry * 1.24, seed, 0.09);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(42,36,31,0.45)';
-    ctx.lineWidth = Math.max(1, z * 0.7);
+    ctx.strokeStyle = you ? 'rgba(42,36,31,0.75)' : 'rgba(42,36,31,0.45)';
+    ctx.lineWidth = Math.max(1, z * (you ? 1.2 : 0.7));
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(74,59,47,0.75)';
+    ctx.strokeStyle = crack;
     ctx.lineWidth = Math.max(0.8, z * 0.55);
     ctx.beginPath();
     for (let c = 0; c < 9; c++) {
@@ -299,7 +320,7 @@ export class Renderer {
       ctx.lineTo(cx + Math.cos(a - 0.03) * rx * r1, cy + Math.sin(a - 0.03) * ry * r1);
     }
     ctx.stroke();
-    ctx.fillStyle = '#A88B6C';
+    ctx.fillStyle = clod;
     for (let c = 0; c < 7; c++) {
       const a = seed * 0.9 + c * 0.93;
       const px = cx + Math.cos(a) * rx * 1.14;
@@ -309,7 +330,7 @@ export class Renderer {
       ctx.fill();
     }
     // inner lip
-    ctx.fillStyle = '#5C4A3A';
+    ctx.fillStyle = lip;
     irregular(ctx, cx, cy, rx * 1.05, ry * 1.06, seed + 2, 0.05);
     ctx.fill();
 
@@ -379,15 +400,21 @@ export class Renderer {
       ctx.beginPath();
       ctx.ellipse(cx, cy, rx * 1.06, ry * 1.07, 0, 0, Math.PI * 2);
       ctx.ellipse(cx, cy, rx * 0.98, ry * 0.97, 0, 0, Math.PI * 2);
-      ctx.fillStyle = '#5C4A3A';
+      ctx.fillStyle = lip;
       ctx.fill('evenodd');
       ctx.restore();
     }
     ctx.strokeStyle = INK;
-    ctx.lineWidth = Math.max(1.2, z * 0.95);
+    ctx.lineWidth = Math.max(you ? 1.8 : 1.2, z * (you ? 1.25 : 0.95));
     irregular(ctx, cx, cy, rx, ry, seed + 4, 0.04);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(168,139,108,0.6)';
+    if (you) {
+      ctx.strokeStyle = 'rgba(201,149,42,0.85)';
+      ctx.lineWidth = Math.max(1.4, z * 1.1);
+      irregular(ctx, cx, cy, rx * 1.01, ry * 1.01, seed + 4, 0.04);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = you ? 'rgba(212,176,106,0.75)' : 'rgba(168,139,108,0.6)';
     ctx.lineWidth = Math.max(1, z * 0.8);
     ctx.beginPath();
     ctx.ellipse(cx, cy + 0.6 * z, rx * 1.02, ry * 1.03, 0, 0.15, Math.PI - 0.15);
@@ -397,20 +424,21 @@ export class Renderer {
   _drawFalling(ctx, o, h, z, ox, oy) {
     const s = this.sprites.get(o);
     const d = o.fallDepth;
-    const tip = Math.min(1, d / 0.5);
-    const u = Math.max(0, Math.min(1, (d - 0.28) / 0.72));
+    // Tip 0–0.4, then sink below the rim — readable over ~250–400 ms.
+    const tip = Math.min(1, d / 0.4);
+    const u = Math.max(0, Math.min(1, (d - 0.22) / 0.78));
     const sink = u * u * (3 - 2 * u);
     const bx = o.x * z + ox;
-    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.3) * z;
-    const angle = o.fallDirX * tip * 1.05 + o.spin * sink * 0.7;
-    const sc = 1 - 0.32 * sink;
-    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.42;
+    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.45) * z;
+    const angle = o.fallDirX * tip * 1.65 + o.spin * (tip * 0.35 + sink * 0.85);
+    const sc = 1 - 0.2 * tip - 0.5 * sink;
+    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.55 - tip * 0.12;
     const cos = Math.cos(angle) * sc;
     const sin = Math.sin(angle) * sc;
     ctx.setTransform(cos, sin, -sin * squashY, cos * squashY, bx, by);
     const ks = z / s.scale;
     ctx.drawImage(s.canvas, -s.ax * ks, -s.ay * ks, s.cw * ks, s.ch * ks);
-    const dark = 0.22 * tip + 0.78 * sink;
+    const dark = 0.18 * tip + 0.82 * sink;
     if (dark > 0.02) {
       const ds = this.sprites.dark(o);
       const kd = z / ds.scale;
@@ -420,23 +448,39 @@ export class Renderer {
     }
   }
 
-  /** Dashed ink ring over everything so your hole never hides behind a van. */
+  /** Solid mustard ring + YOU flag so the player's hole is the clear hero. */
   _drawPlayerOutline(ctx, h, z, ox, oy) {
     if (!h || !h.alive || !h.isPlayer) return;
+    const dpr = this.dpr;
     const sq = 1 - h.squash;
-    const rx = h.radius * z * (1 + sq * 0.6) * 1.06;
-    const ry = h.radius * T * z * (1 - sq * 0.6) * 1.07;
+    const cx = h.x * z + ox;
+    const cy = h.y * T * z + oy;
+    const rx = h.radius * z * (1 + sq * 0.6) * 1.08;
+    const ry = h.radius * T * z * (1 - sq * 0.6) * 1.09;
     ctx.save();
-    ctx.setLineDash([6 * this.dpr, 5 * this.dpr]);
-    ctx.lineDashOffset = -this._dashT;
-    ctx.strokeStyle = 'rgba(242,235,224,0.8)';
-    ctx.lineWidth = 2.6 * this.dpr;
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 4.2 * dpr;
     ctx.beginPath();
-    ctx.ellipse(h.x * z + ox, h.y * T * z + oy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(42,36,31,0.6)';
-    ctx.lineWidth = 1.1 * this.dpr;
+    ctx.strokeStyle = PALETTE.mustard;
+    ctx.lineWidth = 2.4 * dpr;
+    ctx.setLineDash([7 * dpr, 5 * dpr]);
+    ctx.lineDashOffset = -this._dashT;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Small YOU marker parked on the near-right rim so it never hides under the name chip.
+    const tag = this._youTag || (this._youTag = makeYouTag(dpr));
+    const tw = tag.width;
+    const th = tag.height;
+    ctx.drawImage(
+      tag,
+      Math.round(cx + rx * 0.55 - tw * 0.2),
+      Math.round(cy + ry * 0.15 - th * 0.35),
+    );
     ctx.restore();
   }
 
@@ -473,20 +517,20 @@ export class Renderer {
     if (this._pops.size > 200) this._pops.clear();
     c = document.createElement('canvas');
     const g = c.getContext('2d');
-    const font = '700 36px Fredoka, "Shantell Sans", sans-serif';
+    const font = '700 44px Fredoka, "Shantell Sans", sans-serif';
     g.font = font;
-    const w = Math.ceil(g.measureText(text).width) + 16;
+    const w = Math.ceil(g.measureText(text).width) + 20;
     c.width = w;
-    c.height = 52;
+    c.height = 60;
     g.font = font;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.lineJoin = 'round';
-    g.lineWidth = 7;
+    g.lineWidth = 8;
     g.strokeStyle = INK;
-    g.strokeText(text, w / 2, 27);
+    g.strokeText(text, w / 2, 30);
     g.fillStyle = PALETTE.scorePop;
-    g.fillText(text, w / 2, 27);
+    g.fillText(text, w / 2, 30);
     this._pops.set(text, c);
     return c;
   }
@@ -548,11 +592,11 @@ function makeChip(h, alert, dpr) {
   const g = c.getContext('2d');
   const fs = 13 * dpr;
   const font = `600 ${fs}px "Shantell Sans", sans-serif`;
+  const label = h.isPlayer ? `YOU · ${h.name}` : h.name;
   g.font = font;
-  const tw = g.measureText(h.name).width;
+  const tw = g.measureText(label).width;
   const padX = 8 * dpr;
-  const dot = h.isPlayer ? 9 * dpr : 0;
-  const w = Math.ceil(tw + padX * 2 + dot) + 4;
+  const w = Math.ceil(tw + padX * 2) + 4;
   const ht = Math.ceil(21 * dpr) + 4;
   c.width = w;
   c.height = ht;
@@ -561,7 +605,7 @@ function makeChip(h, alert, dpr) {
   else if (h.botType === 'hunter') stroke = PALETTE.brick;
   else if (h.botType === 'cautious') stroke = PALETTE.awning;
   else if (h.botType === 'farmer') stroke = PALETTE.moss;
-  const lw = (h.isPlayer || alert ? 2.6 : 1.7) * dpr;
+  const lw = (h.isPlayer || alert ? 2.8 : 1.7) * dpr;
   const r = 8 * dpr;
   const x = 2;
   const y = 2;
@@ -574,21 +618,51 @@ function makeChip(h, alert, dpr) {
   g.arcTo(x, y + bh, x, y, r);
   g.arcTo(x, y, x + bw, y, r);
   g.closePath();
-  g.fillStyle = '#F2EBE0';
+  g.fillStyle = h.isPlayer ? '#F7EDD8' : '#F2EBE0';
   g.fill();
   g.lineWidth = lw;
   g.strokeStyle = stroke;
   g.stroke();
-  if (h.isPlayer) {
-    g.fillStyle = PALETTE.mustard;
-    g.beginPath();
-    g.arc(x + padX + 2 * dpr, y + bh / 2, 3 * dpr, 0, Math.PI * 2);
-    g.fill();
-  }
   g.font = font;
   g.fillStyle = INK;
   g.textBaseline = 'middle';
   g.textAlign = 'left';
-  g.fillText(h.name, x + padX + dot, y + bh / 2 + dpr);
+  g.fillText(label, x + padX, y + bh / 2 + dpr);
+  return c;
+}
+
+function makeYouTag(dpr) {
+  const c = document.createElement('canvas');
+  const g = c.getContext('2d');
+  const fs = 11 * dpr;
+  const font = `700 ${fs}px Fredoka, "Shantell Sans", sans-serif`;
+  g.font = font;
+  const text = 'YOU';
+  const tw = g.measureText(text).width;
+  const padX = 7 * dpr;
+  const padY = 4 * dpr;
+  c.width = Math.ceil(tw + padX * 2) + 4;
+  c.height = Math.ceil(fs + padY * 2) + 6 * dpr;
+  const x = 2;
+  const y = 2;
+  const bw = c.width - 4;
+  const bh = c.height - 4 - 4 * dpr;
+  g.beginPath();
+  g.moveTo(x + 5 * dpr, y);
+  g.lineTo(x + bw - 5 * dpr, y);
+  g.lineTo(x + bw, y + bh);
+  g.lineTo(x + bw / 2, y + bh + 4 * dpr);
+  g.lineTo(x, y + bh);
+  g.closePath();
+  g.fillStyle = PALETTE.mustard;
+  g.fill();
+  g.lineWidth = 1.6 * dpr;
+  g.strokeStyle = INK;
+  g.stroke();
+  g.font = font;
+  g.fillStyle = INK;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(text, x + bw / 2, y + bh / 2 + 0.5 * dpr);
   return c;
 }

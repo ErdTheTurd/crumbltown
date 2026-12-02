@@ -38,6 +38,7 @@ export class Hole {
     this._aiTy = 0;
     this._fear = 0;
     this._hunt = 0;
+    this._respawnAt = 0;
   }
 
   spawn(opts) {
@@ -66,6 +67,7 @@ export class Hole {
     this._aiTy = this.y;
     this._fear = 0;
     this._hunt = 0;
+    this._respawnAt = 0;
     return this;
   }
 
