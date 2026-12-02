@@ -12,6 +12,7 @@
  */
 import { World } from '../src/game/World.js';
 import { dist2, normalize } from '../src/game/util.js';
+import { roundReward } from '../src/game/meta/rewards.js';
 
 const sfx = { gulp() {}, ui() {}, reduced: true };
 const DT = 1 / 30;
@@ -33,6 +34,27 @@ function steerAveragePlayer(hole, world) {
     if (value > bestScore) {
       bestScore = value;
       best = o;
+    }
+  }
+  for (let i = 0; i < world.holes.length; i++) {
+    const o = world.holes[i];
+    if (o === hole || !o.alive || o.radius > hole.radius * 0.9) continue;
+    const d = Math.sqrt(dist2(hole.x, hole.y, o.x, o.y)) || 1;
+    if (d > 420 + hole.radius) continue;
+    const value = (o.score * 0.6 + 200) / d;
+    if (value > bestScore) {
+      bestScore = value;
+      best = o;
+    }
+  }
+  for (let i = 0; i < world.pickups.length; i++) {
+    const pk = world.pickups[i];
+    const d = Math.hypot(pk.x - hole.x, pk.y - hole.y);
+    if (d > 420 + hole.radius) continue;
+    const value = (pk.type === 'gold' ? 60 : 150) / Math.max(d, 1);
+    if (value > bestScore) {
+      bestScore = value;
+      best = { x: pk.x, y: pk.y };
     }
   }
 
@@ -69,12 +91,29 @@ function runRound(seed) {
   const world = new World(sfx);
   world.start('Sim', seed | 0);
   const p = world.player;
+  let swallows = 0;
+  world.onGulp = (h, kind) => {
+    if (h.isPlayer && kind === 'hole') swallows++;
+  };
   let earlyFail = null;
   const samples = [];
+  let cityHalfAt = null;
+  let cityEightyAt = null;
+  let leaderHalfAt = null;
+  let leaderPeak = 0;
 
   while (world.running) {
     steerAveragePlayer(p, world);
     world.step(DT);
+
+    const cityFrac = world.consumedInitial / world.initialCount;
+    if (cityHalfAt === null && cityFrac >= 0.5) cityHalfAt = world.time;
+    if (cityEightyAt === null && cityFrac >= 0.8) cityEightyAt = world.time;
+    for (const h of world.holes) {
+      const f = h.eaten / world.initialCount;
+      if (f > leaderPeak) leaderPeak = f;
+    }
+    if (leaderHalfAt === null && leaderPeak >= 0.5) leaderHalfAt = world.time;
 
     if (world.time <= 45 && world.time - (samples.at(-1)?.t || -1) >= 0.5) {
       const refR = p.alive ? p.targetRadius : 24;
@@ -104,8 +143,23 @@ function runRound(seed) {
   const board = world.leaderboard();
   const place = board.findIndex((e) => e.isPlayer) + 1;
   const you = board.find((e) => e.isPlayer);
+  const reward = roundReward({
+    score: p.score,
+    place,
+    swallows,
+    gold: p.goldCoins,
+  });
   return {
     seed,
+    coins: reward.total,
+    winCoins: place === 1 ? reward.total : null,
+    gold: p.goldCoins,
+    swallows,
+    cityEaten: +(world.consumedInitial / world.initialCount).toFixed(3),
+    leaderEaten: +leaderPeak.toFixed(3),
+    cityHalfAt,
+    cityEightyAt,
+    leaderHalfAt,
     place,
     score: p.score,
     alive: p.alive,
@@ -196,9 +250,20 @@ for (let i = 0; i < ROUNDS; i++) {
   if (r.earlyFail) earlyViolations++;
   console.log(
     `round ${i + 1}/${ROUNDS} seed=${seed} place=${r.place} score=${r.score}` +
+      ` city=${(r.cityEaten * 100).toFixed(0)}% topEat=${(r.leaderEaten * 100).toFixed(0)}%` +
+      ` t50=${r.cityHalfAt === null ? '-' : r.cityHalfAt.toFixed(0)}s leaderT50=${r.leaderHalfAt === null ? '-' : r.leaderHalfAt.toFixed(0)}s` +
+      ` coins=${r.coins}` +
       ` earlyMaxR=${r.maxEarlyR.toFixed(2)} earlyMaxS=${r.maxEarlyS.toFixed(2)}` +
       (r.earlyFail ? ` FAIL ${JSON.stringify(r.earlyFail)}` : '')
   );
+}
+
+const coinsByPlace = {};
+for (let place = 1; place <= 6; place++) {
+  const totals = results.map(
+    (r) => roundReward({ score: r.score, place, swallows: r.swallows, gold: r.gold }).total
+  );
+  coinsByPlace[place] = +(totals.reduce((a, b) => a + b, 0) / totals.length).toFixed(1);
 }
 
 const top3Rate = top3 / ROUNDS;
@@ -211,6 +276,22 @@ const summary = {
   avgScore: +(results.reduce((s, r) => s + r.score, 0) / ROUNDS).toFixed(0),
   worstEarlyR: +Math.max(...results.map((r) => r.maxEarlyR)).toFixed(3),
   worstEarlyS: +Math.max(...results.map((r) => r.maxEarlyS)).toFixed(3),
+  avgCityEaten: +(results.reduce((s, r) => s + r.cityEaten, 0) / ROUNDS).toFixed(3),
+  maxCityEaten: +Math.max(...results.map((r) => r.cityEaten)).toFixed(3),
+  avgLeaderEaten: +(results.reduce((s, r) => s + r.leaderEaten, 0) / ROUNDS).toFixed(3),
+  maxLeaderEaten: +Math.max(...results.map((r) => r.leaderEaten)).toFixed(3),
+  avgCityHalfAt: +(results.filter((r) => r.cityHalfAt !== null).reduce((s, r) => s + r.cityHalfAt, 0) / Math.max(1, results.filter((r) => r.cityHalfAt !== null).length)).toFixed(1),
+  avgCoins: +(results.reduce((s, r) => s + r.coins, 0) / ROUNDS).toFixed(1),
+  minCoins: Math.min(...results.map((r) => r.coins)),
+  maxCoins: Math.max(...results.map((r) => r.coins)),
+  avgWinCoins: (() => {
+    const wins = results.filter((r) => r.winCoins !== null);
+    return wins.length ? +(wins.reduce((s, r) => s + r.winCoins, 0) / wins.length).toFixed(1) : null;
+  })(),
+  avgSwallows: +(results.reduce((s, r) => s + r.swallows, 0) / ROUNDS).toFixed(1),
+  avgGold: +(results.reduce((s, r) => s + r.gold, 0) / ROUNDS).toFixed(1),
+  coinsByPlace,
+  avgLeaderHalfAt: +(results.filter((r) => r.leaderHalfAt !== null).reduce((s, r) => s + r.leaderHalfAt, 0) / Math.max(1, results.filter((r) => r.leaderHalfAt !== null).length)).toFixed(1),
 };
 
 console.log('summary', summary);
