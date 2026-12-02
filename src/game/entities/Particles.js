@@ -1,5 +1,6 @@
+import { PUFF_FX } from '../cosmetics/puffs.js';
+
 const MAX = 260;
-const DUST_TONES = 3;
 
 /**
  * Fixed pool — no allocations while emitting during gameplay.
@@ -23,6 +24,8 @@ export class ParticlePool {
         maxLife: 1,
         size: 2,
         tone: 0,
+        style: 'dust',
+        g: 60,
         text: '',
       };
     }
@@ -63,12 +66,15 @@ export class ParticlePool {
       p.life = 0;
       p.maxLife = 0.45 + Math.random() * 0.35;
       p.size = 3 + Math.random() * 3 + r * 0.06;
-      p.tone = (Math.random() * DUST_TONES) | 0;
+      p.style = 'dust';
+      p.g = 60;
+      p.tone = (Math.random() * PUFF_FX.dust.tones.length) | 0;
     }
   }
 
   /** Little puff kicked up off the rim on a gulp; `amount` 0..1 by bite size. */
-  puff(x, y, r, amount, reduced) {
+  puff(x, y, r, amount, reduced, fx = 'dust') {
+    const def = PUFF_FX[fx] || PUFF_FX.dust;
     const count = reduced ? 3 : Math.round((4 + Math.min(r, 120) / 20) * amount);
     for (let i = 0; i < count; i++) {
       const p = this._next();
@@ -81,12 +87,36 @@ export class ParticlePool {
       p.z = 1;
       p.vx = Math.cos(a) * sp;
       p.vy = Math.sin(a) * sp;
-      p.vz = 16 + Math.random() * 22;
+      p.vz = (16 + Math.random() * 22) * def.lift;
       p.life = 0;
-      p.maxLife = 0.35 + Math.random() * 0.3;
-      p.size = 3 + Math.random() * 3 + Math.min(r, 80) * 0.04;
-      p.tone = (Math.random() * DUST_TONES) | 0;
+      p.maxLife = (0.35 + Math.random() * 0.3) * def.life;
+      p.size = (3 + Math.random() * 3 + Math.min(r, 80) * 0.04) * def.size;
+      p.style = fx;
+      p.g = def.gravity;
+      p.tone = (Math.random() * def.tones.length) | 0;
     }
+  }
+
+  /** One drifting speck left behind a moving hole. */
+  trail(x, y, r, fx) {
+    const def = PUFF_FX[fx] || PUFF_FX.dust;
+    const p = this._next();
+    const a = Math.random() * Math.PI * 2;
+    const sp = 6 + Math.random() * 10;
+    p.alive = true;
+    p.kind = 'dust';
+    p.x = x + Math.cos(a) * r * 0.5;
+    p.y = y + Math.sin(a) * r * 0.4;
+    p.z = 1;
+    p.vx = Math.cos(a) * sp;
+    p.vy = Math.sin(a) * sp * 0.5;
+    p.vz = (8 + Math.random() * 8) * def.lift;
+    p.life = 0;
+    p.maxLife = (0.45 + Math.random() * 0.25) * def.life;
+    p.size = (2.4 + Math.random() * 1.6 + r * 0.03) * def.size;
+    p.style = fx;
+    p.g = def.gravity;
+    p.tone = (Math.random() * def.tones.length) | 0;
   }
 
   scorePop(x, y, r, text) {
@@ -123,7 +153,7 @@ export class ParticlePool {
         const drag = 1 - Math.min(0.9, 3 * dt);
         p.vx *= drag;
         p.vy *= drag;
-        p.vz -= 60 * dt;
+        p.vz -= p.g * dt;
         if (p.z < 0 && p.vz < 0) {
           p.z = 0;
           p.vz = 0;

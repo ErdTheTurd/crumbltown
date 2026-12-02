@@ -7,8 +7,18 @@ import { ParticlePool } from './entities/Particles.js';
 import { KINDS } from './entities/kinds.js';
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
+import { fxOf } from './meta/catalog.js';
 
 const MAX_OBJECTS = 5200;
+
+/** Cosmetic effect ids live on the hole, so a remote peer can render the same look. */
+function puffFx(h) {
+  return fxOf(h.cosmetics && h.cosmetics.puff) || 'dust';
+}
+
+function trailFx(h) {
+  return fxOf(h.cosmetics && h.cosmetics.trail);
+}
 
 /** Town grid: N×N blocks, streets on every cell boundary. */
 export const LAYOUT = (() => {
@@ -664,12 +674,29 @@ export class World {
     this.session.applyCommands(this, cmds);
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
+    this._emitTrails(dt);
 
     this._resolveSwallows(dt, rng);
     this._resolveHoles();
     this._updateWobbling(dt);
     this._updateFalling(dt);
     this.particles.update(dt);
+  }
+
+  _emitTrails(dt) {
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      const fx = h.alive ? trailFx(h) : null;
+      if (!fx) continue;
+      h._trailT = (h._trailT || 0) - dt;
+      if (h._trailT > 0) continue;
+      if (Math.hypot(h.vx, h.vy) < 40) {
+        h._trailT = 0;
+        continue;
+      }
+      h._trailT = 0.08;
+      this.particles.trail(h.x, h.y, h.radius, fx);
+    }
   }
 
   _resolveSwallows(dt, rng) {
@@ -750,7 +777,7 @@ export class World {
     a.growFromMass(mass);
     a.score += bonus;
     b.alive = false;
-    this.particles.puff(b.x, b.y, b.radius, 1, this.reducedMotion);
+    this.particles.puff(b.x, b.y, b.radius, 1, this.reducedMotion, puffFx(a));
     this.particles.scorePop(a.x, a.y, a.radius, `+${bonus}`);
     if (a.isPlayer) this.sfx.gulp(b.radius);
     if (this.onGulp) this.onGulp(a, 'hole', b);
@@ -784,7 +811,7 @@ export class World {
         h.squashT = 0.16;
         if (this.time - (h.puffAt || -1) > 0.22 || o.radius > h.radius * 0.5) {
           h.puffAt = this.time;
-          this.particles.puff(h.x, h.y, h.radius, Math.min(1, 0.4 + o.radius / h.radius), this.reducedMotion);
+          this.particles.puff(h.x, h.y, h.radius, Math.min(1, 0.4 + o.radius / h.radius), this.reducedMotion, puffFx(h));
         }
         this.particles.scorePop(h.x, h.y, h.radius, `+${o.score}`);
         if (h.isPlayer) this.sfx.gulp(o.radius);
