@@ -38,32 +38,69 @@
                   <stop offset="0%" stop-color="#7EB4C4" stop-opacity="0.35" />
                   <stop offset="100%" stop-color="#A8C9B0" stop-opacity="0.15" />
                 </linearGradient>
+                <linearGradient id="holewall" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#6E5743" />
+                  <stop offset="45%" stop-color="#33281F" />
+                  <stop offset="100%" stop-color="#130F0C" />
+                </linearGradient>
+                <clipPath id="holeclip">
+                  <rect x="200" y="0" width="120" height="84" />
+                  <ellipse cx="268" cy="84" rx="31" ry="11" />
+                </clipPath>
               </defs>
               <rect x="0" y="0" width="320" height="110" fill="url(#skywash)" rx="12" />
-              <!-- 2.5D tiny town: facades + sides + roofs -->
-              <path d="M18 82 L18 54 L34 40 L50 54 L50 82 Z" fill="#E8DCC8" stroke="#2A241F" stroke-width="1.7" stroke-linejoin="round"/>
-              <path d="M50 54 L62 48 L62 76 L50 82 Z" fill="#C8BCA8" stroke="#2A241F" stroke-width="1.4"/>
-              <path d="M52 82 L52 50 L72 50 L72 82 Z" fill="#B86B52" stroke="#2A241F" stroke-width="1.7"/>
-              <path d="M72 50 L84 44 L84 76 L72 82 Z" fill="#8F4F3C" stroke="#2A241F" stroke-width="1.3"/>
-              <path d="M52 50 L62 34 L72 50" fill="#7A5548" stroke="#2A241F" stroke-width="1.5"/>
-              <path d="M78 82 L78 48 L108 48 L108 82 Z" fill="#3F7A6A" stroke="#2A241F" stroke-width="1.7"/>
-              <path d="M108 48 L118 42 L118 76 L108 82 Z" fill="#2F5A4E" stroke="#2A241F" stroke-width="1.3"/>
-              <path d="M74 52 H112" stroke="#C9952A" stroke-width="5" stroke-linecap="round"/>
-              <path d="M124 82 L124 42 L148 42 L148 82 Z" fill="#9AA7AE" stroke="#2A241F" stroke-width="1.7"/>
-              <path d="M148 42 L160 34 L160 74 L148 82 Z" fill="#7E8E9A" stroke="#2A241F" stroke-width="1.3"/>
-              <ellipse cx="178" cy="62" rx="14" ry="12" fill="#4F8A5A" stroke="#2A241F" stroke-width="1.6"/>
-              <rect x="175" y="62" width="6" height="20" fill="#6B4E38" stroke="#2A241F" stroke-width="1.2"/>
-              <path d="M196 82 L196 54 L232 54 L232 82 Z" fill="#D9CDB8" stroke="#2A241F" stroke-width="1.7"/>
-              <path d="M232 54 L244 48 L244 76 L232 82 Z" fill="#C4B8A4" stroke="#2A241F" stroke-width="1.3"/>
-              <path d="M194 58 H236" stroke="#C45A4A" stroke-width="5" stroke-linecap="round"/>
-              <!-- hole hero — elliptical opening -->
-              <ellipse cx="278" cy="70" rx="36" ry="22" fill="#6B5340" stroke="#2A241F" stroke-width="2.2"/>
-              <ellipse cx="278" cy="70" rx="26" ry="15" fill="#1E1814"/>
-              <ellipse cx="272" cy="66" rx="8" ry="4" fill="#3A3028" opacity="0.7"/>
-              <path d="M248 64 Q256 54 266 58" fill="none" stroke="#8B6B4A" stroke-width="2" stroke-linecap="round"/>
-              <circle cx="254" cy="74" r="2.2" fill="#8B7355"/>
-              <circle cx="296" cy="78" r="1.8" fill="#8B7355"/>
-              <path d="M8 90 H312" stroke="#2A241F" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
+              <!-- one 3/4 camera: front faces stand straight up, roofs sit on top -->
+              <rect x="0" y="80" width="320" height="30" fill="#9DB27E" />
+              <rect x="0" y="80" width="320" height="7" fill="#D3C7B2" />
+              <path d="M0 87 H320" stroke="#9C9282" stroke-width="2" />
+              <path d="M26 86 L78 86 L80 90 L28 90 Z M84 86 L144 86 L146 90 L86 90 Z M150 86 L196 86 L199 91 L152 91 Z" fill="#2A241F" opacity="0.16" />
+              <!-- house: facade + tiled roof -->
+              <rect x="16" y="56" width="50" height="28" fill="#E8DCC8" stroke="#2A241F" stroke-width="1.6" stroke-linejoin="round" />
+              <rect x="22" y="62" width="10" height="8" fill="#8EB8C4" stroke="#2A241F" stroke-width="1" />
+              <rect x="48" y="62" width="10" height="8" fill="#8EB8C4" stroke="#2A241F" stroke-width="1" />
+              <rect x="36" y="68" width="9" height="16" fill="#3F7A6A" stroke="#2A241F" stroke-width="1.2" />
+              <path d="M12 58 L70 58 L62 36 L20 36 Z" fill="#A85A44" stroke="#2A241F" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M16 52 H66 M18 46 H64 M19 41 H63" stroke="#7A4232" stroke-width="0.8" opacity="0.6" />
+              <rect x="52" y="30" width="6" height="10" fill="#B86B52" stroke="#2A241F" stroke-width="1.1" />
+              <!-- shop: flat roof, standing sign, striped awning -->
+              <rect x="80" y="40" width="58" height="16" fill="#BDAF98" stroke="#2A241F" stroke-width="1.4" />
+              <rect x="80" y="56" width="58" height="28" fill="#D9C6A8" stroke="#2A241F" stroke-width="1.6" />
+              <path d="M90 30 H128 V42 H90 Z" fill="#F2EBE0" stroke="#2A241F" stroke-width="1.4" />
+              <path d="M96 36 q3 -3 6 0 t6 0 t6 0 t6 0" fill="none" stroke="#2A241F" stroke-width="1.6" stroke-linecap="round" />
+              <path d="M82 59 H136 L140 66 H78 Z" fill="#EDE4D4" stroke="#2A241F" stroke-width="1.2" />
+              <path d="M82 59 L78 66 H86 L88 59 Z M94 59 L94 66 H102 L100 59 Z M106 59 L108 66 H116 L112 59 Z M118 59 L122 66 H130 L124 59 Z" fill="#3F7A6A" />
+              <rect x="84" y="69" width="18" height="13" fill="#5A8490" stroke="#2A241F" stroke-width="1" />
+              <rect x="116" y="69" width="18" height="13" fill="#5A8490" stroke="#2A241F" stroke-width="1" />
+              <rect x="105" y="68" width="8" height="16" fill="#8B6548" stroke="#2A241F" stroke-width="1.1" />
+              <!-- apartments: roof deck + window grid -->
+              <rect x="146" y="26" width="48" height="14" fill="#BDAF98" stroke="#2A241F" stroke-width="1.4" />
+              <rect x="174" y="20" width="10" height="9" fill="#8A6B4A" stroke="#2A241F" stroke-width="1" />
+              <rect x="146" y="40" width="48" height="44" fill="#A9B5B6" stroke="#2A241F" stroke-width="1.6" />
+              <path d="M152 46 h8 v7 h-8 z M166 46 h8 v7 h-8 z M180 46 h8 v7 h-8 z M152 58 h8 v7 h-8 z M166 58 h8 v7 h-8 z M180 58 h8 v7 h-8 z" fill="#8EB8C4" stroke="#2A241F" stroke-width="0.9" />
+              <rect x="164" y="70" width="12" height="14" fill="#8B6548" stroke="#2A241F" stroke-width="1.1" />
+              <!-- tree -->
+              <ellipse cx="214" cy="88" rx="12" ry="3.5" fill="#2A241F" opacity="0.16" />
+              <rect x="206" y="66" width="4" height="20" fill="#6B4E38" stroke="#2A241F" stroke-width="1" />
+              <path d="M196 64 q-2 -12 10 -14 q4 -10 14 -2 q10 2 4 14 q-4 8 -14 6 q-10 4 -14 -4 z" fill="#4F8A5A" stroke="#2A241F" stroke-width="1.4" />
+              <path d="M202 56 q4 -6 10 -4" stroke="#7FB078" stroke-width="2" fill="none" stroke-linecap="round" />
+              <!-- the hole: cracked rim, lit far wall, a car tipping in -->
+              <ellipse cx="268" cy="85" rx="44" ry="17" fill="#8A7058" stroke="#2A241F" stroke-width="1.4" />
+              <path d="M226 82 l-6 -2 M232 94 l-5 3 M304 80 l6 -2 M300 95 l6 3 M268 102 l1 4" stroke="#4A3B2F" stroke-width="1.2" stroke-linecap="round" />
+              <ellipse cx="268" cy="84.5" rx="34" ry="12.8" fill="#5C4A3A" />
+              <ellipse cx="268" cy="84" rx="31" ry="11" fill="url(#holewall)" />
+              <ellipse cx="268" cy="88" rx="24" ry="6.5" fill="#0F0C0A" />
+              <g clip-path="url(#holeclip)">
+                <g transform="translate(262 84) rotate(38)">
+                  <rect x="-22" y="-12" width="30" height="10" rx="2" fill="#B89A4A" stroke="#2A241F" stroke-width="1.2" />
+                  <path d="M-17 -12 L-14 -19 H0 L3 -12 Z" fill="#8EB8C4" stroke="#2A241F" stroke-width="1.1" />
+                  <circle cx="-15" cy="-2" r="3" fill="#2A241F" />
+                  <circle cx="1" cy="-2" r="3" fill="#2A241F" />
+                </g>
+              </g>
+              <path d="M237 84 A31 11 0 0 0 299 84" fill="none" stroke="#5C4A3A" stroke-width="3" />
+              <ellipse cx="268" cy="84" rx="31" ry="11" fill="none" stroke="#2A241F" stroke-width="1.6" />
+              <circle cx="232" cy="78" r="2" fill="#B8A68C" opacity="0.8" />
+              <circle cx="238" cy="73" r="2.6" fill="#C9B8A0" opacity="0.7" />
             </svg>
           </div>
           <h1 class="brand-title">Crumbltown</h1>
@@ -81,6 +118,8 @@
             placeholder="Wanderer"
           />
           <button id="btn-play" class="btn primary" type="button">Play</button>
+          <button id="btn-shop" class="btn ghost" type="button">Shop</button>
+          <p id="title-wallet" class="wallet-line"></p>
           <p class="hint">Mouse follows your cursor · Touch: drag to steer · ~2 min rounds</p>
         </div>
       </div>
@@ -89,9 +128,46 @@
         <div class="screen-card results-card">
           <h2 class="results-title">Round over</h2>
           <p id="results-rank" class="results-rank"></p>
+          <div id="coin-panel" class="coin-panel">
+            <ul id="coin-lines" class="coin-lines"></ul>
+            <div id="coin-total-row" class="coin-total">
+              <span class="coin-label">Coins earned</span>
+              <span class="coin-amount"><svg viewBox="0 0 24 24" class="coin-svg" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="#C9952A" stroke="#2A241F" stroke-width="2" /><circle cx="12" cy="12" r="6" fill="none" stroke="#8F6A1C" stroke-width="1.4" /><path d="M14.6 9.2c-.6-.7-1.5-1.1-2.6-1.1-1.6 0-2.6.8-2.6 1.9 0 2.6 5.4 1.3 5.4 3.9 0 1.1-1.1 1.9-2.8 1.9-1.2 0-2.2-.5-2.8-1.3" fill="none" stroke="#2A241F" stroke-width="1.8" stroke-linecap="round" /></svg><span id="coin-total">+0</span></span>
+            </div>
+            <p id="coin-wallet" class="coin-wallet"></p>
+          </div>
           <ol id="results-board" class="results-board"></ol>
           <button id="btn-again" class="btn primary" type="button">Play again</button>
+          <button id="btn-results-shop" class="btn ghost" type="button">Shop</button>
           <button id="btn-menu" class="btn ghost" type="button">Title</button>
+        </div>
+      </div>
+
+      <div id="shop-screen" class="screen hidden">
+        <div class="screen-card shop-card">
+          <div class="shop-head">
+            <h2 class="shop-title">Shop</h2>
+            <div class="coin-chip" aria-live="polite">
+              <svg viewBox="0 0 24 24" class="coin-svg" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="#C9952A" stroke="#2A241F" stroke-width="2" /><circle cx="12" cy="12" r="6" fill="none" stroke="#8F6A1C" stroke-width="1.4" /><path d="M14.6 9.2c-.6-.7-1.5-1.1-2.6-1.1-1.6 0-2.6.8-2.6 1.9 0 2.6 5.4 1.3 5.4 3.9 0 1.1-1.1 1.9-2.8 1.9-1.2 0-2.2-.5-2.8-1.3" fill="none" stroke="#2A241F" stroke-width="1.8" stroke-linecap="round" /></svg>
+              <span id="shop-coins">0</span>
+            </div>
+          </div>
+          <div class="shop-stage">
+            <div class="shop-preview">
+              <canvas id="shop-canvas" class="shop-canvas" aria-label="Preview of the selected item"></canvas>
+              <button id="shop-test" class="btn ghost shop-test" type="button">Test gulp</button>
+            </div>
+            <div class="shop-detail">
+              <h3 id="shop-name" class="shop-name"></h3>
+              <p id="shop-tier" class="shop-tier"></p>
+              <p id="shop-blurb" class="shop-blurb"></p>
+              <button id="shop-action" class="btn primary" type="button">Equip</button>
+              <p id="shop-note" class="shop-note" aria-live="polite"></p>
+            </div>
+          </div>
+          <div id="shop-tabs" class="shop-tabs" role="tablist"></div>
+          <div id="shop-grid" class="shop-grid" role="list"></div>
+          <button id="btn-shop-back" class="btn ghost" type="button">Back</button>
         </div>
       </div>
 
