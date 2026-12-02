@@ -1,4 +1,4 @@
-import { PALETTE, WORLD } from '../palette.js';
+import { PALETTE, WORLD, VIEW } from '../palette.js';
 import { Atlas } from './Atlas.js';
 import { lerp, mulberry32, preferReducedMotion } from '../util.js';
 
@@ -8,6 +8,7 @@ export class Camera {
     this.y = WORLD.height / 2;
     this.zoom = 1;
     this.targetZoom = 1;
+    this.tilt = VIEW.tilt;
     this.reduced = preferReducedMotion();
     this.viewW = 800;
     this.viewH = 600;
@@ -20,37 +21,39 @@ export class Camera {
 
   follow(hole, dt) {
     if (!hole) return;
-    const smooth = this.reduced ? 8 : 4.5;
+    const smooth = this.reduced ? 8 : 5.5;
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
-    // Stay close early so hand-inked detail reads; still clamp hole screen size.
-    let z = 1.55 - (hole.radius - 22) * 0.004;
+    let z = 1.62 - (hole.radius - 22) * 0.0042;
     const viewMin = Math.min(this.viewW, this.viewH);
-    const maxHolePx = viewMin * 0.4;
+    const maxHolePx = viewMin * 0.38;
     const cap = maxHolePx / Math.max(hole.radius * 2.2, 1);
     z = Math.min(z, cap);
     this.targetZoom = clampZoom(z);
-    const zSmooth = this.reduced ? 3 : 1.8;
+    const zSmooth = this.reduced ? 3 : 2;
     this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, zSmooth * dt));
   }
 
+  /** CSS-pixel screen → world (accounts for Y tilt). */
   screenToWorld(sx, sy) {
+    const t = this.tilt;
     return {
       x: this.x + (sx - this.viewW / 2) / this.zoom,
-      y: this.y + (sy - this.viewH / 2) / this.zoom,
+      y: this.y + (sy - this.viewH / 2) / (this.zoom * t),
     };
   }
 
   worldToScreen(wx, wy) {
+    const t = this.tilt;
     return {
       x: (wx - this.x) * this.zoom + this.viewW / 2,
-      y: (wy - this.y) * this.zoom + this.viewH / 2,
+      y: (wy - this.y) * this.zoom * t + this.viewH / 2,
     };
   }
 }
 
 function clampZoom(z) {
-  return z < 0.36 ? 0.36 : z > 1.65 ? 1.65 : z;
+  return z < 0.34 ? 0.34 : z > 1.6 ? 1.6 : z;
 }
 
 export class Renderer {
@@ -74,7 +77,6 @@ export class Renderer {
     g.height = 512;
     const c = g.getContext('2d');
     const rng = mulberry32(42);
-    // Soft mottled lawn — not flat fill
     const grad = c.createLinearGradient(0, 0, 512, 512);
     grad.addColorStop(0, '#6E9A72');
     grad.addColorStop(0.5, '#7AAB7E');
@@ -99,8 +101,6 @@ export class Renderer {
   resize() {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    // Cap backing-store pixels — Retina 1440×900 at DPR 2 is 2880×1800 and
-    // was ~30fps in software; prefer sharpness under ~2.2M CSS*dpr².
     const raw = window.devicePixelRatio || 1;
     let dpr = Math.min(raw, 2);
     const budget = 2.2e6;
@@ -121,6 +121,7 @@ export class Renderer {
     const cam = this.camera;
     const w = cam.viewW;
     const h = cam.viewH;
+    const tilt = cam.tilt;
 
     this._fpsAcc += dt;
     this._fpsFrames++;
@@ -132,7 +133,6 @@ export class Renderer {
 
     if (world.player) cam.follow(world.player, dt);
 
-    // sky wash
     const grad = ctx.createLinearGradient(0, 0, 0, h);
     grad.addColorStop(0, PALETTE.skyTop);
     grad.addColorStop(1, PALETTE.skyBot);
@@ -141,25 +141,64 @@ export class Renderer {
 
     ctx.save();
     ctx.translate(w / 2, h / 2);
-    ctx.scale(cam.zoom, cam.zoom);
+    // 2.5D: foreshorten world Y — circles become openings, facades read taller
+    ctx.scale(cam.zoom, cam.zoom * tilt);
     ctx.translate(-cam.x, -cam.y);
 
     this._drawTerrain(ctx, world, cam);
     this._drawBlocks(ctx, world);
-    this._drawObjects(ctx, world, cam);
-    this._drawHoles(ctx, world);
+
+    // Split objects: ground vs falling (falling drawn inside hole after void)
+    const ground = this._vis || (this._vis = []);
+    const falling = this._falling || (this._falling = []);
+    ground.length = 0;
+    falling.length = 0;
+    this._collectVisible(world, cam, ground, falling);
+
+    // Early-fall props still tip over the rim above the opening
+    const tipping = this._tipping || (this._tipping = []);
+    tipping.length = 0;
+    const sunk = this._sunk || (this._sunk = []);
+    sunk.length = 0;
+    for (let i = 0; i < falling.length; i++) {
+      if (falling[i].fallDepth < 0.5) tipping.push(falling[i]);
+      else sunk.push(falling[i]);
+    }
+
+    ground.sort((a, b) => a.y - b.y);
+    for (let i = 0; i < ground.length; i++) {
+      this._drawOneObject(ctx, ground[i], cam, false);
+    }
+
+    // Hole opening + sunk props first; tip lean drawn AFTER apron so it stays visible
+    this._drawHolesPass(ctx, world, sunk, cam);
+
+    tipping.sort((a, b) => a.y - b.y);
+    for (let i = 0; i < tipping.length; i++) {
+      this._drawOneObject(ctx, tipping[i], cam, false);
+    }
+
+    // Name chips above tipping props
+    this._drawHoleLabels(ctx, world);
+
     this._drawParticles(ctx, world);
 
     ctx.restore();
 
-    // Paper tooth + soft vignette — sells illustrated print, not flat UI chrome
     ctx.save();
     ctx.globalAlpha = 0.045;
     ctx.fillStyle = '#2A241F';
     const grain = this._grain || (this._grain = makeGrain());
     ctx.drawImage(grain, 0, 0, w, h);
     ctx.globalAlpha = 1;
-    const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.max(w, h) * 0.72);
+    const vig = ctx.createRadialGradient(
+      w / 2,
+      h / 2,
+      Math.min(w, h) * 0.35,
+      w / 2,
+      h / 2,
+      Math.max(w, h) * 0.72
+    );
     vig.addColorStop(0, 'rgba(0,0,0,0)');
     vig.addColorStop(1, 'rgba(42,36,31,0.16)');
     ctx.fillStyle = vig;
@@ -169,15 +208,27 @@ export class Renderer {
     if (input) input.drawStick(ctx);
   }
 
+  _collectVisible(world, cam, ground, falling) {
+    const hw = cam.viewW / cam.zoom / 2 + 140;
+    const hh = cam.viewH / (cam.zoom * cam.tilt) / 2 + 160;
+    const objs = world.objects;
+    for (let i = 0; i < objs.length; i++) {
+      const o = objs[i];
+      if (!o.alive || o.state === 'gone') continue;
+      if (Math.abs(o.x - cam.x) > hw || Math.abs(o.y - cam.y) > hh) continue;
+      if (o.state === 'falling') falling.push(o);
+      else ground.push(o);
+    }
+  }
+
   _drawTerrain(ctx, world, cam) {
     const hw = cam.viewW / cam.zoom / 2 + 64;
-    const hh = cam.viewH / cam.zoom / 2 + 64;
+    const hh = cam.viewH / (cam.zoom * cam.tilt) / 2 + 64;
     const x0 = cam.x - hw;
     const y0 = cam.y - hh;
     const x1 = cam.x + hw;
     const y1 = cam.y + hh;
 
-    // Beyond-town fields (not endless identical lawn)
     ctx.fillStyle = '#5A7A58';
     ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
     ctx.fillStyle = 'rgba(42,36,31,0.06)';
@@ -185,7 +236,6 @@ export class Renderer {
       ctx.fillRect(fx, y0, 2, y1 - y0);
     }
 
-    // Town lawn only inside the map
     const tile = 512;
     const ix0 = Math.max(0, x0);
     const iy0 = Math.max(0, y0);
@@ -204,7 +254,6 @@ export class Renderer {
     }
     ctx.restore();
 
-    // Town boundary — dirt track + fence so the edge reads finished
     ctx.strokeStyle = '#8B7355';
     ctx.lineWidth = 28;
     ctx.strokeRect(30, 30, world.width - 60, world.height - 60);
@@ -217,11 +266,9 @@ export class Renderer {
     ctx.strokeRect(22, 22, world.width - 44, world.height - 44);
     ctx.setLineDash([]);
 
-    // Full road bed first (streets between parcels)
     ctx.fillStyle = PALETTE.road;
     ctx.fillRect(60, 60, world.width - 120, world.height - 120);
 
-    // Crosswalk ticks on main axes
     ctx.fillStyle = PALETTE.roadLine;
     for (let i = 0; i < 18; i++) {
       ctx.fillRect(world.width / 2 - 40 + i * 8, world.height / 2 - 52, 4, 18);
@@ -232,7 +279,7 @@ export class Renderer {
   _drawBlocks(ctx, world) {
     const cam = this.camera;
     const hw = cam.viewW / cam.zoom / 2 + 80;
-    const hh = cam.viewH / cam.zoom / 2 + 80;
+    const hh = cam.viewH / (cam.zoom * cam.tilt) / 2 + 100;
     for (let i = 0; i < world.blocks.length; i++) {
       const b = world.blocks[i];
       if (b.x > cam.x + hw || b.x + b.w < cam.x - hw) continue;
@@ -240,7 +287,6 @@ export class Renderer {
       drawLivedInBlock(ctx, b, this.atlas);
     }
 
-    // Only draw avenue dashes when the axes are on-screen
     ctx.save();
     ctx.strokeStyle = PALETTE.roadLine;
     ctx.lineWidth = 2;
@@ -258,151 +304,231 @@ export class Renderer {
     ctx.restore();
   }
 
-  _drawObjects(ctx, world, cam) {
+  _drawOneObject(ctx, o, cam, insideHole) {
     const atlas = this.atlas;
-    const hw = cam.viewW / cam.zoom / 2 + 120;
-    const hh = cam.viewH / cam.zoom / 2 + 120;
-    const objs = world.objects;
+    const key = spriteKey(o);
+    const depth = o.state === 'falling' ? o.fallDepth : 0;
+    const scale =
+      (o.state === 'falling' ? o.fallScale : 1) * (o.radius / baseRadius(o.kind));
+    const sz = spriteSize(o.kind);
+    const dw = sz.w * scale;
+    const dh = sz.h * scale;
 
-    // painter's algorithm-ish: y sort only visible — use insertion into temp? avoid alloc: draw in array order but accept slight overlap errors for perf, OR sort indices.
-    // For charm, sort visible subset into reusable buffer.
-    const buf = this._vis || (this._vis = []);
-    buf.length = 0;
-    for (let i = 0; i < objs.length; i++) {
-      const o = objs[i];
-      if (!o.alive || o.state === 'gone') continue;
-      if (Math.abs(o.x - cam.x) > hw || Math.abs(o.y - cam.y) > hh) continue;
-      buf.push(o);
-    }
-    buf.sort((a, b) => a.y - b.y);
+    // Sink below the rim as depth grows (world Y down + scale already)
+    const sink = insideHole ? depth * (o.height * 0.55 + 28) : 0;
+    const drawX = o.x;
+    const drawY = o.y + sink * 0.35 - dh * 0.15;
 
-    for (let i = 0; i < buf.length; i++) {
-      const o = buf[i];
-      const key = spriteKey(o);
-      const scale = (o.state === 'falling' ? o.fallScale : 1) * (o.radius / baseRadius(o.kind));
-      const dw = spriteSize(o.kind).w * scale;
-      const dh = spriteSize(o.kind).h * scale;
-
-      // soft contact shadow
-      ctx.globalAlpha = 0.18 * (o.state === 'falling' ? o.fallScale : 1);
+    if (!insideHole) {
+      ctx.globalAlpha = 0.18;
       ctx.fillStyle = '#2A241F';
       ctx.beginPath();
-      ctx.ellipse(o.x, o.y + dh * 0.35, dw * 0.35, dh * 0.12, 0, 0, Math.PI * 2);
+      ctx.ellipse(o.x, o.y + dh * 0.28, dw * 0.34, dh * 0.1, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.globalAlpha = 1;
+    }
 
-      if (o.state === 'wobbling') {
-        ctx.save();
-        ctx.strokeStyle = PALETTE.wobble;
-        ctx.lineWidth = 2;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.arc(o.x, o.y, o.radius + 6, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.restore();
-      }
+    if (o.state === 'wobbling') {
+      ctx.save();
+      ctx.strokeStyle = PALETTE.wobble;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, o.radius + 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
 
-      atlas.draw(ctx, key, o.x, o.y - dh * 0.15, dw, dh, o.angle);
+    const tumble =
+      o.angle + (o.state === 'falling' ? o.fallTip * (0.5 + depth) : o.fallTip || 0);
 
-      // Facade / awning text matches the world name for this building
-      if (o.signShort && cam.zoom > 0.38) {
-        const label = o.signShort;
-        let fontPx = Math.max(8, Math.min(14, dh * 0.14));
-        if (o.kind === 'shop' || o.kind === 'kiosk') fontPx = Math.max(9, dh * 0.13);
-        if (o.kind === 'van') fontPx = Math.max(8, dw * 0.12);
-        ctx.save();
-        ctx.translate(o.x, o.y - dh * 0.15);
-        if (o.angle) ctx.rotate(o.angle);
-        ctx.fillStyle = PALETTE.ink;
-        ctx.font = `700 ${fontPx}px "Shantell Sans", sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        let ty = 0;
-        if (o.kind === 'shop') ty = dh * 0.08;
-        else if (o.kind === 'kiosk') ty = dh * 0.12;
-        else if (o.kind === 'van') ty = -dh * 0.05;
-        else if (o.kind === 'building') ty = dh * 0.38;
-        else if (o.kind === 'house') ty = -dh * 0.42;
-        else ty = -dh * 0.4;
-        ctx.fillText(label, 0, ty);
-        ctx.restore();
-      } else if (o.sign && o.kind === 'house' && cam.zoom > 0.5) {
-        ctx.fillStyle = PALETTE.inkSoft;
-        ctx.font = `${Math.max(8, 9 * scale)}px "Shantell Sans", sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillText(o.sign, o.x, o.y - dh * 0.55);
-      }
+    if (insideHole) {
+      // Clipped by caller — tumble + sink + darken as it drops into the void
+      const t = Math.min(1, (depth - 0.5) / 0.5);
+      const shade = 0.2 + t * 0.7;
+      const sinkY = t * (36 + o.height * 0.5);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0.18, 1 - t * 0.65);
+      ctx.translate(drawX, drawY + sinkY);
+      ctx.rotate(tumble + t * 2.5);
+      ctx.scale(Math.max(0.4, 1 - t * 0.45), Math.max(0.35, 1 - t * 0.55));
+      atlas.draw(ctx, key, 0, 0, dw, dh, 0);
+      ctx.fillStyle = `rgba(10,8,6,${shade})`;
+      ctx.fillRect(-dw / 2 - 2, -dh / 2 - 2, dw + 4, dh + 4);
+      ctx.restore();
+      return;
+    }
+
+    // Hinge tip: feet stay near rim, body rotates over into the opening
+    if (o.state === 'falling' && depth < 0.5) {
+      const hole = o.wobbleHole;
+      const toward = hole
+        ? Math.atan2(hole.y - o.y, hole.x - o.x)
+        : 0;
+      const lean = Math.min(1, 0.2 + depth / 0.42); // 0.2 → 1
+      const hinge = lean * (Math.PI * 0.55); // up to ~99°
+      const slide = lean * Math.min(hole ? hole.radius * 0.35 : 20, 28);
+      ctx.save();
+      ctx.translate(
+        o.x + Math.cos(toward) * slide,
+        o.y + Math.sin(toward) * slide
+      );
+      ctx.rotate(toward);
+      // Local +X = into hole; tip forward around the near edge
+      ctx.translate(-dw * 0.05, 0);
+      ctx.rotate(hinge);
+      ctx.translate(0, -dh * 0.42);
+      atlas.draw(ctx, key, 0, 0, dw, dh, o.angle * 0.4);
+      ctx.restore();
+    } else {
+      atlas.draw(ctx, key, drawX, drawY, dw, dh, tumble);
+    }
+
+    if (o.signShort && cam.zoom > 0.36) {
+      const label = o.signShort;
+      let fontPx = Math.max(8, Math.min(14, dh * 0.14));
+      if (o.kind === 'shop' || o.kind === 'kiosk') fontPx = Math.max(9, dh * 0.13);
+      if (o.kind === 'van') fontPx = Math.max(8, dw * 0.12);
+      ctx.save();
+      ctx.translate(drawX, drawY);
+      if (tumble) ctx.rotate(tumble);
+      ctx.fillStyle = PALETTE.ink;
+      ctx.font = `700 ${fontPx}px "Shantell Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      let ty = 0;
+      if (o.kind === 'shop') ty = dh * 0.12;
+      else if (o.kind === 'kiosk') ty = dh * 0.14;
+      else if (o.kind === 'van') ty = -dh * 0.02;
+      else if (o.kind === 'building') ty = dh * 0.4;
+      else if (o.kind === 'house') ty = -dh * 0.38;
+      else ty = -dh * 0.35;
+      ctx.fillText(label, 0, ty);
+      ctx.restore();
     }
   }
 
-  _drawHoles(ctx, world) {
+  /**
+   * Hole as a real opening: dirt apron → void → clipped falling props → rim.
+   */
+  _drawHolesPass(ctx, world, falling, cam) {
     const holes = world.holes;
-    // draw smaller first so big holes feel dominant
     const order = this._holeOrder || (this._holeOrder = []);
     order.length = 0;
     for (let i = 0; i < holes.length; i++) if (holes[i].alive) order.push(holes[i]);
-    order.sort((a, b) => a.radius - b.radius);
+    order.sort((a, b) => a.y - b.y || a.radius - b.radius);
+
+    // Group falling by nearest hole
+    const byHole = this._fallByHole || (this._fallByHole = new Map());
+    byHole.clear();
+    for (let i = 0; i < falling.length; i++) {
+      const o = falling[i];
+      const h = o.wobbleHole;
+      if (!h || !h.alive) continue;
+      let list = byHole.get(h.id);
+      if (!list) {
+        list = [];
+        byHole.set(h.id, list);
+      }
+      list.push(o);
+    }
 
     for (let i = 0; i < order.length; i++) {
       const h = order[i];
-      // Keep nearly circular — squash is a subtle pulse, not an oval morph
       const pulse = 1 + (1 - h.squash) * 0.06;
       const rx = h.radius * pulse;
       const ry = h.radius * (2 - pulse);
 
-      // Soft contact shadow under rim
-      ctx.fillStyle = 'rgba(42,36,31,0.18)';
+      // Contact shadow
+      ctx.fillStyle = 'rgba(42,36,31,0.2)';
       ctx.beginPath();
-      ctx.ellipse(h.x + 2, h.y + ry * 0.15, rx * 1.2, ry * 0.55, 0, 0, Math.PI * 2);
+      ctx.ellipse(h.x + 2, h.y + ry * 0.2, rx * 1.25, ry * 0.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // crumbly outer dirt apron
+      // Dirt apron
       ctx.fillStyle = '#6B5340';
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.18, ry * 1.18, h.id, 0.09);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.2, ry * 1.2, h.id, 0.09);
       ctx.fill();
 
-      // mid dirt lip
       ctx.fillStyle = PALETTE.holeRim;
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.08, ry * 1.08, h.id + 1, 0.06);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.1, ry * 1.1, h.id + 1, 0.06);
       ctx.fill();
 
-      // lighter cracked lip ring
       ctx.fillStyle = '#7A6250';
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.02, ry * 1.02, h.id + 4, 0.05);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.03, ry * 1.03, h.id + 4, 0.05);
       ctx.fill();
 
-      // void with depth
-      const g = ctx.createRadialGradient(h.x - rx * 0.12, h.y - ry * 0.18, ry * 0.05, h.x, h.y, rx);
-      g.addColorStop(0, '#3A3028');
-      g.addColorStop(0.35, PALETTE.holeInner);
+      // Interior walls (cylindrical feel under the rim)
+      ctx.save();
+      ctx.beginPath();
+      irregularEllipse(ctx, h.x, h.y, rx * 0.92, ry * 0.92, h.id + 2, 0.04);
+      ctx.clip();
+
+      // Wall band
+      const wall = ctx.createLinearGradient(h.x, h.y - ry, h.x, h.y + ry);
+      wall.addColorStop(0, '#3A3028');
+      wall.addColorStop(0.35, '#241E18');
+      wall.addColorStop(1, PALETTE.holeVoid);
+      ctx.fillStyle = wall;
+      ctx.fillRect(h.x - rx, h.y - ry, rx * 2, ry * 2);
+
+      // Deep void
+      const g = ctx.createRadialGradient(
+        h.x - rx * 0.1,
+        h.y - ry * 0.15,
+        ry * 0.05,
+        h.x,
+        h.y,
+        rx * 0.95
+      );
+      g.addColorStop(0, '#2A221C');
+      g.addColorStop(0.45, PALETTE.holeInner);
       g.addColorStop(1, PALETTE.holeVoid);
       ctx.fillStyle = g;
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 0.9, ry * 0.9, h.id + 2, 0.04);
+      irregularEllipse(ctx, h.x, h.y + ry * 0.08, rx * 0.82, ry * 0.82, h.id + 5, 0.03);
       ctx.fill();
 
-      ctx.strokeStyle = 'rgba(139,107,74,0.4)';
-      ctx.lineWidth = Math.max(1.2, rx * 0.045);
+      // Falling objects clipped to the opening — tip, tumble, sink
+      const falls = byHole.get(h.id);
+      if (falls) {
+        falls.sort((a, b) => a.fallDepth - b.fallDepth);
+        for (let f = 0; f < falls.length; f++) {
+          this._drawOneObject(ctx, falls[f], cam, true);
+        }
+      }
+
+      ctx.restore();
+
+      // Inner depth ring
+      ctx.strokeStyle = 'rgba(139,107,74,0.35)';
+      ctx.lineWidth = Math.max(1.2, rx * 0.04);
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 0.58, ry * 0.58, h.id + 3, 0.03);
+      irregularEllipse(ctx, h.x, h.y, rx * 0.55, ry * 0.55, h.id + 3, 0.03);
       ctx.stroke();
 
-      // ink outline
+      // Rim lip on top of clipped contents
       ctx.strokeStyle = PALETTE.ink;
       ctx.lineWidth = 2.6;
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.18, ry * 1.18, h.id, 0.09);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.2, ry * 1.2, h.id, 0.09);
       ctx.stroke();
 
-      // pebbles + grass tufts on rim
+      ctx.strokeStyle = 'rgba(139,107,74,0.55)';
+      ctx.lineWidth = Math.max(2, rx * 0.06);
+      ctx.beginPath();
+      irregularEllipse(ctx, h.x, h.y, rx * 0.95, ry * 0.95, h.id + 6, 0.04);
+      ctx.stroke();
+
+      // Rim pebbles / grass
       for (let c = 0; c < 7; c++) {
         const a = h.id * 1.7 + c * 0.95;
-        const px = h.x + Math.cos(a) * rx * 1.08;
-        const py = h.y + Math.sin(a) * ry * 1.08;
+        const px = h.x + Math.cos(a) * rx * 1.1;
+        const py = h.y + Math.sin(a) * ry * 1.1;
         ctx.fillStyle = c % 2 === 0 ? PALETTE.holeRimLight : '#8B7355';
         ctx.beginPath();
         ctx.ellipse(px, py, 2 + (c % 3), 1.5 + (c % 2), a, 0, Math.PI * 2);
@@ -416,36 +542,41 @@ export class Renderer {
           ctx.stroke();
         }
       }
+    }
+  }
 
-      // name tag — paper chip, always readable
-      const label = h.name;
-      if (label) {
-        ctx.font = `600 ${Math.max(11, Math.min(15, 12 + h.radius * 0.04))}px "Shantell Sans", sans-serif`;
-        const tw = ctx.measureText(label).width;
-        const lx = h.x - tw / 2 - 7;
-        const ly = h.y - ry - 20;
-        ctx.fillStyle = '#F2EBE0';
-        let stroke = PALETTE.ink;
-        if (h.isPlayer) stroke = PALETTE.mustard;
-        else if (h.botType === 'hunter') stroke = PALETTE.brick;
-        else if (h.botType === 'cautious') stroke = PALETTE.awning;
-        else if (h.botType === 'farmer') stroke = PALETTE.moss;
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = h.isPlayer || h._hunt > 0.4 || h._fear > 0.5 ? 2.8 : 1.8;
-        roundRectPath(ctx, lx, ly - 12, tw + 14, 18, 7);
+  _drawHoleLabels(ctx, world) {
+    const holes = world.holes;
+    for (let i = 0; i < holes.length; i++) {
+      const h = holes[i];
+      if (!h.alive || !h.name) continue;
+      const pulse = 1 + (1 - h.squash) * 0.06;
+      const ry = h.radius * (2 - pulse);
+      ctx.font = `600 ${Math.max(11, Math.min(15, 12 + h.radius * 0.04))}px "Shantell Sans", sans-serif`;
+      const tw = ctx.measureText(h.name).width;
+      const lx = h.x - tw / 2 - 7;
+      const ly = h.y - ry - 22;
+      ctx.fillStyle = '#F2EBE0';
+      let stroke = PALETTE.ink;
+      if (h.isPlayer) stroke = PALETTE.mustard;
+      else if (h.botType === 'hunter') stroke = PALETTE.brick;
+      else if (h.botType === 'cautious') stroke = PALETTE.awning;
+      else if (h.botType === 'farmer') stroke = PALETTE.moss;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = h.isPlayer || h._hunt > 0.4 || h._fear > 0.5 ? 2.8 : 1.8;
+      roundRectPath(ctx, lx, ly - 12, tw + 14, 18, 7);
+      ctx.fill();
+      ctx.stroke();
+      if (h.isPlayer) {
+        ctx.fillStyle = PALETTE.mustard;
+        ctx.beginPath();
+        ctx.arc(lx + 6, ly - 3, 3, 0, Math.PI * 2);
         ctx.fill();
-        ctx.stroke();
-        if (h.isPlayer) {
-          ctx.fillStyle = PALETTE.mustard;
-          ctx.beginPath();
-          ctx.arc(lx + 6, ly - 3, 3, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.fillStyle = PALETTE.ink;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, h.x, ly - 3);
       }
+      ctx.fillStyle = PALETTE.ink;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(h.name, h.x, ly - 3);
     }
   }
 
@@ -553,18 +684,18 @@ function baseRadius(kind) {
 function spriteSize(kind) {
   const map = {
     crumb: { w: 14, h: 12 },
-    cone: { w: 34, h: 42 },
-    hydrant: { w: 32, h: 42 },
-    person: { w: 30, h: 44 },
-    bike: { w: 50, h: 32 },
-    bench: { w: 52, h: 26 },
-    kiosk: { w: 58, h: 58 },
-    tree: { w: 72, h: 86 },
-    car: { w: 78, h: 42 },
-    van: { w: 88, h: 46 },
-    house: { w: 110, h: 100 },
-    shop: { w: 128, h: 112 },
-    building: { w: 140, h: 158 },
+    cone: { w: 34, h: 48 },
+    hydrant: { w: 36, h: 48 },
+    person: { w: 30, h: 48 },
+    bike: { w: 54, h: 36 },
+    bench: { w: 54, h: 30 },
+    kiosk: { w: 62, h: 72 },
+    tree: { w: 76, h: 96 },
+    car: { w: 86, h: 56 },
+    van: { w: 94, h: 62 },
+    house: { w: 124, h: 130 },
+    shop: { w: 142, h: 140 },
+    building: { w: 152, h: 196 },
   };
   return map[kind] || { w: 32, h: 32 };
 }
@@ -602,13 +733,12 @@ function spriteKey(o) {
   }
 }
 
-/** Composed illustrated parcel — yards, fences, beds, paths, not empty hatch. */
+/** Composed illustrated parcel — yards, fences, beds, paths. */
 function drawLivedInBlock(ctx, b, atlas) {
   const rng = mulberry32(b.seed);
 
-  // Sidewalk ring with broken curb line
   ctx.fillStyle = '#C9BDAA';
-  roundish(ctx, b.x - 16, b.y - 16, b.w + 32, b.h + 32, 16, rng);
+  roundish(ctx, b.x - 14, b.y - 14, b.w + 28, b.h + 28, 14, rng);
   ctx.fill();
   ctx.strokeStyle = PALETTE.ink;
   ctx.lineWidth = 1.8;
@@ -621,7 +751,6 @@ function drawLivedInBlock(ctx, b, atlas) {
     return;
   }
 
-  // Main lot fill by style
   const fills = {
     yard: '#B9C8A6',
     plaza: '#D2C6B2',
@@ -638,43 +767,63 @@ function drawLivedInBlock(ctx, b, atlas) {
   ctx.stroke();
   ctx.globalAlpha = 1;
 
-  // Building pad(s) — painted footprints so lots feel occupied even before props
-  const pads = 1 + ((b.seed >> 3) % 2);
+  // Pads + ground stamps so lots aren't empty beige
+  const pads = 3 + ((b.seed >> 3) % 2);
   for (let p = 0; p < pads; p++) {
-    const pw = 48 + rng() * Math.min(80, b.w * 0.35);
-    const ph = 40 + rng() * Math.min(60, b.h * 0.3);
-    const px = b.x + 18 + p * (b.w * 0.35) + rng() * 10;
-    const py = b.y + 20 + rng() * 16;
+    const pw = 40 + rng() * Math.min(64, b.w * 0.28);
+    const ph = 32 + rng() * Math.min(44, b.h * 0.24);
+    const px = b.x + 10 + (p % 3) * (b.w * 0.3) + rng() * 6;
+    const py = b.y + 12 + ((p / 3) | 0) * (b.h * 0.28) + rng() * 8;
     ctx.fillStyle = p % 2 === 0 ? '#E0D4C0' : '#D8CCB8';
     roundish(ctx, px, py, pw, ph, 6, rng);
     ctx.fill();
+    ctx.fillStyle = 'rgba(42,36,31,0.14)';
+    ctx.fillRect(px + 2, py + ph - 3, pw - 4, 6);
     ctx.strokeStyle = 'rgba(42,36,31,0.25)';
     ctx.lineWidth = 1.4;
     ctx.stroke();
-    // tiny foundation shadow
-    ctx.fillStyle = 'rgba(42,36,31,0.08)';
-    ctx.fillRect(px + 4, py + ph - 4, pw - 8, 4);
+  }
+  // Dense ground speckles / cobble / tufts across the lot
+  for (let s = 0; s < 28; s++) {
+    const sx = b.x + 8 + rng() * (b.w - 16);
+    const sy = b.y + 8 + rng() * (b.h - 16);
+    if (s % 3 === 0) {
+      ctx.fillStyle = 'rgba(79,122,98,0.28)';
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, 5 + rng() * 8, 3 + rng() * 4, rng(), 0, Math.PI * 2);
+      ctx.fill();
+    } else if (s % 3 === 1) {
+      ctx.fillStyle = rng() > 0.5 ? '#C4B8A4' : '#B8AC98';
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, 3 + rng() * 3, 2 + rng() * 2, rng(), 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = PALETTE.grassDark;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.quadraticCurveTo(sx + 2, sy - 4, sx - 1, sy - 7);
+      ctx.stroke();
+    }
   }
 
   if (b.style === 'yard' || b.style === 'garden') {
-    // Lawn patches + flower beds
-    for (let g = 0; g < 6; g++) {
+    for (let g = 0; g < 8; g++) {
       ctx.fillStyle = g % 2 === 0 ? 'rgba(79,122,98,0.35)' : 'rgba(110,154,114,0.3)';
       ctx.beginPath();
       ctx.ellipse(
-        b.x + 24 + rng() * (b.w - 48),
-        b.y + b.h * 0.55 + rng() * (b.h * 0.3),
-        12 + rng() * 18,
-        7 + rng() * 10,
+        b.x + 20 + rng() * (b.w - 40),
+        b.y + b.h * 0.45 + rng() * (b.h * 0.4),
+        10 + rng() * 16,
+        6 + rng() * 9,
         rng() * 0.5,
         0,
         Math.PI * 2
       );
       ctx.fill();
     }
-    // flower bed
-    const bx = b.x + 20 + rng() * 30;
-    const by = b.y + b.h - 50;
+    const bx = b.x + 16 + rng() * 24;
+    const by = b.y + b.h - 44;
     ctx.fillStyle = '#6B4E38';
     roundish(ctx, bx, by, 40, 14, 4, rng);
     ctx.fill();
@@ -689,34 +838,26 @@ function drawLivedInBlock(ctx, b, atlas) {
       ctx.fill();
     }
   } else if (b.style === 'plaza') {
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < 18; i++) {
       const cx = b.x + 12 + rng() * (b.w - 24);
       const cy = b.y + 12 + rng() * (b.h - 24);
       ctx.fillStyle = rng() > 0.5 ? '#C4B8A4' : '#B8AC98';
       ctx.beginPath();
       ctx.ellipse(cx, cy, 5 + rng() * 5, 3 + rng() * 3, rng(), 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(42,36,31,0.2)';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
     }
   } else if (b.style === 'market') {
-    for (let s = 0; s < 3; s++) {
-      const sx = b.x + 14 + s * ((b.w - 36) / 3);
-      const sy = b.y + b.h * 0.55 + (s % 2) * 18;
+    for (let s = 0; s < 4; s++) {
+      const sx = b.x + 12 + s * ((b.w - 30) / 4);
+      const sy = b.y + b.h * 0.52 + (s % 2) * 16;
       ctx.fillStyle = s % 2 === 0 ? PALETTE.awningAlt : PALETTE.awningGold;
-      roundish(ctx, sx, sy, 34, 14, 3, rng);
+      roundish(ctx, sx, sy, 32, 14, 3, rng);
       ctx.fill();
       ctx.strokeStyle = PALETTE.ink;
       ctx.lineWidth = 1.4;
       ctx.stroke();
-      ctx.fillStyle = '#F2EBE0';
-      ctx.globalAlpha = 0.35;
-      for (let t = 0; t < 3; t++) ctx.fillRect(sx + 4 + t * 10, sy + 2, 5, 10);
-      ctx.globalAlpha = 1;
     }
   } else {
-    // mews: brick path
     ctx.strokeStyle = 'rgba(42,36,31,0.12)';
     ctx.lineWidth = 8;
     ctx.lineCap = 'round';
@@ -726,7 +867,6 @@ function drawLivedInBlock(ctx, b, atlas) {
     ctx.stroke();
   }
 
-  // Fence with posts
   if (b.fence) {
     const fy = b.y + 8;
     ctx.strokeStyle = PALETTE.wood;
@@ -738,9 +878,6 @@ function drawLivedInBlock(ctx, b, atlas) {
       ctx.lineTo(fx + 9, fy);
     }
     ctx.stroke();
-    ctx.strokeStyle = PALETTE.ink;
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
     for (let fx = b.x + 10; fx < b.x + b.w - 10; fx += 24) {
       ctx.fillStyle = PALETTE.wood;
       ctx.fillRect(fx - 2, fy - 2, 4, 10);
@@ -750,25 +887,17 @@ function drawLivedInBlock(ctx, b, atlas) {
   }
 
   if (b.patio) {
-    const px = b.x + b.w * 0.52;
-    const py = b.y + b.h * 0.58;
+    const px = b.x + b.w * 0.5;
+    const py = b.y + b.h * 0.55;
     ctx.fillStyle = '#C2B6A2';
     roundish(ctx, px, py, 42, 32, 5, rng);
     ctx.fill();
     ctx.strokeStyle = PALETTE.ink;
     ctx.lineWidth = 1.5;
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(42,36,31,0.15)';
-    ctx.beginPath();
-    ctx.moveTo(px + 6, py + 10);
-    ctx.lineTo(px + 36, py + 10);
-    ctx.moveTo(px + 6, py + 20);
-    ctx.lineTo(px + 36, py + 20);
-    ctx.stroke();
   }
 
-  // Edge clutter — lamps, planters, crates, barrels
-  const clutter = 4 + (b.seed % 4);
+  const clutter = 5 + (b.seed % 4);
   for (let d = 0; d < clutter; d++) {
     const edge = d % 4;
     let dx;
@@ -788,7 +917,7 @@ function drawLivedInBlock(ctx, b, atlas) {
     }
     const roll = (b.seed + d * 31) % 5;
     if (roll === 0 && atlas.frames[`lamp${d % 4}`]) {
-      atlas.draw(ctx, `lamp${d % 4}`, dx, dy, 16, 30, (rng() - 0.5) * 0.1);
+      atlas.draw(ctx, `lamp${d % 4}`, dx, dy, 16, 32, (rng() - 0.5) * 0.1);
     } else if (roll === 1) {
       ctx.fillStyle = '#5A7A4A';
       roundish(ctx, dx - 8, dy - 4, 16, 10, 3, rng);
@@ -815,18 +944,10 @@ function drawLivedInBlock(ctx, b, atlas) {
       ctx.strokeStyle = PALETTE.ink;
       ctx.lineWidth = 1.2;
       ctx.stroke();
-      ctx.strokeStyle = 'rgba(42,36,31,0.35)';
-      ctx.beginPath();
-      ctx.ellipse(dx, dy - 1, 5, 2, 0, 0, Math.PI * 2);
-      ctx.stroke();
     } else {
       ctx.strokeStyle = PALETTE.inkSoft;
       ctx.lineWidth = 1.5;
       ctx.strokeRect(dx - 5, dy - 9, 10, 16);
-      ctx.beginPath();
-      ctx.moveTo(dx - 5, dy - 2);
-      ctx.lineTo(dx + 5, dy - 2);
-      ctx.stroke();
     }
   }
 }
@@ -838,14 +959,12 @@ function drawParkBlock(ctx, b, rng, atlas) {
   ctx.strokeStyle = PALETTE.ink;
   ctx.lineWidth = 2.2;
   ctx.stroke();
-  // soft grass mottling
   for (let i = 0; i < 20; i++) {
     ctx.fillStyle = i % 2 ? 'rgba(70,120,80,0.25)' : 'rgba(130,180,120,0.2)';
     ctx.beginPath();
     ctx.ellipse(b.x + rng() * b.w, b.y + rng() * b.h, 10 + rng() * 20, 6 + rng() * 12, rng(), 0, Math.PI * 2);
     ctx.fill();
   }
-  // winding path
   ctx.strokeStyle = '#C9BDAA';
   ctx.lineWidth = 10;
   ctx.lineCap = 'round';
@@ -860,12 +979,6 @@ function drawParkBlock(ctx, b, rng, atlas) {
     b.y + b.h * 0.35
   );
   ctx.stroke();
-  ctx.strokeStyle = PALETTE.ink;
-  ctx.lineWidth = 1.2;
-  ctx.globalAlpha = 0.35;
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-  // pond with shore
   ctx.fillStyle = '#6A9AAA';
   ctx.beginPath();
   ctx.ellipse(b.x + b.w * 0.55, b.y + b.h * 0.55, 24 + rng() * 10, 14 + rng() * 6, -0.25, 0, Math.PI * 2);
@@ -873,11 +986,6 @@ function drawParkBlock(ctx, b, rng, atlas) {
   ctx.strokeStyle = PALETTE.ink;
   ctx.lineWidth = 1.8;
   ctx.stroke();
-  ctx.strokeStyle = 'rgba(242,235,224,0.35)';
-  ctx.beginPath();
-  ctx.ellipse(b.x + b.w * 0.52, b.y + b.h * 0.52, 10, 4, -0.3, 0, Math.PI);
-  ctx.stroke();
-  // benches + lamp
   if (atlas.frames.bench0) atlas.draw(ctx, 'bench0', b.x + 40, b.y + 36, 28, 14, -0.05);
   if (atlas.frames.bench1) atlas.draw(ctx, 'bench1', b.x + b.w - 50, b.y + b.h - 40, 28, 14, 0.08);
   if (atlas.frames.lamp0) atlas.draw(ctx, 'lamp0', b.x + b.w * 0.3, b.y + b.h * 0.4, 14, 28, 0);
