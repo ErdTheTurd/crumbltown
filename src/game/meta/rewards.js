@@ -5,7 +5,7 @@
  */
 export const REWARD = {
   place: [40, 24, 14],
-  placeFloor: 4,
+  placeFloor: 12,
   swallowEach: 5,
   swallowCap: 25,
   goldEach: 5,
@@ -18,8 +18,8 @@ const STORAGE_KEY = 'crumbltown.dailyWin.v1';
 /** Log-scaled so huge late-round scores don't swamp placement. */
 export function appetiteCoins(score) {
   const s = Math.max(0, Number(score) || 0);
-  if (s < 5000) return 0;
-  return Math.min(REWARD.appetiteCap, Math.floor(Math.log2(s / 5000) * 3));
+  if (s < 1200) return 0;
+  return Math.min(REWARD.appetiteCap, Math.floor(Math.log2(s / 1200) * 2.4));
 }
 
 export function roundReward({ score, place, swallows = 0, gold = 0, dailyWin = false }) {
@@ -41,7 +41,7 @@ export function roundReward({ score, place, swallows = 0, gold = 0, dailyWin = f
     },
     {
       id: 'swallows',
-      label: 'Swallows',
+      label: 'Rival holes you swallowed',
       detail: String(safeSwallows),
       value: Math.min(REWARD.swallowCap, safeSwallows * REWARD.swallowEach),
     },

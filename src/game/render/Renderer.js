@@ -40,12 +40,15 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Noticeable pull-back as the hole grows: ~1.55 at start → ~0.7 when huge.
-    const base = Math.max(1.05, Math.min(1.75, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    let z = base - (hole.radius - 22) * 0.012 * (base / 1.5);
-    const cap = (Math.min(this.viewW, this.viewH) * 0.38) / Math.max(hole.radius * 2.5, 1);
+    // Start tight; by late round the view is ~3.5× wider (a few districts, not the whole map).
+    const base = Math.max(1.4, Math.min(1.95, Math.min(this.viewW, this.viewH * 1.3) / 640));
+    // Clear stepwise open: ~2× by car tier, ~3.5× by late-round size.
+    const t = clamp((hole.radius - 22) / 70, 0, 1);
+    const eased = t * t * (3 - 2 * t);
+    let z = base * (1 - eased * (1 - 1 / 3.5));
+    const cap = (Math.min(this.viewW, this.viewH) * 0.46) / Math.max(hole.radius * 1.95, 1);
     z = Math.min(z, cap);
-    return z < 0.32 ? 0.32 : z;
+    return Math.max(base / 3.6, z);
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -92,7 +95,9 @@ export class Camera {
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
     this.targetZoom = this._zoomFor(hole);
-    this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3.5 : 2.8) * dt));
+    // Smooth zoom-out with growth; reduced motion snaps instead of lingering.
+    if (this.reduced) this.zoom = this.targetZoom;
+    else this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, 2.2 * dt));
     this.clampToMap();
   }
 
@@ -236,7 +241,8 @@ export class Renderer {
     const sprites = this.sprites;
     const early = world.time < 22;
     const title = this._titleMode;
-    sprites.beginFrame(exact ? (early || title ? 8 : 10) : title ? 2 : 4);
+    // Higher early budget after a round starts so cold sprites don't hitch the first seconds.
+    sprites.beginFrame(exact ? (early || title ? 16 : 12) : title ? 4 : 6);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
@@ -278,19 +284,19 @@ export class Renderer {
       ? lodZ < 1.1
         ? 16
         : 12
-      : lodZ < 0.55
-        ? 24
-        : lodZ < 0.7
-          ? 18
-          : lodZ < 0.9
-            ? 13
-            : lodZ < 1.1
+      : lodZ < 0.65
+        ? 28
+        : lodZ < 0.8
+          ? 20
+          : lodZ < 0.95
+            ? 14
+            : lodZ < 1.15
               ? 9
-              : lodZ < 1.3
+              : lodZ < 1.35
                 ? 6
                 : 0;
-    const lodStride = title || lodZ < 0.9 ? 2 : lodZ < 1.15 ? 2 : 1;
-    const lodMaxR = lodZ < 0.7 ? 42 : lodZ < 0.9 ? 30 : 20;
+    const lodStride = title || lodZ < 0.75 ? 3 : lodZ < 0.95 ? 2 : lodZ < 1.2 ? 2 : 1;
+    const lodMaxR = lodZ < 0.75 ? 48 : lodZ < 0.95 ? 34 : 22;
     let hiIdx = 0;
     let drawn = 0;
     for (let i = lo; i < objs.length; i++) {
@@ -337,6 +343,7 @@ export class Renderer {
     if (input) this._drawPlayerOutline(ctx, world.player, z, ox, oy);
     this._drawParticles(ctx, world, z, ox, oy);
     this._drawChips(ctx, world, z, ox, oy);
+    this._drawLandmarkHints(ctx, world, z, ox, oy);
 
     if (input) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -645,100 +652,118 @@ export class Renderer {
     f.y1 = cam.y + hh;
   }
 
-  /** Power-up pickups: hand-inked tokens on the ground, bobbing gently (still when reduced motion). */
+  /**
+   * Power-up pickups: distinct colored silhouettes that stay readable when zoomed out
+   * (screen size floors as z drops).
+   */
   _drawPickups(ctx, world, z, ox, oy) {
     const list = world.pickups;
     if (!list.length) return;
     const W = this.canvas.width;
     const H = this.canvas.height;
     const bob = world.reducedMotion ? 0 : 1;
+    // Soft floor so late-round zoom doesn't shrink tokens into dots.
+    const r = Math.max(30, 48 * Math.pow(Math.max(z, 0.35), 0.42));
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       const sx = p.x * z + ox;
       const sy = p.y * T * z + oy;
-      const r = 17 * z;
       if (sx < -r * 2 || sx > W + r * 2 || sy < -r * 2 || sy > H + r * 2) continue;
-      const lift = Math.sin(world.time * 2.4 + p.ph) * 2.5 * z * bob;
-      ctx.fillStyle = 'rgba(42,36,31,0.18)';
+      const lift = Math.sin(world.time * 2.4 + p.ph) * 3.5 * Math.max(z, 0.5) * bob;
+      ctx.fillStyle = 'rgba(42,36,31,0.28)';
       ctx.beginPath();
-      ctx.ellipse(sx, sy, r * 1.05, r * T * 1.05, 0, 0, Math.PI * 2);
+      ctx.ellipse(sx, sy + 2, r * 1.05, r * T * 0.95, 0, 0, Math.PI * 2);
       ctx.fill();
-      const cy = sy - 8 * z + lift;
-      ctx.fillStyle = p.type === 'gold' ? '#E2B65A' : '#F4ECDC';
-      irregular(ctx, sx, cy, r, r * 0.92, p.id * 3.1, 0.06);
-      ctx.fill();
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = Math.max(1.2, z * 1.4);
-      ctx.stroke();
-      this._drawPickupGlyph(ctx, p.type, sx, cy, r * 0.6);
+      const cy = sy - Math.max(8, 10 * z) + lift;
+      this._drawPickupBody(ctx, p.type, sx, cy, r, p.id);
     }
   }
 
-  _drawPickupGlyph(ctx, type, x, y, s) {
+  _drawPickupBody(ctx, type, x, y, r, id) {
     ctx.save();
     ctx.translate(x, y);
-    ctx.scale(s, s);
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
+    const lw = Math.max(2, r * 0.08);
+    ctx.lineWidth = lw;
     ctx.strokeStyle = INK;
-    ctx.lineWidth = 0.16;
     if (type === 'magnet') {
-      ctx.strokeStyle = PALETTE.brick;
-      ctx.lineWidth = 0.32;
+      // U-shaped horseshoe — terracotta.
+      ctx.fillStyle = PALETTE.brick;
       ctx.beginPath();
-      ctx.moveTo(-0.5, -0.7);
-      ctx.lineTo(-0.5, 0.05);
-      ctx.arc(0, 0.05, 0.5, Math.PI, 0, false);
-      ctx.lineTo(0.5, -0.7);
+      ctx.moveTo(-r * 0.62, -r * 0.72);
+      ctx.lineTo(-r * 0.62, r * 0.05);
+      ctx.arc(0, r * 0.05, r * 0.62, Math.PI, 0, false);
+      ctx.lineTo(r * 0.62, -r * 0.72);
+      ctx.lineTo(r * 0.32, -r * 0.72);
+      ctx.lineTo(r * 0.32, r * 0.05);
+      ctx.arc(0, r * 0.05, r * 0.32, 0, Math.PI, true);
+      ctx.lineTo(-r * 0.32, -r * 0.72);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 0.1;
-      ctx.beginPath();
-      ctx.moveTo(-0.5, -0.5);
-      ctx.lineTo(-0.5, -0.7);
-      ctx.moveTo(0.5, -0.5);
-      ctx.lineTo(0.5, -0.7);
-      ctx.stroke();
+      ctx.fillStyle = PALETTE.inkSoft;
+      ctx.fillRect(-r * 0.62, -r * 0.72, r * 0.3, r * 0.22);
+      ctx.fillRect(r * 0.32, -r * 0.72, r * 0.3, r * 0.22);
     } else if (type === 'speed') {
-      for (let k = -1; k <= 1; k++) {
-        ctx.beginPath();
-        ctx.moveTo(-0.7 + Math.abs(k) * 0.12, k * 0.36);
-        ctx.lineTo(0.55 - Math.abs(k) * 0.1, k * 0.36);
-        ctx.stroke();
-      }
+      // Lightning bolt — sky blue.
+      ctx.fillStyle = PALETTE.window;
+      ctx.beginPath();
+      ctx.moveTo(r * 0.1, -r * 0.78);
+      ctx.lineTo(-r * 0.35, r * 0.05);
+      ctx.lineTo(-r * 0.05, r * 0.05);
+      ctx.lineTo(-r * 0.2, r * 0.78);
+      ctx.lineTo(r * 0.42, -r * 0.08);
+      ctx.lineTo(r * 0.08, -r * 0.08);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
     } else if (type === 'grow') {
+      // Up arrow — moss.
       ctx.fillStyle = PALETTE.moss;
       ctx.beginPath();
-      ctx.moveTo(0, -0.7);
-      ctx.lineTo(0.5, 0.0);
-      ctx.lineTo(0.2, 0.0);
-      ctx.lineTo(0.2, 0.6);
-      ctx.lineTo(-0.2, 0.6);
-      ctx.lineTo(-0.2, 0.0);
-      ctx.lineTo(-0.5, 0.0);
+      ctx.moveTo(0, -r * 0.78);
+      ctx.lineTo(r * 0.72, r * 0.05);
+      ctx.lineTo(r * 0.28, r * 0.05);
+      ctx.lineTo(r * 0.28, r * 0.72);
+      ctx.lineTo(-r * 0.28, r * 0.72);
+      ctx.lineTo(-r * 0.28, r * 0.05);
+      ctx.lineTo(-r * 0.72, r * 0.05);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
     } else if (type === 'shield') {
-      ctx.fillStyle = PALETTE.window;
+      // Shield — slate.
+      ctx.fillStyle = PALETTE.windowDark;
       ctx.beginPath();
-      ctx.moveTo(0, -0.66);
-      ctx.quadraticCurveTo(0.56, -0.52, 0.5, 0.05);
-      ctx.quadraticCurveTo(0.36, 0.46, 0, 0.64);
-      ctx.quadraticCurveTo(-0.36, 0.46, -0.5, 0.05);
-      ctx.quadraticCurveTo(-0.56, -0.52, 0, -0.66);
+      ctx.moveTo(0, -r * 0.78);
+      ctx.quadraticCurveTo(r * 0.72, -r * 0.55, r * 0.62, r * 0.08);
+      ctx.quadraticCurveTo(r * 0.42, r * 0.55, 0, r * 0.78);
+      ctx.quadraticCurveTo(-r * 0.42, r * 0.55, -r * 0.62, r * 0.08);
+      ctx.quadraticCurveTo(-r * 0.72, -r * 0.55, 0, -r * 0.78);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-    } else if (type === 'gold') {
-      ctx.fillStyle = '#8A5F1C';
+      ctx.strokeStyle = PALETTE.window;
+      ctx.lineWidth = Math.max(1.5, lw * 0.7);
       ctx.beginPath();
-      ctx.arc(0, 0, 0.42, 0, Math.PI * 2);
+      ctx.moveTo(0, -r * 0.45);
+      ctx.lineTo(0, r * 0.4);
+      ctx.moveTo(-r * 0.28, -r * 0.05);
+      ctx.lineTo(r * 0.28, -r * 0.05);
+      ctx.stroke();
+    } else {
+      // Gold coin — mustard disc (slightly irregular).
+      ctx.fillStyle = PALETTE.mustard;
+      irregular(ctx, 0, 0, r * 0.92, r * 0.88, id * 2.7, 0.06);
       ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = lw;
+      ctx.stroke();
       ctx.strokeStyle = '#F4D98A';
-      ctx.lineWidth = 0.12;
+      ctx.lineWidth = Math.max(1.4, lw * 0.65);
       ctx.beginPath();
-      ctx.arc(0, 0, 0.22, 0, Math.PI * 2);
+      ctx.arc(0, 0, r * 0.48, 0, Math.PI * 2);
       ctx.stroke();
     }
     ctx.restore();
@@ -778,6 +803,66 @@ export class Renderer {
         ctx.stroke();
         ctx.restore();
       }
+    }
+  }
+
+  /** Faint edge arrows toward stadium / yard / water tower when off-screen. */
+  _drawLandmarkHints(ctx, world, z, ox, oy) {
+    if (this._titleMode || !world.player) return;
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    const dpr = this.dpr;
+    const marks = [];
+    for (const b of world.blocks) {
+      if (b.type !== 'stadium' && b.type !== 'yard' && b.type !== 'utility') continue;
+      const label = b.type === 'stadium' ? 'Stadium' : b.type === 'yard' ? 'Rail yard' : 'Water tower';
+      marks.push({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, label });
+    }
+    const pad = 28 * dpr;
+    for (const m of marks) {
+      const sx = m.x * z + ox;
+      const sy = m.y * T * z + oy;
+      const on = sx > pad && sx < W - pad && sy > pad && sy < H - pad;
+      if (on) continue;
+      const cx = W / 2;
+      const cy = H / 2;
+      let dx = sx - cx;
+      let dy = sy - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len;
+      dy /= len;
+      // Intersect with inset screen rect.
+      const tx = dx > 0 ? (W - pad - cx) / dx : dx < 0 ? (pad - cx) / dx : Infinity;
+      const ty = dy > 0 ? (H - pad - cy) / dy : dy < 0 ? (pad - cy) / dy : Infinity;
+      const t = Math.min(tx, ty);
+      const ax = cx + dx * t;
+      const ay = cy + dy * t;
+      ctx.save();
+      ctx.translate(ax, ay);
+      ctx.rotate(Math.atan2(dy, dx));
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = '#F2EBE0';
+      ctx.strokeStyle = '#2A241F';
+      ctx.lineWidth = 1.6 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(10 * dpr, 0);
+      ctx.lineTo(-8 * dpr, -7 * dpr);
+      ctx.lineTo(-4 * dpr, 0);
+      ctx.lineTo(-8 * dpr, 7 * dpr);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.rotate(-Math.atan2(dy, dx));
+      ctx.font = `600 ${11 * dpr}px "Shantell Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const ly = dy > 0.35 ? -14 * dpr : 14 * dpr;
+      ctx.lineWidth = 3 * dpr;
+      ctx.strokeStyle = 'rgba(242,235,224,0.9)';
+      ctx.strokeText(m.label, 0, ly);
+      ctx.fillStyle = '#2A241F';
+      ctx.fillText(m.label, 0, ly);
+      ctx.restore();
     }
   }
 

@@ -534,8 +534,26 @@ body {
   background: #5a8490;
 }
 
-.power-gold {
-  background: rgba(226, 182, 90, 0.94);
+.pickup-toast {
+  position: absolute;
+  left: 50%;
+  top: calc(118px + var(--safe-top));
+  transform: translateX(-50%);
+  padding: 7px 14px 8px;
+  background: rgba(242, 235, 224, 0.96);
+  border: 2px solid var(--ink);
+  border-radius: 12px 14px 10px 13px;
+  box-shadow: 2px 3px 0 var(--shadow);
+  font-family: 'Fredoka', 'Shantell Sans', sans-serif;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--ink);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.pickup-toast.hidden {
+  display: none;
 }
 
 @media (max-width: 640px) {
@@ -546,6 +564,11 @@ body {
   .power-chip {
     min-width: 0;
     font-size: 0.72rem;
+  }
+
+  .pickup-toast {
+    font-size: 0.9rem;
+    top: calc(108px + var(--safe-top));
   }
 }
 

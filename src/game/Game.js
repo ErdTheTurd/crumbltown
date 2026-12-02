@@ -26,9 +26,19 @@ export class Game {
     this.world.onPickup = (type) => {
       if (type === 'gold') this.sfx.coin();
       else this.sfx.ui();
+      this._showPickupToast(type);
+      // Refresh chips immediately — don't wait for the next HUD throttle tick.
+      this._updatePowerups();
     };
     this._powerHtml = '';
-    this.state = 'title'; // title | playing | results | shop
+    this._toastUntil = 0;
+    this._toastText = '';
+    this._tierCars = false;
+    this._tierHouses = false;
+    this._tierUntil = 0;
+    this._tierText = '';
+    this._countdown = 0;
+    this.state = 'title'; // title | countdown | playing | results | shop
     this.raf = 0;
     this.last = 0;
     const params = new URLSearchParams(location.search);
@@ -43,6 +53,7 @@ export class Game {
       board: document.getElementById('leaderboard'),
       callout: document.getElementById('finish-callout'),
       powerups: document.getElementById('powerups'),
+      pickupToast: document.getElementById('pickup-toast'),
       nick: document.getElementById('nickname'),
       play: document.getElementById('btn-play'),
       again: document.getElementById('btn-again'),
@@ -163,20 +174,39 @@ export class Game {
     this.renderer._titleMode = false;
     this.renderer._titleCam = null;
     this.coinReport.cancel();
+    this.profile.sanitize();
     this.world.start(name);
+    // Hold the sim during the ready countdown while caches prewarm.
+    this.world.running = false;
     if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
     this.swallows = 0;
-    this.state = 'playing';
+    this.state = 'countdown';
+    this._countdown = 3.15;
     this.el.title.classList.add('hidden');
     this.el.results.classList.add('hidden');
     this.el.hud.classList.remove('hidden');
     if (this.el.callout) {
-      this.el.callout.classList.add('hidden');
-      this.el.callout.textContent = '';
+      this.el.callout.textContent = '3';
+      this.el.callout.classList.remove('hidden');
     }
-    this._calloutHtml = '';
+    this._calloutHtml = '3';
     this._powerHtml = '';
+    this._toastUntil = 0;
+    this._toastText = '';
+    this._tierCars = false;
+    this._tierHouses = false;
+    this._tierUntil = 0;
+    this._tierText = '';
     if (this.el.powerups) this.el.powerups.innerHTML = '';
+    if (this.el.pickupToast) {
+      this.el.pickupToast.classList.add('hidden');
+      this.el.pickupToast.textContent = '';
+    }
+
+    // Deep prewarm before the first playable frame (continues during countdown).
+    this.renderer._prepare(this.world);
+    this.renderer.sprites._flushPromote(120);
+    this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 3);
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -187,9 +217,12 @@ export class Game {
   }
 
   endRound() {
+    // Only settle once — re-entry would keep earning and re-running the count-up.
+    if (this.state === 'results') return;
     this.state = 'results';
     this.el.hud.classList.add('hidden');
     if (this.el.callout) this.el.callout.classList.add('hidden');
+    if (this.el.pickupToast) this.el.pickupToast.classList.add('hidden');
     this.el.results.classList.remove('hidden');
     const board = this.world.leaderboard();
     const you = board.findIndex((e) => e.isPlayer);
@@ -203,8 +236,10 @@ export class Game {
     const player = this.world.player;
     const score = player ? player.score : 0;
     const gold = player ? player.goldCoins : 0;
+    const swallows = Math.max(this.swallows, player ? player.swallows || 0 : 0);
+    this.swallows = swallows;
     const dailyWin = place === 1 && claimDailyWin(this.profile.storage);
-    const reward = roundReward({ score, place, swallows: this.swallows, gold, dailyWin });
+    const reward = roundReward({ score, place, swallows, gold, dailyWin });
     const before = this.profile.coins;
     this.profile.earn(reward.total);
     this.coinReport.show(reward, before, this.profile.coins);
@@ -241,7 +276,30 @@ export class Game {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
 
-    if (this.state === 'playing') {
+    if (this.state === 'countdown') {
+      this._countdown -= dt;
+      // Keep uploading sprites / ground while the ready count plays.
+      this.renderer.sprites._flushPromote(36);
+      this.renderer.sprites.idle();
+      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 3);
+      const n = Math.ceil(this._countdown);
+      const text = n > 0 ? String(n) : 'Go!';
+      if (this.el.callout && text !== this._calloutHtml) {
+        this._calloutHtml = text;
+        this.el.callout.textContent = text;
+        this.el.callout.classList.remove('hidden');
+        if (n > 0) this.sfx.ui();
+      }
+      if (this._countdown <= 0) {
+        this.state = 'playing';
+        this.world.running = true;
+        this._calloutHtml = '';
+        if (this.el.callout) {
+          this.el.callout.classList.add('hidden');
+          this.el.callout.textContent = '';
+        }
+      }
+    } else if (this.state === 'playing') {
       this.input.applyToHole(this.world.player, this.renderer.camera);
       this.world.step(dt);
       this._hudT -= dt;
@@ -275,6 +333,27 @@ export class Game {
     this.raf = requestAnimationFrame(this._loop);
   }
 
+  _showPickupToast(type) {
+    const el = this.el.pickupToast;
+    if (!el) return;
+    const text =
+      type === 'gold'
+        ? 'Gold coin — bonus at results'
+        : type === 'magnet'
+          ? 'Magnet!'
+          : type === 'speed'
+            ? 'Speed!'
+            : type === 'grow'
+              ? 'Grow!'
+              : type === 'shield'
+                ? 'Shield!'
+                : 'Pickup!';
+    this._toastText = text;
+    this._toastUntil = performance.now() + 1600;
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+
   _updatePowerups() {
     const el = this.el.powerups;
     if (!el) return;
@@ -298,16 +377,18 @@ export class Game {
           `<div class="power-chip power-${type}">${powerIconSvg(type)}<span class="power-name">${POWERUPS[type].label}</span><span class="power-time">${left.toFixed(1)}s</span><span class="power-bar" aria-hidden="true"><span style="width:${pct.toFixed(1)}%"></span></span></div>`
         );
       }
-      if (p.goldCoins > 0) {
-        chips.push(
-          `<div class="power-chip power-gold">${powerIconSvg('gold')}<span class="power-name">Gold</span><span class="power-count">×${p.goldCoins}</span></div>`
-        );
-      }
     }
     const html = chips.join('');
     if (html !== this._powerHtml) {
       this._powerHtml = html;
       el.innerHTML = html;
+    }
+    const toast = this.el.pickupToast;
+    if (toast && this._toastUntil && performance.now() > this._toastUntil) {
+      this._toastUntil = 0;
+      this._toastText = '';
+      toast.classList.add('hidden');
+      toast.textContent = '';
     }
   }
 
@@ -337,17 +418,22 @@ export class Game {
     }
 
     this._updatePowerups();
+    this._updateTierCallouts(p);
 
     if (this.el.callout) {
-      if (this.world.timeLeft <= 10 && this.world.running) {
+      const now = performance.now();
+      let text = '';
+      if (this._tierUntil > now && this._tierText) {
+        text = this._tierText;
+      } else if (this.world.timeLeft <= 10 && this.world.running) {
         const leader = ranked[0];
         const youIdx = ranked.findIndex((e) => e.isPlayer);
         const yourPlace = youIdx < 0 ? ranked.length : youIdx + 1;
-        let text;
         if (leader && leader.isPlayer) text = "You're leading — hold on!";
-        else if (leader)
-          text = `${leader.name} leads · you're ${ordinal(yourPlace)}`;
+        else if (leader) text = `${leader.name} leads · you're ${ordinal(yourPlace)}`;
         else text = 'Final stretch!';
+      }
+      if (text) {
         if (text !== this._calloutHtml) {
           this._calloutHtml = text;
           this.el.callout.textContent = text;
@@ -357,6 +443,23 @@ export class Game {
         this.el.callout.classList.add('hidden');
         this._calloutHtml = '';
       }
+    }
+  }
+
+  /** Celebrate tier jumps: cars ~15–20s, houses ~45–50s for a casual player. */
+  _updateTierCallouts(p) {
+    if (!p || !p.alive || this.state !== 'playing') return;
+    // Match lowered swallow thresholds (car≈27 → r≈30; house≈46 → r≈50).
+    if (!this._tierCars && p.radius >= 30) {
+      this._tierCars = true;
+      this._tierText = 'Cars are snack-sized now!';
+      this._tierUntil = performance.now() + 2800;
+      this.sfx.ui();
+    } else if (!this._tierHouses && p.radius >= 50) {
+      this._tierHouses = true;
+      this._tierText = 'Houses are fair game!';
+      this._tierUntil = performance.now() + 2800;
+      this.sfx.ui();
     }
   }
 }

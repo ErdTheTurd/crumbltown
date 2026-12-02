@@ -15,12 +15,13 @@ export const KINDS = {
   bench: { radius: 17, mass: 6, score: 40, w: 30, d: 10, h: 12 },
   kiosk: { radius: 26, mass: 12, score: 80, w: 40, d: 28, h: 28 },
   tree: { radius: 26, mass: 14, score: 90, w: 30, d: 20, h: 40 },
-  car: { radius: 32, mass: 22, score: 140, w: 56, d: 26, h: 18 },
-  van: { radius: 40, mass: 32, score: 200, w: 68, d: 30, h: 24 },
-  house: { radius: 58, mass: 55, score: 380, w: 92, d: 66, h: 30 },
+  // Swallow thresholds tuned so a casual player hits cars ~15–20s and houses ~45–50s.
+  car: { radius: 27, mass: 20, score: 140, w: 56, d: 26, h: 18 },
+  van: { radius: 36, mass: 28, score: 200, w: 68, d: 30, h: 24 },
+  house: { radius: 46, mass: 48, score: 380, w: 92, d: 66, h: 30 },
   shop: { radius: 72, mass: 80, score: 520, w: 112, d: 80, h: 40 },
   building: { radius: 95, mass: 130, score: 900, w: 140, d: 110, h: 76 },
-  tower: { radius: 40, mass: 60, score: 600, w: 40, d: 40, h: 96 },
+  tower: { radius: 70, mass: 110, score: 1200, w: 72, d: 72, h: 170 },
 };
 
 export const KIND_LIST = Object.keys(KINDS);

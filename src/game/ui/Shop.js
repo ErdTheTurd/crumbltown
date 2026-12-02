@@ -67,6 +67,9 @@ export class Shop {
   open(tab = 'skin') {
     this.isOpen = true;
     this.root.classList.remove('hidden');
+    // Drop any stale selection and re-check equipped ⊆ owned before rendering.
+    this.profile.sanitize();
+    this.sel = {};
     this.setTab(tab);
     this._fit();
     this.last = performance.now();
@@ -111,7 +114,8 @@ export class Shop {
     this.grid.innerHTML = items
       .map((item) => {
         const owned = this.profile.owns(item.id);
-        const isEq = item.id === equipped;
+        // Never label Equipped unless the profile both equips and owns it.
+        const isEq = owned && item.id === equipped;
         const state = isEq ? 'Equipped' : owned ? 'Owned' : item.price.toLocaleString('en-US');
         const cls = ['shop-item', item.id === selected ? 'selected' : '', isEq ? 'equipped' : '', owned ? 'owned' : ''].join(' ');
         return `<button class="${cls}" type="button" data-id="${item.id}" aria-label="${item.name}, ${state}">
@@ -130,7 +134,7 @@ export class Shop {
     const item = ITEMS[id];
     if (!item) return;
     const owned = this.profile.owns(id);
-    const equipped = this.profile.equippedId(item.cat) === id;
+    const equipped = owned && this.profile.equippedId(item.cat) === id;
     const coins = this.profile.coins;
     const price = item.price.toLocaleString('en-US');
 

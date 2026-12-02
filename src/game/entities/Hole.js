@@ -5,8 +5,9 @@ import { POWERUPS } from './powerups.js';
 
 let holeIds = 1;
 
-const GROW_KNEE = 100;
-const GROW_SPAN = 120;
+/** Soften after car tier (~35) so house tier (~63) still lands mid-round. */
+const GROW_KNEE = 40;
+const GROW_SPAN = 100;
 
 export function resetHoleIds() {
   holeIds = 1;
@@ -50,6 +51,7 @@ export class Hole {
     this._scoreAtPace = 0;
     this.eaten = 0;
     this.goldCoins = 0;
+    this.swallows = 0;
     /** Round clock mirror (set by World each step) so buffs can read it without a back-reference. */
     this._now = 0;
     this._speedUntil = 0;
@@ -93,6 +95,7 @@ export class Hole {
     this._scoreAtPace = 0;
     this.eaten = 0;
     this.goldCoins = 0;
+    this.swallows = 0;
     this._now = 0;
     this._speedUntil = 0;
     this._magnetUntil = 0;
@@ -131,12 +134,16 @@ export class Hole {
 
   growFromMass(mass, scale = 1) {
     const s = scale < 0 ? 0 : scale;
-    this.score += Math.round(mass * 6 * s);
+    // Calibrated to real-browser humans (prior sim was ~3–4× too fast vs playtest).
+    // Target: obviously bigger by 8s, cars ~15–20s, houses ~45–50s.
     const r = this.targetRadius;
-    const ease = r < 36 ? 0.72 : r < 55 ? 0.55 : r < 75 ? 0.42 : 0.32;
-    // Soft knee: big holes still grow, but a city can't be cleared by one hole in a round.
+    const scoreMul = r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.12 : 0.9;
+    this.score += Math.round(mass * scoreMul * s);
+    // Thresholds carry most of the car/house timing; ease is a modest lift vs the
+    // overcorrection so dense spawn snacks feel rewarding without instant tiers.
+    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.15 : r < 85 ? 0.1 : 0.06;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.62 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.32 * ease * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;
