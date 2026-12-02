@@ -126,23 +126,24 @@ export class World {
     this.online = false;
     this.isClient = false;
     this.mode = 'offline';
+    this.cityPrepared = false;
     this.objectByIdMap = new Map();
     this._netFallDelta = [];
     this._netAllEaten = [];
   }
 
-  start(playerName, seed = (Math.random() * 1e9) | 0, playerMods = null, netOpts = null) {
+  /**
+   * Build the deterministic city for `seed` without spawning holes.
+   * Safe to call during an online lobby so sprite prewarm can finish before match start.
+   */
+  prepareCity(seed) {
     this.seed = seed;
-    this.online = !!(netOpts && netOpts.online);
-    this.isClient = !!(netOpts && netOpts.isClient);
-    this.mode = (netOpts && netOpts.mode) || 'offline';
-    this.playerMods = this.online ? null : playerMods || null;
     this.rng = mulberry32(seed);
     resetObjectIds();
     resetHoleIds();
     this.time = 0;
     this.timeLeft = this.roundSeconds;
-    this.running = true;
+    this.running = false;
     this.particles.clear();
     for (let i = 0; i < this.objects.length; i++) this.objectPool.push(this.objects[i]);
     this.objects.length = 0;
@@ -167,6 +168,8 @@ export class World {
     this.focus = null;
     this.features = { river: [], riverWidth: 175, bridges: [], rail: [], avenues: [] };
     this.densityHint = null;
+    this.player = null;
+    this.cityPrepared = true;
 
     // Build corridors first so buildings/trees never spawn inside the wide river channel.
     this._buildCorridors(mulberry32(this.seed ^ 0xc011));
@@ -179,6 +182,42 @@ export class World {
     let md = 0;
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
     this.maxHalfD = md;
+    return this;
+  }
+
+  /**
+   * Spawn holes / snacks / pickups on a city already built by prepareCity (or rebuild if needed).
+   */
+  finalizeRound(playerName, playerMods = null, netOpts = null) {
+    const seed = (netOpts && netOpts.seed) || this.seed || ((Math.random() * 1e9) | 0);
+    const needRebuild = !this.cityPrepared || this.seed !== seed || !this.objects.length;
+    if (needRebuild) this.prepareCity(seed);
+
+    this.online = !!(netOpts && netOpts.online);
+    this.isClient = !!(netOpts && netOpts.isClient);
+    this.mode = (netOpts && netOpts.mode) || 'offline';
+    this.playerMods = this.online ? null : playerMods || null;
+    this.time = 0;
+    this.timeLeft = this.roundSeconds;
+    this.running = true;
+    this.particles.clear();
+    this._netFallDelta.length = 0;
+    this._netAllEaten.length = 0;
+    this.falling.length = 0;
+    this.wobbling.length = 0;
+    this.holes.length = 0;
+    this.player = null;
+    this.pickups.length = 0;
+    this._pickupId = 1;
+    this._pickupT = 0;
+    this._refillT = REFILL_EVERY;
+    this._refilled = 0;
+    this.consumedInitial = 0;
+    this.focus = null;
+    this.densityHint = null;
+    this.rng = mulberry32(this.seed);
+
+    // Reset object ids are already assigned from prepareCity — keep them stable for net falls.
     this._spawnHoles(playerName, netOpts);
     this._seedSpawnSnacks(mulberry32(this.seed ^ 0xb17));
     for (let i = 0; i < this.objects.length; i++) this.objects[i].initial = true;
@@ -186,6 +225,13 @@ export class World {
     this._spawnStartPickups(mulberry32(this.seed ^ 0x9e3));
     if (this.player) this._prevPlayerScore = this.player.score;
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
+    this.cityPrepared = false; // consumed for this round
+    return this;
+  }
+
+  start(playerName, seed = (Math.random() * 1e9) | 0, playerMods = null, netOpts = null) {
+    this.prepareCity(seed);
+    this.finalizeRound(playerName, playerMods, netOpts);
   }
 
   /* ---------------------------------------------------------------- */

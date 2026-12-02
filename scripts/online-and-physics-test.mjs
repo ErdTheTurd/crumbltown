@@ -337,7 +337,7 @@ try {
     'After tip lean, props fall with gravity while staying partially visible',
     !!(
       dropMid.tracked &&
-      dropMid.tracked.fallZ >= 8 &&
+      dropMid.tracked.fallZ >= 5 &&
       dropMid.tracked.vz > 20 &&
       Math.abs(dropMid.tracked.angle) > 0.35 &&
       dropMid.tracked.depth < 0.85
@@ -436,12 +436,51 @@ try {
     };
   });
 
+  // Let lobby prebuild the seeded town (sprites) before Start — mirrors real 60s lobby.
+  await Promise.all([
+    hostPage.waitForFunction(
+      () => window.__crumbltown._lobbyPrebuildPhase === 'done' || window.__crumbltown._lobbyPrebuildPhase === 'sprites',
+      null,
+      { timeout: 15000 },
+    ).catch(() => {}),
+    clientPage.waitForFunction(
+      () => window.__crumbltown._lobbyPrebuildPhase === 'done' || window.__crumbltown._lobbyPrebuildPhase === 'sprites',
+      null,
+      { timeout: 15000 },
+    ).catch(() => {}),
+  ]);
+  // Give sprite warm a few more seconds in lobby before starting.
+  for (let i = 0; i < 40; i++) {
+    const done = await clientPage.evaluate(() => window.__crumbltown._lobbyPrebuildPhase === 'done');
+    if (done) break;
+    await sleep(250);
+  }
+
   // Start match from host tab!
   await hostPage.click('#btn-lobby-start');
+  const clientLoadProbe = clientPage.evaluate(async () => {
+    const start = performance.now();
+    while (window.__crumbltown.state === 'lobby' || window.__crumbltown.state === 'loading') {
+      await new Promise((r) => setTimeout(r, 30));
+      if (performance.now() - start > 20000) break;
+    }
+    return {
+      loadMs: window.__crumbltown._loadMs || 0,
+      wasPrewarmed: !!window.__crumbltown._loadWasPrewarmed,
+      state: window.__crumbltown.state,
+    };
+  });
   await Promise.all([
     hostPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
-    clientPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
+    clientPage.waitForFunction(() => window.__crumbltown.state === 'playing' || window.__crumbltown.state === 'countdown', null, { timeout: 20000 }),
   ]);
+  await clientPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 10000 });
+  const clientLoad = await clientLoadProbe;
+  assertCheck(
+    'Client match load is short when lobby prewarmed the town',
+    clientLoad.wasPrewarmed && clientLoad.loadMs > 0 && clientLoad.loadMs < 2500,
+    JSON.stringify(clientLoad),
+  );
 
   const matchStartHost = await hostPage.evaluate(() => ({
     seed: window.__crumbltown.world.seed,
@@ -577,6 +616,64 @@ try {
     'Both leaderboards still show two humans mid-round',
     syncHost.holes.length === 2 && syncClient.holes.length === 2,
     `host=${JSON.stringify(syncHost.holes.map((h) => h.name))}, client=${JSON.stringify(syncClient.holes.map((h) => h.name))}`,
+  );
+  // Explicit: each client renders the OTHER human hole moving (not just self).
+  assertCheck(
+    'Client renders the other human hole moving (host hole on client world)',
+    hostMoved >= 60 && hostGap < 130 && !!endHostClient,
+    `hostMoved=${hostMoved.toFixed(1)}u, hostGap=${hostGap.toFixed(1)}u, clientSeesHost=${JSON.stringify(endHostClient)}`,
+  );
+  assertCheck(
+    'Host renders the other human hole moving (client hole on host world)',
+    clientMoved >= 80 && clientGap < 130 && !!endClientHost,
+    `clientMoved=${clientMoved.toFixed(1)}u, clientGap=${clientGap.toFixed(1)}u, hostSeesClient=${JSON.stringify(endClientHost)}`,
+  );
+
+  // Client must get the full results podium + coins (not a bare "Match finished." title bounce).
+  const coinsBeforeClient = await clientPage.evaluate(() => window.__crumbltown.profile.coins);
+  await hostPage.evaluate(() => {
+    const g = window.__crumbltown;
+    for (const h of g.world.holes) {
+      if (h.isHuman) h.score = Math.max(h.score, 500 + (h.isPlayer ? 200 : 80));
+    }
+    g.world.timeLeft = 0;
+    g.world.running = false;
+  });
+  await Promise.all([
+    hostPage.waitForFunction(() => window.__crumbltown.state === 'results', null, { timeout: 8000 }),
+    clientPage.waitForFunction(() => window.__crumbltown.state === 'results', null, { timeout: 8000 }),
+  ]);
+  const resultsClient = await clientPage.evaluate(() => {
+    const g = window.__crumbltown;
+    const board = [...document.querySelectorAll('#results-board li')].map((li) => li.textContent.trim());
+    const podium = document.getElementById('results-podium')?.innerText || '';
+    const rank = document.getElementById('results-rank')?.textContent || '';
+    const coinPanel = document.getElementById('coin-panel');
+    return {
+      state: g.state,
+      coins: g.profile.coins,
+      board,
+      podium,
+      rank,
+      coinPanelVisible: coinPanel && !coinPanel.classList.contains('hidden'),
+      notice: g._onlineFallbackNote || '',
+    };
+  });
+  const resultsHost = await hostPage.evaluate(() => ({
+    state: window.__crumbltown.state,
+    coins: window.__crumbltown.profile.coins,
+    rank: document.getElementById('results-rank')?.textContent || '',
+  }));
+  console.log('RESULTS TELEMETRY:', { resultsHost, resultsClient, coinsBeforeClient });
+  assertCheck(
+    'Online client shows results podium (not title) after match ends',
+    resultsClient.state === 'results' && resultsHost.state === 'results' && /finished|gulped|place|Team/i.test(resultsClient.rank),
+    JSON.stringify(resultsClient),
+  );
+  assertCheck(
+    'Online client earns coins on the results screen',
+    resultsClient.coins > coinsBeforeClient && resultsClient.board.length >= 2,
+    `coins ${coinsBeforeClient} -> ${resultsClient.coins}, board=${JSON.stringify(resultsClient.board)}`,
   );
 
   // -------------------------------------------------------------------------

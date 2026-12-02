@@ -136,7 +136,10 @@ export class Game {
     }
 
     this.online.onLobbyUpdate = (st) => {
-      if (this.state === 'lobby') this._renderLobby(st);
+      if (this.state === 'lobby') {
+        this._renderLobby(st);
+        this._maybeStartLobbyPrebuild(st);
+      }
     };
     this.online.onMatchStart = (cfg) => this._startOnlineMatch(cfg);
     this.online.onSnapshot = (snap) => {
@@ -146,9 +149,42 @@ export class Game {
       if (this.state === 'countdown' && snap.run === 1) {
         this._countdown = 0;
       }
+      // Host finished the clock — show the same results podium as the host.
+      if (
+        this.state === 'playing' &&
+        typeof snap.run === 'number' &&
+        snap.run === 0 &&
+        typeof snap.left === 'number' &&
+        snap.left <= 0
+      ) {
+        this.endRound();
+      }
+    };
+    this.online.onMatchEnd = (payload) => {
+      if (this.state === 'results') return;
+      if (payload && payload.results) this._applyMatchResults(payload.results);
+      if (
+        this.state === 'playing' ||
+        this.state === 'countdown' ||
+        this.state === 'loading'
+      ) {
+        this.endRound();
+      }
     };
     this.online.onDisconnect = (msg) => {
       const note = msg || 'Online session ended.';
+      // Host's graceful end already handled via onMatchEnd; treat leftover "Match finished."
+      // as results too so clients never bounce to a bare title screen.
+      if (/match finished/i.test(note)) {
+        if (
+          this.state === 'playing' ||
+          this.state === 'countdown' ||
+          this.state === 'loading'
+        ) {
+          this.endRound();
+        }
+        return;
+      }
       if (this.state === 'lobby') {
         this._fallbackToOffline(`${note} — switched to Offline solo play.`);
         return;
@@ -287,6 +323,42 @@ export class Game {
     }
   }
 
+  _maybeStartLobbyPrebuild(st) {
+    const seed = (st && st.seed) || this.online.seed;
+    if (!seed || this.state !== 'lobby') return;
+    if (this._lobbyPrebuildSeed === seed && (this._lobbyPrebuildPhase || this.world.cityPrepared)) return;
+    this._lobbyPrebuildSeed = seed;
+    this._lobbyPrebuildPhase = 'city'; // city → sprites → done
+    this._lobbyPrebuildLabel = '';
+    if (this.el.lobbyStatus && st) {
+      // Status text still shows countdown; prep note is appended once city starts.
+    }
+  }
+
+  /** Advance lobby city build + sprite prewarm a few ms per frame (keeps lobby ~60fps). */
+  _stepLobbyPrebuild(budgetMs = 5) {
+    if (this.state !== 'lobby' || !this._lobbyPrebuildPhase) return;
+    if (this._lobbyPrebuildPhase === 'city') {
+      const seed = this._lobbyPrebuildSeed || this.online.seed;
+      if (!seed) return;
+      // One-shot city bake — happens once during the 60s lobby, not during match load.
+      this.world.prepareCity(seed);
+      this.renderer.beginPrewarm(this.world);
+      this._lobbyPrebuildPhase = 'sprites';
+      this._lobbyPrebuildLabel = 'Pre-drawing the town…';
+      return;
+    }
+    if (this._lobbyPrebuildPhase === 'sprites') {
+      const res = this.renderer.stepPrewarm(budgetMs);
+      if (res.done) {
+        this._lobbyPrebuildPhase = 'done';
+        this._lobbyPrebuildLabel = 'Town ready';
+      } else {
+        this._lobbyPrebuildLabel = res.label || 'Pre-drawing the town…';
+      }
+    }
+  }
+
   _renderLobby(st) {
     if (!st || !this.el.lobby) return;
     if (this.el.lobbyTitle) {
@@ -297,7 +369,13 @@ export class Game {
     }
     if (this.el.lobbyStatus) {
       const hostTag = st.isHost ? 'You are host' : 'Waiting for host';
-      this.el.lobbyStatus.textContent = `Starting in ${st.secsLeft}s · ${st.members.length}/${st.capacity} players · ${hostTag}`;
+      const prep =
+        this._lobbyPrebuildPhase === 'done'
+          ? ' · Town ready'
+          : this._lobbyPrebuildPhase === 'sprites' || this._lobbyPrebuildPhase === 'city'
+            ? ' · Warming town…'
+            : '';
+      this.el.lobbyStatus.textContent = `Starting in ${st.secsLeft}s · ${st.members.length}/${st.capacity} players · ${hostTag}${prep}`;
     }
     if (this.el.lobbyRoster) {
       const botNames = ['Pebble', 'Clover', 'Pip', 'Waffle', 'Biscuit', 'Mochi', 'Truffle', 'Bramble'];
@@ -387,6 +465,11 @@ export class Game {
     this._clearSyncWatch();
     this.online.leave();
     this._matchCfg = null;
+    this._lobbyPrebuildSeed = 0;
+    this._lobbyPrebuildPhase = null;
+    this._lobbyPrebuildLabel = '';
+    this._loadWasPrewarmed = false;
+    this.world.cityPrepared = false;
     this.state = 'title';
     this.world.running = false;
     this.el.title.classList.remove('hidden');
@@ -475,6 +558,10 @@ export class Game {
   async _joinOnlineLobby(name) {
     this.online.leave();
     this._matchCfg = null;
+    this._lobbyPrebuildSeed = 0;
+    this._lobbyPrebuildPhase = null;
+    this._lobbyPrebuildLabel = '';
+    this._loadWasPrewarmed = false;
     this._setOnlineNotice('');
     this.state = 'lobby';
     this.el.title.classList.add('hidden');
@@ -494,7 +581,10 @@ export class Game {
         rim: cos.rim,
         trail: cos.trail,
       });
-      if (this.state === 'lobby') this._renderLobby(st);
+      if (this.state === 'lobby') {
+        this._renderLobby(st);
+        this._maybeStartLobbyPrebuild(st);
+      }
     } catch (err) {
       if (this.state !== 'lobby') return;
       this._fallbackToOffline(
@@ -516,6 +606,8 @@ export class Game {
     this.swallows = 0;
     this.state = 'loading';
     this._loadPhase = 0;
+    this._loadStartedAt = 0;
+    this._loadMs = 0;
     this._countdown = 2.15;
     this._calloutHtml = '';
     this._powerHtml = '';
@@ -627,12 +719,32 @@ export class Game {
     }
   }
 
+  _applyMatchResults(results) {
+    if (!results || !Array.isArray(results.holes)) return;
+    for (let i = 0; i < results.holes.length; i++) {
+      const row = results.holes[i];
+      const sid = row[0];
+      const score = row[1] | 0;
+      const alive = row[2] === 1;
+      const name = row[3];
+      let h = sid ? this.world.holeBySid(sid) : null;
+      if (!h && name) h = this.world.holes.find((x) => x.name === name) || null;
+      if (!h) continue;
+      h.score = score;
+      h.alive = alive;
+    }
+    if (typeof results.left === 'number') this.world.timeLeft = results.left;
+    this.world.running = false;
+  }
+
   endRound() {
     if (this.state === 'results') return;
     this.state = 'results';
+    this.world.running = false;
     this.el.hud.classList.add('hidden');
     if (this.el.callout) this.el.callout.classList.add('hidden');
     if (this.el.pickupToast) this.el.pickupToast.classList.add('hidden');
+    if (this.el.loading) this.el.loading.classList.add('hidden');
     this.el.results.classList.remove('hidden');
     const board = this.world.leaderboard();
     const you = board.findIndex((e) => e.isPlayer);
@@ -655,8 +767,13 @@ export class Game {
           : `You finished ${ordinalLabel} this round.`;
     }
     this._clearSyncWatch();
-    if (this.world.online && this.online.isHost) {
-      this.online.endSession('Match finished.');
+    if (this.world.online && this.online.isHost && this.online.connected) {
+      // Flush one last snap, then send scored results so clients show the podium + earn coins.
+      try { this.online.tickHost(1, this.world); } catch {}
+      this.online.endMatch({
+        left: 0,
+        holes: this.world.holes.map((h) => [h.sid || '', h.score | 0, h.alive ? 1 : 0, h.name]),
+      });
     } else {
       this.online.leave();
     }
@@ -715,16 +832,24 @@ export class Game {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
 
-    if (this.state === 'title' || this.state === 'shop' || this.state === 'lobby') {
-      // Lightweight storybook backdrop only — rock-solid 60 FPS on title, lobby, and shop.
+    if (this.state === 'title' || this.state === 'shop') {
+      // Lightweight storybook backdrop only — rock-solid 60 FPS on title and shop.
       this.renderer.drawBackdrop(dt);
+    } else if (this.state === 'lobby') {
+      this.renderer.drawBackdrop(dt);
+      // Spend a few ms per frame pre-building the seeded city so match load stays snappy.
+      this._stepLobbyPrebuild(5.5);
     } else if (this.state === 'loading') {
       // Draw lightweight loading backdrop (never the un-warmed 20k-object city!).
       this.renderer.drawBackdrop(dt);
       if (this._loadPhase === 0) {
         // Phase 0: let the loading card paint on screen first, then build world on next tick.
         this._loadPhase = 1;
+        this._loadStartedAt = now;
       } else if (this._loadPhase === 1) {
+        const hadLobbyWarm =
+          this._lobbyPrebuildPhase === 'done' ||
+          (this.world.cityPrepared && this._lobbyPrebuildSeed && this._matchCfg && this._lobbyPrebuildSeed === this._matchCfg.seed);
         if (this._matchCfg) {
           const cfg = this._matchCfg;
           const humans = (cfg.humans || []).map((m) => ({
@@ -737,12 +862,23 @@ export class Game {
             );
             return;
           }
-          this.world.start(this._pendingName, cfg.seed, null, {
-            online: true,
-            isClient: !cfg.isHost,
-            mode: cfg.mode,
-            humans,
-          });
+          // Reuse lobby-prepared city when the seed matches; only spawn holes/snacks.
+          if (this.world.cityPrepared && this.world.seed === cfg.seed) {
+            this.world.finalizeRound(this._pendingName, null, {
+              online: true,
+              isClient: !cfg.isHost,
+              mode: cfg.mode,
+              humans,
+              seed: cfg.seed,
+            });
+          } else {
+            this.world.start(this._pendingName, cfg.seed, null, {
+              online: true,
+              isClient: !cfg.isHost,
+              mode: cfg.mode,
+              humans,
+            });
+          }
           // Apply each online human's cosmetics (keyed by sid, never by nickname).
           for (const h of this.world.holes) {
             if (!h.isHuman) continue;
@@ -754,13 +890,20 @@ export class Game {
           if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
         }
         this.world.running = false;
+        // Lobby already prewarmed sprites: only ground + leftover promotions remain.
         this.renderer.beginPrewarm(this.world);
         this._loadPhase = 2;
-        this._setLoadingProgress(0.16, 'Drawing the town…');
+        this._loadWasPrewarmed = !!hadLobbyWarm;
+        this._setLoadingProgress(hadLobbyWarm ? 0.55 : 0.16, hadLobbyWarm ? 'Laying the streets…' : 'Drawing the town…');
       } else {
-        const res = this.renderer.stepPrewarm(7);
-        this._setLoadingProgress(0.16 + res.progress * 0.84, res.label);
+        // Larger budget when lobby already did the heavy sprite work.
+        const budget = this._loadWasPrewarmed ? 10 : 7;
+        const res = this.renderer.stepPrewarm(budget);
+        const base = this._loadWasPrewarmed ? 0.55 : 0.16;
+        const span = this._loadWasPrewarmed ? 0.45 : 0.84;
+        this._setLoadingProgress(base + res.progress * span, res.label);
         if (res.done) {
+          this._loadMs = now - (this._loadStartedAt || now);
           this._beginCountdown();
         }
       }

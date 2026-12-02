@@ -88,6 +88,7 @@ export class OnlineSession {
     this.onLobbyUpdate = null;
     this.onMatchStart = null;
     this.onSnapshot = null;
+    this.onMatchEnd = null; // graceful end with results → show podium
     this.onDisconnect = null;
   }
 
@@ -264,9 +265,12 @@ export class OnlineSession {
       });
 
       ch.on('broadcast', { event: 'end' }, ({ payload }) => {
-        if (this.channel === ch && payload && payload.reason) {
-          this.onDisconnect?.(payload.reason);
+        if (this.channel !== ch || !payload) return;
+        if (payload.results) {
+          this.onMatchEnd?.(payload);
+          return;
         }
+        if (payload.reason) this.onDisconnect?.(payload.reason);
       });
 
       ch.subscribe(async (status, err) => {
@@ -555,6 +559,7 @@ export class OnlineSession {
       isHost: this.isHost,
       hostSid: this.hostSid,
       sid: this.sid,
+      seed: this.seed || 0,
       secsLeft,
       capacity: ROOM_CAPACITY,
       members: named.map((m) => ({
@@ -662,6 +667,32 @@ export class OnlineSession {
         dy: Math.round((steer.dy || 0) * 100) / 100,
       },
     });
+  }
+
+  /**
+   * Graceful match end: broadcast final scores so clients can show the results
+   * podium + earn coins, then tear down the channel shortly after.
+   */
+  endMatch(results) {
+    if (this.channel && !this._closed && this.isHost) {
+      try {
+        this.channel.send({
+          type: 'broadcast',
+          event: 'end',
+          payload: {
+            reason: 'Match finished.',
+            results: results || null,
+          },
+        });
+      } catch {}
+      // Brief delay so the results payload can leave before we drop the channel.
+      const ch = this.channel;
+      setTimeout(() => {
+        if (this.channel === ch) this.leave();
+      }, 180);
+      return;
+    }
+    this.leave();
   }
 
   /** Tell peers why this session is ending, then leave. */
