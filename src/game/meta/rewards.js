@@ -1,34 +1,96 @@
-const PLACE_COINS = [120, 80, 50];
-const PLACE_FLOOR = 20;
-const SCORE_PER_COIN = 50;
-const SWALLOW_COINS = 2;
-const SWALLOW_CAP = 150;
+/**
+ * Round payouts. Top placements matter most; swallowing rivals and golden
+ * props add to it; eating the town adds a capped, log-scaled appetite bonus.
+ * Typical round: ~20–40 coins. A win: ~60–80. Local only, no purchases.
+ */
+export const REWARD = {
+  place: [40, 24, 14],
+  placeFloor: 4,
+  swallowEach: 5,
+  swallowCap: 25,
+  goldEach: 5,
+  appetiteCap: 18,
+  dailyWin: 25,
+};
 
-export function roundReward({ score, place, swallows }) {
+const STORAGE_KEY = 'crumbltown.dailyWin.v1';
+
+/** Log-scaled so huge late-round scores don't swamp placement. */
+export function appetiteCoins(score) {
+  const s = Math.max(0, Number(score) || 0);
+  if (s < 5000) return 0;
+  return Math.min(REWARD.appetiteCap, Math.floor(Math.log2(s / 5000) * 3));
+}
+
+export function roundReward({ score, place, swallows = 0, gold = 0, dailyWin = false }) {
   const safeScore = Math.max(0, Math.floor(score || 0));
   const safeSwallows = Math.max(0, Math.floor(swallows || 0));
+  const safeGold = Math.max(0, Math.floor(gold || 0));
   const lines = [
     {
-      id: 'score',
-      label: 'Score',
+      id: 'appetite',
+      label: 'Appetite',
       detail: safeScore.toLocaleString('en-US'),
-      value: Math.floor(safeScore / SCORE_PER_COIN),
+      value: appetiteCoins(safeScore),
     },
     {
       id: 'place',
       label: 'Placement',
       detail: ordinal(place),
-      value: PLACE_COINS[place - 1] ?? PLACE_FLOOR,
+      value: REWARD.place[place - 1] ?? REWARD.placeFloor,
     },
     {
       id: 'swallows',
       label: 'Swallows',
       detail: String(safeSwallows),
-      value: Math.min(SWALLOW_CAP, safeSwallows * SWALLOW_COINS),
+      value: Math.min(REWARD.swallowCap, safeSwallows * REWARD.swallowEach),
     },
   ];
+  if (safeGold > 0) {
+    lines.push({
+      id: 'gold',
+      label: 'Golden props',
+      detail: String(safeGold),
+      value: safeGold * REWARD.goldEach,
+    });
+  }
+  if (dailyWin) {
+    lines.push({ id: 'daily', label: 'Daily first win', detail: 'bonus', value: REWARD.dailyWin });
+  }
   const total = lines.reduce((sum, line) => sum + line.value, 0);
   return { lines, total };
+}
+
+/** Local calendar day, e.g. 2026-12-02. */
+export function dayKey(now = new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * True exactly once per local day: the caller should only ask after a win.
+ * Remembers the day in localStorage; no account, no network.
+ */
+let memoryDay = null;
+
+export function claimDailyWin(storage, now = new Date()) {
+  const today = dayKey(now);
+  let last = memoryDay;
+  try {
+    if (storage) last = storage.getItem(STORAGE_KEY);
+  } catch {
+    last = memoryDay;
+  }
+  if (last === today) return false;
+  memoryDay = today;
+  try {
+    if (storage) storage.setItem(STORAGE_KEY, today);
+  } catch {
+    /* quota or private mode: the in-memory day still blocks a second bonus */
+  }
+  return true;
 }
 
 function ordinal(place) {

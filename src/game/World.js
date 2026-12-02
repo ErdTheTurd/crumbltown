@@ -8,8 +8,23 @@ import { KINDS } from './entities/kinds.js';
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
 import { fxOf } from './meta/catalog.js';
+import { POWERUPS, BUFF_TYPES, GOLD } from './entities/powerups.js';
 
-const MAX_OBJECTS = 6800;
+const MAX_OBJECTS = 26000;
+const REFILL_CAP = 420;
+const REFILL_EVERY = 0.35;
+const PICKUP_EVERY = 9;
+const PICKUP_MAX = 8;
+const REFILL_KINDS = [
+  ['crumb', 6],
+  ['cone', 2],
+  ['planter', 2],
+  ['bench', 1],
+  ['hydrant', 1],
+  ['mailbox', 1],
+  ['bike', 1],
+];
+const REFILL_WEIGHT = REFILL_KINDS.reduce((s, k) => s + k[1], 0);
 
 /** Cosmetic effect ids live on the hole, so a remote peer can render the same look. */
 function puffFx(h) {
@@ -20,9 +35,9 @@ function trailFx(h) {
   return fxOf(h.cosmetics && h.cosmetics.trail);
 }
 
-/** Town grid: N×N blocks, streets on every cell boundary. */
+/** Town grid: N×N blocks, streets on every cell boundary. Outer ring is farmland. */
 export const LAYOUT = (() => {
-  const N = 8;
+  const N = 15;
   const M = 110;
   const SHW = 34;
   const WALK = 20;
@@ -80,8 +95,21 @@ export class World {
     this.seed = 0;
     this.maxHalfD = 60;
     this.onGulp = null;
+    this.onPickup = null;
     this._playerRate = 0;
     this._prevPlayerScore = 0;
+    /** Pickups scattered in the city: { type, x, y, id }. */
+    this.pickups = [];
+    this._pickupId = 1;
+    this._pickupT = 0;
+    this._refillT = 0;
+    this._refilled = 0;
+    this._refillRnd = mulberry32(1);
+    this._refillBuf = [];
+    /** Camera view rect (world units) set by the renderer; refill avoids it. */
+    this.focus = null;
+    this.initialCount = 0;
+    this.consumedInitial = 0;
   }
 
   start(playerName, seed = (Math.random() * 1e9) | 0) {
@@ -103,6 +131,14 @@ export class World {
     this.reducedMotion = preferReducedMotion();
     this._playerRate = 0;
     this._prevPlayerScore = 0;
+    this.pickups.length = 0;
+    this._pickupId = 1;
+    this._pickupT = 0;
+    this._refillT = REFILL_EVERY;
+    this._refilled = 0;
+    this._refillRnd = mulberry32(this.seed ^ 0x7f11);
+    this.consumedInitial = 0;
+    this.focus = null;
 
     this._generate();
     this._edgeScatter(mulberry32(this.seed ^ 0xe06e));
@@ -112,6 +148,9 @@ export class World {
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
     this.maxHalfD = md;
     this._spawnHoles(playerName);
+    for (let i = 0; i < this.objects.length; i++) this.objects[i].initial = true;
+    this.initialCount = this.objects.length;
+    this._spawnStartPickups(mulberry32(this.seed ^ 0x9e3));
     if (this.player) this._prevPlayerScore = this.player.score;
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
   }
@@ -123,6 +162,7 @@ export class World {
   _add(kind, x, y, rng, opts) {
     if (this.objects.length >= MAX_OBJECTS) return null;
     const o = (this.objectPool.pop() || new WorldObject()).spawn(kind, x, y, rng, opts);
+    o.initial = false;
     this.objects.push(o);
     this.grid.insert(o);
     return o;
@@ -151,32 +191,75 @@ export class World {
     return this._add(kind, x, y, rng, opts);
   }
 
+  /** Zone by distance from the town centre: downtown → midtown → suburbs; the rim is farmland. */
+  _zoneType(gx, gy, rng) {
+    const { N } = LAYOUT;
+    if (gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1) return 'outskirts';
+    const c = (N - 1) / 2;
+    const d = Math.max(Math.abs(gx - c), Math.abs(gy - c));
+    const table =
+      d <= 2
+        ? [['main', 4], ['apartments', 3], ['market', 2], ['parking', 1]]
+        : d <= 4
+          ? [['apartments', 2], ['main', 2], ['market', 1], ['park', 2], ['parking', 2], ['houses', 2]]
+          : [['houses', 6], ['park', 2], ['parking', 1], ['apartments', 1]];
+    let total = 0;
+    for (const entry of table) total += entry[1];
+    let roll = rng() * total;
+    for (const [type, w] of table) {
+      roll -= w;
+      if (roll < 0) return type;
+    }
+    return table[0][0];
+  }
+
   _generate() {
     const { N, M, C, INSET } = LAYOUT;
     const rng = this.rng;
-    const deck = [];
-    const counts = { houses: 27, main: 10, apartments: 7, park: 7, market: 5, parking: 6 };
-    for (const k in counts) for (let i = 0; i < counts[k]; i++) deck.push(k);
-    for (let i = deck.length - 1; i > 0; i--) {
-      const j = (rng() * (i + 1)) | 0;
-      const t = deck[i];
-      deck[i] = deck[j];
-      deck[j] = t;
-    }
-    let di = 0;
+    const c = (N - 1) / 2;
+    const dist = (gx, gy) => Math.max(Math.abs(gx - c), Math.abs(gy - c));
+    const types = new Map();
+    const key = (gx, gy) => gy * N + gx;
     for (let gy = 0; gy < N; gy++) {
       for (let gx = 0; gx < N; gx++) {
-        let type;
-        let sign = '';
-        if (gx === 3 && gy === 3) {
-          type = 'civic';
-          sign = 'TOWN HALL';
-        } else if (gx === 5 && gy === 5) {
-          type = 'civic';
-          sign = 'LIBRARY';
-        } else {
-          type = deck[di++];
+        types.set(key(gx, gy), this._zoneType(gx, gy, rng));
+      }
+    }
+    // Civic and landmark cells move per round, but each keeps its own ring of the town.
+    const taken = new Set([key(c, c)]);
+    const pick = (lo, hi, want) => {
+      const pool = [];
+      for (let gy = 1; gy < N - 1; gy++) {
+        for (let gx = 1; gx < N - 1; gx++) {
+          const d = dist(gx, gy);
+          if (taken.has(key(gx, gy)) || d < lo || d > hi) continue;
+          if (want && !want(types.get(key(gx, gy)))) continue;
+          pool.push(key(gx, gy));
         }
+      }
+      if (!pool.length) return null;
+      const k = pool[(rng() * pool.length) | 0];
+      taken.add(k);
+      return k;
+    };
+    const special = new Map();
+    special.set(key(c, c), { type: 'civic', sign: 'TOWN HALL' });
+    const place = (lo, hi, want, spec) => {
+      const k = pick(lo, hi, want);
+      if (k !== null) special.set(k, spec);
+    };
+    place(3, 5, null, { type: 'civic', sign: 'LIBRARY' });
+    place(2, 5, null, { type: 'civic', sign: 'PLAZA' });
+    place(2, 4, (t) => t === 'houses' || t === 'market', { type: 'utility' });
+    place(4, 6, null, { type: 'stadium' });
+    place(5, 6, (t) => t !== 'main' && t !== 'apartments', { type: 'yard' });
+    place(3, 6, (t) => t === 'park' || t === 'houses', { type: 'civic', sign: '' });
+
+    for (let gy = 0; gy < N; gy++) {
+      for (let gx = 0; gx < N; gx++) {
+        const k = key(gx, gy);
+        const sp = special.get(k);
+        const type = sp ? sp.type : types.get(k);
         this.blocks.push({
           gx,
           gy,
@@ -185,7 +268,7 @@ export class World {
           x1: M + (gx + 1) * C - INSET,
           y1: M + (gy + 1) * C - INSET,
           type,
-          sign,
+          sign: sp && sp.sign ? sp.sign : '',
           seed: (rng() * 1e9) | 0,
           decor: [],
         });
@@ -199,10 +282,115 @@ export class World {
       else if (b.type === 'park') this._park(b, r);
       else if (b.type === 'market') this._market(b, r);
       else if (b.type === 'parking') this._parking(b, r);
+      else if (b.type === 'outskirts') this._outskirts(b, r);
+      else if (b.type === 'stadium') this._stadium(b, r);
+      else if (b.type === 'yard') this._yard(b, r);
+      else if (b.type === 'utility') this._utility(b, r);
       else this._civic(b, r);
     }
     this._streets(mulberry32(this.seed ^ 0x5eed));
-    for (const b of this.blocks) this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+    for (const b of this.blocks) {
+      if (b.type !== 'outskirts') this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+    }
+  }
+
+  /** Orchard: staggered rows of trees, a farm pond and a little shed. */
+  _orchard(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    const rows = 4 + ((rng() * 2) | 0);
+    const cols = 5 + ((rng() * 2) | 0);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (rng() < 0.2) continue;
+        const x = b.x0 + 26 + (c + (r % 2) * 0.5) * ((L - 52) / cols);
+        const y = b.y0 + 26 + r * ((H - 52) / rows);
+        this._place('tree', x + (rng() - 0.5) * 8, y + (rng() - 0.5) * 8, rng, null, -4);
+      }
+    }
+    b.decor.push({ t: 'pond', cx: b.x0 + L * (0.2 + rng() * 0.2), cy: b.y0 + H * (0.7 + rng() * 0.15), rx: 26 + rng() * 10, ry: 14 + rng() * 6 });
+    b.decor.push({ t: 'barn', x: b.x0 + L * 0.7, y: b.y0 + H * 0.06 });
+    b.decor.push({ t: 'path', x: b.x0 + L * 0.5, y: b.y0, w: 8, h: H });
+    this._place('bench', b.x0 + L * 0.5 + 18, b.y1 - 40, rng, { orient: 'h' }, 1);
+    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+  }
+
+  /** Pasture: a rail paddock around a pond, hay clusters and a red barn. */
+  _pasture(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    const x0 = b.x0 + 14;
+    const y0 = b.y0 + 14;
+    const x1 = b.x1 - 14;
+    const y1 = b.y1 - 14;
+    b.decor.push({ t: 'pad', x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    b.decor.push({ t: 'pond', cx: b.x0 + L * (0.4 + rng() * 0.2), cy: b.y0 + H * (0.4 + rng() * 0.2), rx: 34 + rng() * 14, ry: 20 + rng() * 6 });
+    b.decor.push({ t: 'fence', x1: x0, y1: y0, x2: x1, y2: y0, style: 'rail' });
+    b.decor.push({ t: 'fence', x1: x0, y1: y1, x2: x1, y2: y1, style: 'rail' });
+    b.decor.push({ t: 'fence', x1: x0, y1: y0, x2: x0, y2: y1, style: 'rail' });
+    b.decor.push({ t: 'fence', x1: x1, y1: y0, x2: x1, y2: y1, style: 'rail' });
+    b.decor.push({ t: 'barn', x: b.x0 + L * 0.72, y: b.y0 + H * 0.1 });
+    for (let k = 0; k < 3; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
+    for (let k = 0; k < 2; k++) this._place('tree', b.x0 + 24 + rng() * (L - 48), b.y0 + 24 + rng() * (H - 48), rng, null, -4);
+  }
+
+  /** One big tilled field with a shed and a row of planters along the lane. */
+  _bigField(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    const lane = b.y0 + H * (0.3 + rng() * 0.4);
+    b.decor.push({ t: 'field', x: b.x0 + 6, y: b.y0 + 6, w: L - 12, h: H - 12, rows: 11, tone: (rng() * 3) | 0 });
+    b.decor.push({ t: 'path', x: b.x0, y: lane, w: L, h: 8 });
+    b.decor.push({ t: 'barn', x: b.x0 + L * 0.22, y: b.y1 - H * 0.2 });
+    for (let k = 0; k < 4; k++) this._place('planter', b.x0 + 30 + k * ((L - 60) / 3), lane + 14, rng, null, 1);
+    this._place('tree', b.x1 - 30, b.y0 + 30, rng, null, -4);
+    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+  }
+
+  /**
+   * Farm plots on the rim: two tilled fields split by a dirt lane, an orchard,
+   * a barn and a rail fence. Keeps the wide map from feeling empty at the edge.
+   */
+  _outskirts(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'grass', x: b.x0, y: b.y0, w: L, h: H });
+    const farm = (rng() * 4) | 0;
+    if (farm === 1) {
+      this._orchard(b, rng);
+      return;
+    }
+    if (farm === 2) {
+      this._pasture(b, rng);
+      return;
+    }
+    if (farm === 3) {
+      this._bigField(b, rng);
+      return;
+    }
+    const lane = b.y0 + H * (0.46 + rng() * 0.08);
+    b.decor.push({ t: 'field', x: b.x0 + 6, y: b.y0 + 6, w: L - 12, h: lane - b.y0 - 12, rows: 9, tone: (rng() * 3) | 0 });
+    b.decor.push({ t: 'field', x: b.x0 + 6, y: lane + 10, w: L - 12, h: b.y1 - lane - 16, rows: 7, tone: (rng() * 3) | 0 });
+    b.decor.push({ t: 'path', x: b.x0, y: lane, w: L, h: 8 });
+    b.decor.push({ t: 'barn', x: b.x0 + L * 0.74, y: b.y0 + H * 0.16 });
+    const rail = (x1, y1, x2, y2) => b.decor.push({ t: 'fence', x1, y1, x2, y2, style: 'rail' });
+    rail(b.x0 + 4, b.y0 + 4, b.x1 - 4, b.y0 + 4);
+    rail(b.x0 + 4, b.y1 - 4, b.x1 - 4, b.y1 - 4);
+    rail(b.x0 + 4, b.y0 + 4, b.x0 + 4, b.y1 - 4);
+    rail(b.x1 - 4, b.y0 + 4, b.x1 - 4, b.y1 - 4);
+    for (const row of [lane - 62, lane + 74]) {
+      for (let c = 0; c < 4; c++) {
+        if (rng() < 0.22) continue;
+        const x = b.x0 + 60 + c * ((L - 120) / 3) + (rng() - 0.5) * 18;
+        this._place('tree', x, row + (rng() - 0.5) * 12, rng, null, -4);
+      }
+    }
+    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+    for (let k = 0; k < 8; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), lane + 14 + rng() * (H * 0.4), rng, null, 0.5);
+    for (let k = 0; k < 3; k++) this._place('planter', b.x0 + 30 + rng() * (L - 60), lane + 4, rng, null, 1);
+    if (rng() < 0.7) this._place('car', b.x0 + 40 + rng() * (L - 80), lane + 4, rng, { orient: 'h' }, 2);
+    if (rng() < 0.5) this._place('person', b.x0 + 30 + rng() * (L - 60), lane + 20, rng, null, 1);
+    if (rng() < 0.5) this._place('bench', b.x0 + 40 + rng() * (L - 80), b.y1 - 36, rng, { orient: 'h' }, 1);
   }
 
   /**
@@ -247,13 +435,18 @@ export class World {
 
   _houses(b, rng) {
     const L = b.x1 - b.x0;
-    const lotW = L / 3;
+    const cols = rng() < 0.5 ? 2 : 3;
+    const lotW = L / cols;
     const lotH = (b.y1 - b.y0) / 2;
     for (let r = 0; r < 2; r++) {
-      for (let c = 0; c < 3; c++) {
+      for (let c = 0; c < cols; c++) {
         const lx = b.x0 + c * lotW;
         const ly = b.y0 + r * lotH;
         b.decor.push({ t: 'lawn', x: lx + 1, y: ly + 1, w: lotW - 2, h: lotH - 2, tone: (rng() * 3) | 0 });
+        if (rng() < 0.16) {
+          this._garden(b, lx, ly, lotW, lotH, rng);
+          continue;
+        }
         const v = (rng() * 6) | 0;
         const hx = lx + lotW / 2 + (rng() - 0.5) * 6;
         const hy = ly + 40;
@@ -282,7 +475,7 @@ export class World {
           fx = Math.max(fx, g[1]);
         }
         if (lx + lotW - 2 - fx > 6) b.decor.push({ t: 'fence', x1: fx, y1: fy, x2: lx + lotW - 2, y2: fy, style });
-        if (c < 2) b.decor.push({ t: 'fence', x1: lx + lotW, y1: front + 4, x2: lx + lotW, y2: fy, style });
+        if (c < cols - 1) b.decor.push({ t: 'fence', x1: lx + lotW, y1: front + 4, x2: lx + lotW, y2: fy, style });
 
         // the free side of the yard (away from the driveway)
         const fx0 = driveRight ? lx + 6 : doorX + 9;
@@ -323,7 +516,15 @@ export class World {
       }
     };
     shopRow(b.y0 + 42, 0);
-    shopRow(b.y1 - 44, 3);
+    if (rng() < 0.6) {
+      shopRow(b.y1 - 44, 3);
+    } else {
+      for (let c = 0; c < 3; c++) {
+        const cx = b.x0 + lotW * (c + 0.5);
+        this._place(rng() < 0.5 ? 'kiosk' : 'cafe', cx, b.y1 - 40, rng, null, 2);
+        this._place('planter', cx + 34, b.y1 - 30, rng, null, 1);
+      }
+    }
 
     // shopfront strip: crowds, planters, benches, cafe tables
     const sy0 = b.y0 + 86;
@@ -371,7 +572,14 @@ export class World {
     const mid = (cy0 + cy1) / 2;
     b.decor.push({ t: 'paving', x: b.x0, y: mid - 14, w: L, h: 28, style: 'brick' });
     b.decor.push({ t: 'paving', x: (b.x0 + b.x1) / 2 - 14, y: b.y0, w: 28, h: b.y1 - b.y0, style: 'brick' });
-    b.decor.push({ t: 'sand', x: b.x0 + 26, y: cy0 + 6, w: 60, h: mid - cy0 - 24 });
+    const courtyard = (rng() * 3) | 0;
+    if (courtyard === 0) {
+      b.decor.push({ t: 'sand', x: b.x0 + 26, y: cy0 + 6, w: 60, h: mid - cy0 - 24 });
+    } else if (courtyard === 1) {
+      b.decor.push({ t: 'pond', cx: b.x0 + 60, cy: mid - 4, rx: 36, ry: 20 });
+    } else {
+      b.decor.push({ t: 'veg', x: b.x0 + 26, y: cy0 + 6, w: 60, h: mid - cy0 - 24 });
+    }
     for (let k = 0; k < 6; k++) {
       const x = b.x0 + 20 + (k % 3) * ((L - 40) / 2);
       this._place('tree', x + (rng() - 0.5) * 20, k < 3 ? cy0 + 10 : cy1 - 6, rng, null, -4);
@@ -504,8 +712,8 @@ export class World {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
     b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: 'cobble' });
-    const cols = 4;
-    const rows = 3;
+    const cols = 3 + ((rng() * 3) | 0);
+    const rows = 2 + ((rng() * 3) | 0);
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const x = b.x0 + 50 + c * ((L - 100) / (cols - 1));
@@ -536,17 +744,106 @@ export class World {
     const H = b.y1 - b.y0;
     const pitch = 34;
     const n = Math.floor((L - 20) / pitch);
-    const rows = [b.y0 + 30, b.y0 + 86, b.y0 + 204, b.y0 + 260, b.y1 - 30];
+    const nRows = 3 + ((rng() * 3) | 0);
+    const rows = [];
+    for (let i = 0; i < nRows; i++) rows.push(b.y0 + 30 + (i * (H - 60)) / (nRows - 1));
+    const style = (rng() * 3) | 0;
     b.decor.push({ t: 'asphalt', x: b.x0, y: b.y0, w: L, h: H, rows, pitch, sx: b.x0 + 10, n, depth: 56 });
+    if (style === 1) {
+      const ly = b.y0 + H * (0.46 + rng() * 0.08);
+      b.decor.push({ t: 'lawn', x: b.x0 + 8, y: ly, w: L - 16, h: 22, tone: (rng() * 3) | 0 });
+      for (let k = 0; k < 3; k++) this._place('tree', b.x0 + L * (0.2 + k * 0.3), ly + 8, rng, null, -4);
+    }
     for (const ry of rows) {
       for (let i = 0; i < n; i++) {
         if (rng() < 0.84) this._add('car', b.x0 + 10 + pitch * (i + 0.5), ry, rng, { orient: 'v' });
       }
     }
+    if (style === 2) {
+      this._add('van', b.x0 + L * 0.5, b.y0 + 18, rng, { orient: 'h' });
+      this._place('bike', b.x0 + 16, b.y1 - 14, rng, { orient: 'h' }, 1);
+    }
     this._place('kiosk', b.x1 - 34, b.y0 + 145, rng, null, 1);
     for (let k = 0; k < 3; k++) this._place('lamp', b.x0 + 60 + k * 130, b.y0 + 145, rng, null, 0);
     for (let k = 0; k < 6; k++) this._place('person', b.x0 + 20 + rng() * (L - 80), b.y0 + 128 + rng() * 34, rng, null, 1);
     for (let k = 0; k < 4; k++) this._place('cone', b.x0 + 30 + rng() * (L - 60), b.y0 + 316 + rng() * 10, rng, null, 1);
+  }
+
+  _garden(b, lx, ly, lw, lh, rng) {
+    if (rng() < 0.5) {
+      b.decor.push({ t: 'veg', x: lx + 6, y: ly + lh * 0.42, w: lw - 12, h: lh * 0.46 });
+    } else {
+      b.decor.push({ t: 'pond', cx: lx + lw * 0.5, cy: ly + lh * 0.62, rx: lw * 0.22, ry: 12 });
+    }
+    this._place('tree', lx + lw * (0.3 + rng() * 0.4), ly + lh * 0.2, rng, null, -4);
+    this._place('bench', lx + lw * 0.5, ly + lh * 0.36, rng, { orient: 'h' }, 1);
+    if (rng() < 0.5) this._place('bike', lx + 12, ly + lh - 14, rng, { orient: 'h' }, 1);
+    this._place('crumb', lx + lw * 0.2, ly + lh * 0.85, rng, null, 0.5);
+  }
+
+  /** Stadium: clay track, infield, a grandstand with seating colour, and a car park along the back. */
+  _stadium(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    const cx = (b.x0 + b.x1) / 2;
+    const cy = b.y0 + H * 0.5;
+    const rx = L * 0.34;
+    const ry = H * 0.28;
+    b.decor.push({ t: 'grass', x: b.x0, y: b.y0, w: L, h: H });
+    b.decor.push({ t: 'stadium', cx, cy, rx, ry });
+    for (let k = 0; k < 5; k++) {
+      if (rng() < 0.75) this._add('car', b.x0 + 48 + k * ((L - 96) / 4), b.y1 - 22, rng, { orient: 'h' });
+    }
+    for (let k = 0; k < 4; k++) this._place('lamp', b.x0 + 26 + k * ((L - 52) / 3), b.y0 + 18, rng, null, 0);
+    for (let k = 0; k < 14; k++) {
+      this._place('person', cx - rx * 0.66 + rng() * rx * 1.32, cy - ry - 28 + rng() * 16, rng, null, 1);
+    }
+    for (let k = 0; k < 6; k++) this._place('crumb', cx - rx * 0.5 + rng() * rx, cy + ry + 10 + rng() * 14, rng, null, 0.5);
+    this._place(rng() < 0.5 ? 'kiosk' : 'cafe', b.x0 + 34, cy + ry * 0.7, rng, null, 2);
+    this._place('kiosk', b.x1 - 34, cy + ry * 0.7, rng, null, 2);
+  }
+
+  /** Rail yard: three ballasted tracks with boxcars, chain-link fence and a shed. */
+  _yard(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: 'lot' });
+    const tracks = [b.y0 + H * 0.24, b.y0 + H * 0.5, b.y0 + H * 0.76];
+    for (const ty of tracks) b.decor.push({ t: 'rails', x: b.x0, y: ty - 7, w: L, h: 14 });
+    for (const ty of tracks) {
+      let x = b.x0 + 12 + rng() * 30;
+      while (x < b.x1 - 76) {
+        if (rng() < 0.6) this._add('van', x + 34, ty, rng, { orient: 'h' });
+        x += 92 + rng() * 40;
+      }
+    }
+    const rail = (x1, y1, x2, y2) => b.decor.push({ t: 'fence', x1, y1, x2, y2, style: 'rail' });
+    rail(b.x0 + 2, b.y0 + 2, b.x1 - 2, b.y0 + 2);
+    rail(b.x0 + 2, b.y1 - 2, b.x1 - 2, b.y1 - 2);
+    rail(b.x0 + 2, b.y0 + 2, b.x0 + 2, b.y1 - 2);
+    rail(b.x1 - 2, b.y0 + 2, b.x1 - 2, b.y1 - 2);
+    this._place('kiosk', b.x1 - 40, b.y0 + 40, rng, null, 2);
+    for (let k = 0; k < 3; k++) this._place('cone', b.x0 + 20 + rng() * (L - 40), b.y1 - 40 + rng() * 10, rng, null, 1);
+    this._place('lamp', b.x0 + 24, b.y0 + H * 0.5, rng, null, 0);
+  }
+
+  /** Utility yard: a water tower on legs, a lawn ring of trees and a parked van. */
+  _utility(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    const cx = (b.x0 + b.x1) / 2;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: 2 });
+    b.decor.push({ t: 'paving', x: cx - 30, y: b.y0 + H * 0.5 - 30, w: 60, h: 60, style: 'slab' });
+    this._add('tower', cx, b.y0 + H * 0.5, rng, { variant: (rng() * 2) | 0 });
+    for (let k = 0; k < 5; k++) {
+      this._place('tree', b.x0 + 26 + rng() * (L - 52), b.y0 + 26 + rng() * (H - 52), rng, null, -4);
+    }
+    this._add('van', cx + 70, b.y1 - 44, rng, { orient: 'h' });
+    this._place('kiosk', b.x0 + 46, b.y1 - 46, rng, null, 2);
+    this._place('hydrant', b.x1 - 30, b.y0 + 30, rng, null, 1);
+    const rail = (x1, y1, x2, y2) => b.decor.push({ t: 'fence', x1, y1, x2, y2, style: 'picket' });
+    rail(b.x0 + 2, b.y0 + 2, b.x1 - 2, b.y0 + 2);
+    rail(b.x0 + 2, b.y0 + 2, b.x0 + 2, b.y1 - 2);
   }
 
   _streets(rng) {
@@ -664,7 +961,9 @@ export class World {
             ? 14
             : b.type === 'houses'
               ? 8
-              : 12;
+              : b.type === 'outskirts'
+                ? 5
+                : 12;
       let placed = 0;
       for (let t = 0; t < dens * 3 && placed < dens; t++) {
         const x = b.x0 + 10 + rng() * (L - 20);
@@ -793,6 +1092,10 @@ export class World {
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
     this._emitTrails(dt);
+    for (let i = 0; i < this.holes.length; i++) this.holes[i]._now = this.time;
+    this._expireBuffs();
+    this._magnet();
+    this._collectPickups();
 
     // Hold bots to the player's pace before swallows so they can't eat ahead.
     this._paceBots();
@@ -815,6 +1118,175 @@ export class World {
     }
     this._paceRates(dt);
     this._paceBots();
+    this._refill(dt);
+    this._pickupTick(dt);
+  }
+
+  _inFocus(x, y) {
+    const f = this.focus;
+    return !!f && x > f.x0 && x < f.x1 && y > f.y0 && y < f.y1;
+  }
+
+  _nearHole(x, y) {
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (!h.alive) continue;
+      const reach = 220 + h.radius * 2;
+      if (dist2(h.x, h.y, x, y) < reach * reach) return true;
+    }
+    return false;
+  }
+
+  /** Sparse, off-camera spot inside a random block; null if none found this tick. */
+  _openSpot(rnd, minHole) {
+    for (let t = 0; t < 14; t++) {
+      const b = this.blocks[(rnd() * this.blocks.length) | 0];
+      const x = b.x0 + 14 + rnd() * (b.x1 - b.x0 - 28);
+      const y = b.y0 + 14 + rnd() * (b.y1 - b.y0 - 28);
+      if (this._inFocus(x, y)) continue;
+      let md = Infinity;
+      for (let i = 0; i < this.holes.length; i++) {
+        const h = this.holes[i];
+        if (h.alive) md = Math.min(md, Math.hypot(h.x - x, h.y - y) - h.radius);
+      }
+      if (md < minHole) continue;
+      if (this._occupied(x, y, 26)) continue;
+      return { x, y };
+    }
+    return null;
+  }
+
+  /** True when a prop's footprint overlaps the circle (grid query is cell-based, so filter by distance). */
+  _occupied(x, y, r) {
+    const near = this.grid.queryCircle(x, y, r + 40, this._refillBuf);
+    for (let i = 0; i < near.length; i++) {
+      const o = near[i];
+      const reach = r + o.radius;
+      if (dist2(o.x, o.y, x, y) < reach * reach) return true;
+    }
+    return false;
+  }
+
+  _spawnPickup(type, rnd, minHole) {
+    const spot = this._openSpot(rnd, minHole);
+    if (!spot) return null;
+    const p = { type, x: spot.x, y: spot.y, id: this._pickupId++, ph: rnd() * Math.PI * 2 };
+    this.pickups.push(p);
+    return p;
+  }
+
+  _spawnStartPickups(rnd) {
+    for (const type of BUFF_TYPES) this._spawnPickup(type, rnd, 220);
+    for (let k = 0; k < 3; k++) this._spawnPickup(GOLD, rnd, 220);
+  }
+
+  _pickupTick(dt) {
+    this._pickupT -= dt;
+    if (this._pickupT > 0) return;
+    this._pickupT = PICKUP_EVERY;
+    if (this.pickups.length >= PICKUP_MAX) return;
+    const rnd = this._refillRnd;
+    const type = rnd() < 0.7 ? BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0] : GOLD;
+    this._spawnPickup(type, rnd, 260);
+  }
+
+  _collectPickups() {
+    const list = this.pickups;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const p = list[i];
+      for (let j = 0; j < this.holes.length; j++) {
+        const h = this.holes[j];
+        if (!h.alive) continue;
+        const reach = h.radius * 0.8 + 8;
+        if (dist2(h.x, h.y, p.x, p.y) > reach * reach) continue;
+        this._applyPickup(h, p.type);
+        list[i] = list[list.length - 1];
+        list.pop();
+        break;
+      }
+    }
+  }
+
+  _applyPickup(h, type) {
+    const t = this.time;
+    if (type === GOLD) {
+      h.goldCoins++;
+    } else if (type === 'speed') {
+      h._speedUntil = t + POWERUPS.speed.dur;
+    } else if (type === 'magnet') {
+      h._magnetUntil = t + POWERUPS.magnet.dur;
+    } else if (type === 'shield') {
+      h._shieldUntil = t + POWERUPS.shield.dur;
+      h._protectUntil = Math.max(h._protectUntil, t + POWERUPS.shield.dur);
+    } else if (type === 'grow') {
+      if (h._growUntil <= t) h.targetRadius *= POWERUPS.grow.mult;
+      h._growUntil = t + POWERUPS.grow.dur;
+    }
+    if (h.isPlayer && this.onPickup) this.onPickup(type);
+  }
+
+  _expireBuffs() {
+    const t = this.time;
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h._growUntil <= 0) continue;
+      if (t < h._growUntil && h.alive) continue;
+      h._growUntil = 0;
+      if (h.alive) h.targetRadius = Math.max(h.radius * 0.5, h.targetRadius / POWERUPS.grow.mult);
+    }
+  }
+
+  /** Magnet: small props inside the pull radius slide into the hole, a few per frame. */
+  _magnet() {
+    const reach = POWERUPS.magnet.pull;
+    for (let hi = 0; hi < this.holes.length; hi++) {
+      const h = this.holes[hi];
+      if (!h.alive || h._magnetUntil <= this.time) continue;
+      const near = this.grid.queryCircle(h.x, h.y, reach, this._nearBuf);
+      let pulled = 0;
+      for (let i = 0; i < near.length && pulled < 6; i++) {
+        const o = near[i];
+        if (!o.alive || o.state !== 'idle' || o.radius > h.radius * 0.92) continue;
+        if (dist2(o.x, o.y, h.x, h.y) > reach * reach) continue;
+        o.beginFall(h, this.rng);
+        this.falling.push(o);
+        pulled++;
+      }
+    }
+  }
+
+  /** Gentle, capped prop refill, placed in the sparsest spot away from holes and the camera. */
+  _refill(dt) {
+    this._refillT -= dt;
+    if (this._refillT > 0) return;
+    this._refillT = REFILL_EVERY;
+    if (this._refilled >= REFILL_CAP || this.objects.length >= MAX_OBJECTS - 64) return;
+    const rnd = this._refillRnd;
+    let best = null;
+    let bestN = Infinity;
+    for (let t = 0; t < 6; t++) {
+      const b = this.blocks[(rnd() * this.blocks.length) | 0];
+      const x = b.x0 + 8 + rnd() * (b.x1 - b.x0 - 16);
+      const y = b.y0 + 8 + rnd() * (b.y1 - b.y0 - 16);
+      if (this._inFocus(x, y) || this._nearHole(x, y)) continue;
+      const n = this.grid.queryCircle(x, y, 90, this._refillBuf).length;
+      if (n < bestN) {
+        bestN = n;
+        best = { x, y };
+      }
+    }
+    if (!best) return;
+    let roll = rnd() * REFILL_WEIGHT;
+    let kind = REFILL_KINDS[0][0];
+    for (let i = 0; i < REFILL_KINDS.length; i++) {
+      roll -= REFILL_KINDS[i][1];
+      if (roll < 0) {
+        kind = REFILL_KINDS[i][0];
+        break;
+      }
+    }
+    const opts = kind === 'bike' || kind === 'bench' ? { orient: rnd() < 0.5 ? 'h' : 'v' } : null;
+    if (this._place(kind, best.x, best.y, rnd, opts, 1)) this._refilled++;
   }
 
   /**
@@ -1040,6 +1512,7 @@ export class World {
           if (big) this.particles.rimCrumbs(h.x, h.y, h.radius, this.reducedMotion);
         }
         this.particles.scorePop(h.x, h.y, h.radius, `+${pts}`);
+        h.eaten++;
         if (h.isPlayer) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(h, o.kind, o);
         this._removeObject(o);
@@ -1088,6 +1561,10 @@ export class World {
   }
 
   _removeObject(o) {
+    if (o.initial) {
+      this.consumedInitial++;
+      o.initial = false;
+    }
     o.alive = false;
     o.state = 'gone';
     this.grid.remove(o);

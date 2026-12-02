@@ -241,6 +241,9 @@ export class Renderer {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
     this.ground.draw(ctx, cam, z, this.level, ox, oy, early && !title);
+    this._setFocus(world, cam);
+    this._drawPowerAuras(ctx, world, z, ox, oy);
+    this._drawPickups(ctx, world, z, ox, oy);
 
     // hole draw slots in the depth order (their far rim)
     const holes = this._holeOrder;
@@ -629,6 +632,153 @@ export class Renderer {
     g.fillText(text, w / 2, 30);
     this._pops.set(text, c);
     return c;
+  }
+
+  /** Camera view rect in world units (plus margin) so refill never pops props in on screen. */
+  _setFocus(world, cam) {
+    const f = world.focus || (world.focus = { x0: 0, y0: 0, x1: 0, y1: 0 });
+    const hw = cam.viewW / 2 / cam.vz + 120;
+    const hh = cam.viewH / 2 / (cam.vz * T) + 120;
+    f.x0 = cam.x - hw;
+    f.x1 = cam.x + hw;
+    f.y0 = cam.y - hh;
+    f.y1 = cam.y + hh;
+  }
+
+  /** Power-up pickups: hand-inked tokens on the ground, bobbing gently (still when reduced motion). */
+  _drawPickups(ctx, world, z, ox, oy) {
+    const list = world.pickups;
+    if (!list.length) return;
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    const bob = world.reducedMotion ? 0 : 1;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      const sx = p.x * z + ox;
+      const sy = p.y * T * z + oy;
+      const r = 17 * z;
+      if (sx < -r * 2 || sx > W + r * 2 || sy < -r * 2 || sy > H + r * 2) continue;
+      const lift = Math.sin(world.time * 2.4 + p.ph) * 2.5 * z * bob;
+      ctx.fillStyle = 'rgba(42,36,31,0.18)';
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, r * 1.05, r * T * 1.05, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const cy = sy - 8 * z + lift;
+      ctx.fillStyle = p.type === 'gold' ? '#E2B65A' : '#F4ECDC';
+      irregular(ctx, sx, cy, r, r * 0.92, p.id * 3.1, 0.06);
+      ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = Math.max(1.2, z * 1.4);
+      ctx.stroke();
+      this._drawPickupGlyph(ctx, p.type, sx, cy, r * 0.6);
+    }
+  }
+
+  _drawPickupGlyph(ctx, type, x, y, s) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 0.16;
+    if (type === 'magnet') {
+      ctx.strokeStyle = PALETTE.brick;
+      ctx.lineWidth = 0.32;
+      ctx.beginPath();
+      ctx.moveTo(-0.5, -0.7);
+      ctx.lineTo(-0.5, 0.05);
+      ctx.arc(0, 0.05, 0.5, Math.PI, 0, false);
+      ctx.lineTo(0.5, -0.7);
+      ctx.stroke();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 0.1;
+      ctx.beginPath();
+      ctx.moveTo(-0.5, -0.5);
+      ctx.lineTo(-0.5, -0.7);
+      ctx.moveTo(0.5, -0.5);
+      ctx.lineTo(0.5, -0.7);
+      ctx.stroke();
+    } else if (type === 'speed') {
+      for (let k = -1; k <= 1; k++) {
+        ctx.beginPath();
+        ctx.moveTo(-0.7 + Math.abs(k) * 0.12, k * 0.36);
+        ctx.lineTo(0.55 - Math.abs(k) * 0.1, k * 0.36);
+        ctx.stroke();
+      }
+    } else if (type === 'grow') {
+      ctx.fillStyle = PALETTE.moss;
+      ctx.beginPath();
+      ctx.moveTo(0, -0.7);
+      ctx.lineTo(0.5, 0.0);
+      ctx.lineTo(0.2, 0.0);
+      ctx.lineTo(0.2, 0.6);
+      ctx.lineTo(-0.2, 0.6);
+      ctx.lineTo(-0.2, 0.0);
+      ctx.lineTo(-0.5, 0.0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (type === 'shield') {
+      ctx.fillStyle = PALETTE.window;
+      ctx.beginPath();
+      ctx.moveTo(0, -0.66);
+      ctx.quadraticCurveTo(0.56, -0.52, 0.5, 0.05);
+      ctx.quadraticCurveTo(0.36, 0.46, 0, 0.64);
+      ctx.quadraticCurveTo(-0.36, 0.46, -0.5, 0.05);
+      ctx.quadraticCurveTo(-0.56, -0.52, 0, -0.66);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (type === 'gold') {
+      ctx.fillStyle = '#8A5F1C';
+      ctx.beginPath();
+      ctx.arc(0, 0, 0.42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#F4D98A';
+      ctx.lineWidth = 0.12;
+      ctx.beginPath();
+      ctx.arc(0, 0, 0.22, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** Shield: dashed sky ring. Magnet: faint dotted pull radius. Both on the ground plane. */
+  _drawPowerAuras(ctx, world, z, ox, oy) {
+    const now = world.time;
+    const dpr = this.dpr;
+    for (let i = 0; i < world.holes.length; i++) {
+      const h = world.holes[i];
+      if (!h.alive) continue;
+      const cx = h.x * z + ox;
+      const cy = h.y * T * z + oy;
+      if (h._magnetUntil > now) {
+        const pull = 150 * z;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(184,107,82,0.55)';
+        ctx.lineWidth = 1.6 * dpr;
+        ctx.setLineDash([3 * dpr, 6 * dpr]);
+        ctx.lineDashOffset = -this._dashT * 0.5;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, pull, pull * T, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (h._shieldUntil > now) {
+        const rx = h.radius * z * 1.2;
+        const ry = h.radius * T * z * 1.2;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(90,132,144,0.9)';
+        ctx.lineWidth = 2.2 * dpr;
+        ctx.setLineDash([5 * dpr, 6 * dpr]);
+        ctx.lineDashOffset = this._dashT;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
   }
 
   _drawChips(ctx, world, z, ox, oy) {

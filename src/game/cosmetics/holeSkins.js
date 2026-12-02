@@ -302,6 +302,155 @@ function paintSandWall(g, rng) {
   }
 }
 
+function paintPebbleRim(g, rng) {
+  const stones = ['#9C9485', '#7E7666', '#C4BBA8', '#6B6457', '#B3A78F'];
+  for (let i = 0; i < 90; i++) {
+    const a = rng() * TAU;
+    const r = 1.0 + rng() * 0.2;
+    const s = 0.03 + rng() * 0.035;
+    const x = Math.cos(a) * r;
+    const y = Math.sin(a) * r;
+    g.fillStyle = pick(stones, rng);
+    g.beginPath();
+    g.ellipse(x, y, s, s * 0.72, rng() * 3, 0, TAU);
+    g.fill();
+    g.strokeStyle = 'rgba(42,36,31,0.45)';
+    g.lineWidth = 0.008;
+    g.stroke();
+    g.fillStyle = 'rgba(255,250,235,0.35)';
+    g.beginPath();
+    g.ellipse(x - s * 0.25, y - s * 0.25, s * 0.35, s * 0.22, 0, 0, TAU);
+    g.fill();
+  }
+}
+
+function paintPebbleWall(g, rng) {
+  const tones = ['#7A7266', '#5E574C', '#8E8677', '#4A443B'];
+  let row = 0;
+  for (let v = -1.0; v <= 1.0; v += 0.26, row++) {
+    const shift = (row % 2) * 0.17;
+    for (let u = -1.3 + shift; u <= 1.3; u += 0.34) {
+      g.globalAlpha = 0.7 + rng() * 0.3;
+      g.fillStyle = pick(tones, rng);
+      g.beginPath();
+      g.ellipse(u, v, 0.16, 0.11, (rng() - 0.5) * 0.4, 0, TAU);
+      g.fill();
+      g.strokeStyle = 'rgba(30,26,22,0.5)';
+      g.lineWidth = 0.014;
+      g.stroke();
+    }
+  }
+  g.globalAlpha = 1;
+}
+
+function paintTinRim(g, rng) {
+  g.fillStyle = '#A7A69C';
+  sector(g, 1.0, 1.2, 0, TAU);
+  g.strokeStyle = 'rgba(70,72,66,0.7)';
+  g.lineWidth = 0.012;
+  for (const r of [1.06, 1.14]) {
+    g.beginPath();
+    g.ellipse(0, 0, r, r, 0, 0, TAU);
+    g.stroke();
+  }
+  for (let i = 0; i < 16; i++) {
+    const a = ((i + 0.5) / 16) * TAU;
+    const x = Math.cos(a) * 1.1;
+    const y = Math.sin(a) * 1.1;
+    g.fillStyle = '#4A4C47';
+    g.beginPath();
+    g.arc(x, y, 0.03, 0, TAU);
+    g.fill();
+    g.fillStyle = '#E2E0D6';
+    g.beginPath();
+    g.arc(x - 0.01, y - 0.01, 0.012, 0, TAU);
+    g.fill();
+  }
+  for (let i = 0; i < 6; i++) {
+    const a = rng() * TAU;
+    g.strokeStyle = 'rgba(40,42,38,0.35)';
+    g.lineWidth = 0.02;
+    g.beginPath();
+    g.arc(Math.cos(a) * 1.1, Math.sin(a) * 1.1, 0.05 + rng() * 0.05, a, a + 0.6);
+    g.stroke();
+  }
+}
+
+function paintTinWall(g, rng) {
+  g.strokeStyle = 'rgba(226,224,214,0.12)';
+  g.lineWidth = 0.02;
+  for (let v = -1.0; v <= 1.0; v += 0.08) {
+    g.beginPath();
+    g.moveTo(-1.1, v);
+    g.lineTo(1.1, v);
+    g.stroke();
+  }
+  for (let i = 0; i < 16; i++) {
+    const a = rng() * TAU;
+    const r = Math.sqrt(rng()) * 0.9;
+    g.fillStyle = 'rgba(20,20,18,0.35)';
+    g.beginPath();
+    g.ellipse(Math.cos(a) * r, Math.sin(a) * r, 0.08 + rng() * 0.08, 0.05 + rng() * 0.04, rng() * 3, 0, TAU);
+    g.fill();
+  }
+  g.fillStyle = 'rgba(138,90,60,0.4)';
+  for (let i = 0; i < 14; i++) {
+    const a = rng() * TAU;
+    const r = Math.sqrt(rng()) * 0.95;
+    g.beginPath();
+    g.arc(Math.cos(a) * r, Math.sin(a) * r, 0.012 + rng() * 0.012, 0, TAU);
+    g.fill();
+  }
+}
+
+function paintMosaicRim(g, rng) {
+  g.fillStyle = '#4A3F36';
+  sector(g, 1.0, 1.22, 0, TAU);
+  const tiles = ['#B86B52', '#C9952A', '#5A8490', '#E8DCC8', '#4F7A62'];
+  const rows = [
+    { r0: 1.0, r1: 1.08, n: 40 },
+    { r0: 1.08, r1: 1.16, n: 44 },
+    { r0: 1.16, r1: 1.22, n: 48 },
+  ];
+  rows.forEach((row, ri) => {
+    const off = ri % 2 ? 0.5 : 0;
+    for (let i = 0; i < row.n; i++) {
+      const a0 = ((i + off) / row.n) * TAU + 0.012;
+      const a1 = ((i + off + 1) / row.n) * TAU - 0.012;
+      g.fillStyle = pick(tiles, rng);
+      sector(g, row.r0 + 0.006, row.r1 - 0.006, a0, a1);
+    }
+  });
+}
+
+function paintMosaicWall(g, rng) {
+  const tiles = ['#B86B52', '#C9952A', '#5A8490', '#E8DCC8', '#4F7A62', '#7A5548'];
+  const s = 0.2;
+  for (let v = -1.0; v < 1.0; v += s) {
+    for (let u = -1.1; u < 1.1; u += s) {
+      if (rng() < 0.35) continue;
+      g.globalAlpha = 0.45 + rng() * 0.35;
+      g.fillStyle = pick(tiles, rng);
+      g.fillRect(u + 0.02, v + 0.02, s - 0.04, s - 0.04);
+    }
+  }
+  g.globalAlpha = 1;
+  g.strokeStyle = 'rgba(30,24,20,0.5)';
+  g.lineWidth = 0.02;
+  for (let v = -1.0; v <= 1.0; v += s) {
+    g.beginPath();
+    g.moveTo(-1.1, v);
+    g.lineTo(1.1, v);
+    g.stroke();
+  }
+  for (let u = -1.1; u <= 1.1; u += s) {
+    g.beginPath();
+    g.moveTo(u, -1.0);
+    g.lineTo(u, 1.0);
+    g.stroke();
+  }
+}
+
 const SKINS = {
   'skin:classic': {
     id: 'skin:classic',
@@ -350,6 +499,30 @@ const SKINS = {
     wall: ['#E0C48E', '#CDAE72', '#A98B56', '#6F5A3A', '#3B3022'],
     rimPaint: paintSandRim,
     wallPaint: paintSandWall,
+  },
+  'skin:pebble': {
+    id: 'skin:pebble',
+    rim: '#8E8677',
+    lip: '#4E473D',
+    wall: ['#6E675A', '#57524A', '#403C35', '#2A2722', '#1A1815'],
+    rimPaint: paintPebbleRim,
+    wallPaint: paintPebbleWall,
+  },
+  'skin:tin': {
+    id: 'skin:tin',
+    rim: '#8F918A',
+    lip: '#4A4C47',
+    wall: ['#5F625C', '#4A4D48', '#363935', '#23251F', '#151712'],
+    rimPaint: paintTinRim,
+    wallPaint: paintTinWall,
+  },
+  'skin:mosaic': {
+    id: 'skin:mosaic',
+    rim: '#A8775A',
+    lip: '#4A3F36',
+    wall: ['#7A5E4A', '#5E4A3B', '#44362B', '#2E241C', '#1C1612'],
+    rimPaint: paintMosaicRim,
+    wallPaint: paintMosaicWall,
   },
 };
 

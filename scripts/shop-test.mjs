@@ -130,17 +130,17 @@ async function runProfile(name, viewport, touch) {
   await sleep(300);
   await page.click('#shop-grid [data-id="skin:cookie"]');
   const cheap = await shopDetail(page);
-  check(`${name}: unaffordable item is locked`, cheap.disabled && /Need 120 more/.test(cheap.action), cheap.action);
+  check(`${name}: unaffordable item is locked`, cheap.disabled && /Need 150 more/.test(cheap.action), cheap.action);
   await shot('2-shop-locked');
   await page.click('#btn-shop-back');
   await page.waitForSelector('#title-screen:not(.hidden)');
 
   // Earn coins from real rounds until the two planned purchases are affordable.
-  const target = 240;
+  const target = 270;
   let rounds = 0;
   let coins = 0;
   let totalEarned = 0;
-  while (coins < target && rounds < 5) {
+  while (coins < target && rounds < 8) {
     rounds++;
     const before = (await profile(page))?.coins ?? 0;
     await playRound(page, 22, touch);
@@ -160,7 +160,9 @@ async function runProfile(name, viewport, touch) {
     coins = after;
     if (rounds === 1) {
       const lines = await page.$$eval('#coin-lines li', (els) => els.map((e) => e.textContent));
-      check(`${name}: results breakdown has three lines`, lines.length === 3, lines.join(' | '));
+      const hasDaily = lines.some((l) => /Daily first win/.test(l));
+      const expected = hasDaily ? 4 : 3;
+      check(`${name}: results breakdown has ${expected} lines`, lines.length === expected, lines.join(' | '));
       await shot('4-results-final');
     }
     if (coins < target) {
@@ -179,7 +181,7 @@ async function runProfile(name, viewport, touch) {
   const afterBuy = await profile(page);
   check(
     `${name}: buy cookie skin`,
-    afterBuy.coins === coinsBefore - 120 && afterBuy.owned.includes('skin:cookie'),
+    afterBuy.coins === coinsBefore - 150 && afterBuy.owned.includes('skin:cookie'),
     `coins ${coinsBefore} -> ${afterBuy.coins}`,
   );
   check(`${name}: action switches to Equip`, (await shopDetail(page)).action === 'Equip');

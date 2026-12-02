@@ -49,8 +49,8 @@ export const PALETTE = {
 };
 
 export const WORLD = {
-  width: 4200,
-  height: 4200,
+  width: 7800,
+  height: 7800,
   roundSeconds: 120,
   cellSize: 96,
 };
