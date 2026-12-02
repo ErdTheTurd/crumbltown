@@ -74,13 +74,12 @@ export class Game {
     this._renderWallet();
 
     if (document.fonts && document.fonts.load) {
-      Promise.all([
-        document.fonts.load('700 24px "Shantell Sans"'),
-        document.fonts.load('600 13px "Shantell Sans"'),
-        document.fonts.load('700 36px Fredoka'),
-      ])
-        .then(() => this.renderer.relabel())
-        .catch(() => {});
+      for (const face of ['700 24px "Shantell Sans"', '600 13px "Shantell Sans"', '700 36px Fredoka']) {
+        document.fonts
+          .load(face)
+          .then(() => this.renderer.relabel())
+          .catch(() => {});
+      }
     }
 
     // idle preview world on title
@@ -231,7 +230,10 @@ export class Game {
     const p = this.world.player;
     this.el.score.textContent = p ? String(p.score) : '0';
 
-    const board = this.world.leaderboard().slice(0, 6);
+    const ranked = this.world.leaderboard();
+    let board = ranked.slice(0, 6);
+    const you = ranked.find((e) => e.isPlayer);
+    if (you && !board.includes(you)) board = [...ranked.slice(0, 5), you];
     const html = board
       .map((e) => {
         const cls = e.isPlayer ? ' class="you"' : '';

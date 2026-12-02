@@ -290,8 +290,9 @@ export class Renderer {
       ctx.rect(0, 0, W, cy);
       ctx.ellipse(cx, cy, rx * 0.99, ry * 0.99, 0, 0, Math.PI * 2);
       ctx.clip();
-      for (let i = 0; i < falls.length; i++) this._drawFalling(ctx, falls[i], h, z, ox, oy);
+      for (let i = 0; i < falls.length; i++) if (falls[i].fallDepth >= 0.5) this._drawFalling(ctx, falls[i], h, z, ox, oy);
       ctx.restore();
+      for (let i = 0; i < falls.length; i++) if (falls[i].fallDepth < 0.5) this._drawFalling(ctx, falls[i], h, z, ox, oy);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
 
       // near lip redrawn over whatever is sliding under it

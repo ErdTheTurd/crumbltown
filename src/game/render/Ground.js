@@ -418,8 +418,9 @@ function paintFields(g, x0, y0, x1, y1, tx0, tx1) {
   ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
   const S = 300;
   const tones = ['#9BAA72', '#A9AC76', '#88A06C', '#B8AE7C', '#93A56E'];
-  for (let cy = Math.floor(y0 / S); cy * S < y1; cy++) {
-    for (let cx = Math.floor(x0 / S); cx * S < x1; cx++) {
+  const O = 12;
+  for (let cy = Math.floor((y0 - O) / S); cy * S < y1 + O; cy++) {
+    for (let cx = Math.floor((x0 - O) / S); cx * S < x1 + O; cx++) {
       const fx = cx * S;
       const fy = cy * S;
       if (fx >= tx0 - 30 && fx + S <= tx1 + 30 && fy >= tx0 - 30 && fy + S <= tx1 + 30) continue;
@@ -688,17 +689,15 @@ function paintDecor(g, d, rng) {
     }
     case 'trail': {
       g.flat();
-      ctx.strokeStyle = '#D6C6A6';
-      ctx.lineWidth = d.w;
       ctx.beginPath();
       ctx.moveTo(d.x1, d.y1);
       ctx.quadraticCurveTo(d.cx, d.cy, d.x2, d.y2);
-      ctx.stroke();
       ctx.strokeStyle = 'rgba(42,36,31,0.18)';
       ctx.lineWidth = d.w + 2;
-      ctx.globalCompositeOperation = 'destination-over';
       ctx.stroke();
-      ctx.globalCompositeOperation = 'source-over';
+      ctx.strokeStyle = '#D6C6A6';
+      ctx.lineWidth = d.w;
+      ctx.stroke();
       break;
     }
     case 'fence':
