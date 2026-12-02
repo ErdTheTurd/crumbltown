@@ -133,21 +133,21 @@ export function updateBot(hole, world, dt, rng) {
   hole.setInput(n.x * commit, n.y * commit);
 }
 
+const nearBuf = [];
+
 function pickTarget(hole, world, type, rng) {
-  const objs = world.objects;
   let best = null;
   let bestScore = -1e9;
   const reach = hole.radius;
 
-  const n = objs.length;
-  const samples = Math.min(90, n);
-  const start = (rng() * n) | 0;
-  for (let s = 0; s < samples; s++) {
-    const o = objs[(start + s * 7) % n];
+  const near = world.grid.queryCircle(hole.x, hole.y, 380 + hole.radius, nearBuf);
+  const n = near.length;
+  const stride = n > 160 ? Math.ceil(n / 160) : 1;
+  for (let s = (rng() * stride) | 0; s < n; s += stride) {
+    const o = near[s];
     if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
     if (o.radius > reach * 0.92) continue;
     const d2 = dist2(hole.x, hole.y, o.x, o.y);
-    if (d2 > 650 * 650) continue;
     const d = Math.sqrt(d2) || 1;
     let value = o.score / d;
     if (type === 'farmer') value *= 1.5 + o.mass * 0.025;

@@ -53,8 +53,12 @@ export const WORLD = {
   cellSize: 96,
 };
 
-/** Canvas 2.5D view — foreshortened Y, not full 3D. */
+/**
+ * One orthographic 3/4 camera pitched down from horizontal:
+ * ground Y is foreshortened by `tilt` (sin pitch) and heights rise straight
+ * up the screen by `hs` (cos pitch). Every sprite and ground layer uses these.
+ */
 export const VIEW = {
-  /** Compress world Y when projecting to screen (clear 3/4 tilt). */
-  tilt: 0.52,
+  tilt: 0.6,
+  hs: 0.8,
 };

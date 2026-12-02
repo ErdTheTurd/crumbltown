@@ -1,46 +1,42 @@
-/** Object archetypes: radius = swallow threshold; mass drives score/growth. */
+/**
+ * Object archetypes: radius = swallow threshold; mass drives score/growth.
+ * w/d = ground footprint, h = wall/body height (world units, before per-object scale).
+ */
 export const KINDS = {
-  crumb: { radius: 6, mass: 1, score: 5, label: 'crumb' },
-  cone: { radius: 10, mass: 2, score: 12, label: 'cone' },
-  hydrant: { radius: 12, mass: 3, score: 18, label: 'hydrant' },
-  person: { radius: 11, mass: 3, score: 20, label: 'person' },
-  bike: { radius: 16, mass: 5, score: 35, label: 'bike' },
-  bench: { radius: 18, mass: 6, score: 40, label: 'bench' },
-  kiosk: { radius: 26, mass: 12, score: 80, label: 'kiosk' },
-  tree: { radius: 28, mass: 14, score: 90, label: 'tree' },
-  car: { radius: 34, mass: 22, score: 140, label: 'car' },
-  van: { radius: 42, mass: 32, score: 200, label: 'van' },
-  house: { radius: 58, mass: 55, score: 380, label: 'house' },
-  shop: { radius: 72, mass: 80, score: 520, label: 'shop' },
-  building: { radius: 95, mass: 130, score: 900, label: 'building' },
+  crumb: { radius: 6, mass: 1, score: 5, w: 8, d: 6, h: 3 },
+  cone: { radius: 8, mass: 2, score: 10, w: 8, d: 8, h: 14 },
+  lamp: { radius: 9, mass: 2, score: 12, w: 6, d: 6, h: 36 },
+  hydrant: { radius: 10, mass: 3, score: 16, w: 8, d: 8, h: 14 },
+  person: { radius: 10, mass: 3, score: 20, w: 9, d: 6, h: 22 },
+  planter: { radius: 12, mass: 4, score: 24, w: 16, d: 10, h: 8 },
+  bike: { radius: 15, mass: 5, score: 32, w: 26, d: 8, h: 14 },
+  bench: { radius: 17, mass: 6, score: 40, w: 30, d: 10, h: 12 },
+  kiosk: { radius: 26, mass: 12, score: 80, w: 40, d: 28, h: 28 },
+  tree: { radius: 26, mass: 14, score: 90, w: 30, d: 20, h: 40 },
+  car: { radius: 32, mass: 22, score: 140, w: 56, d: 26, h: 18 },
+  van: { radius: 40, mass: 32, score: 200, w: 68, d: 30, h: 24 },
+  house: { radius: 58, mass: 55, score: 380, w: 92, d: 66, h: 30 },
+  shop: { radius: 72, mass: 80, score: 520, w: 112, d: 80, h: 40 },
+  building: { radius: 95, mass: 130, score: 900, w: 140, d: 110, h: 76 },
 };
 
 export const KIND_LIST = Object.keys(KINDS);
 
-/** Spawn weights early → late density biases handled in World. */
-export const SPAWN_WEIGHTS = [
-  ['crumb', 18],
-  ['cone', 14],
-  ['hydrant', 8],
-  ['person', 16],
-  ['bike', 10],
-  ['bench', 8],
-  ['kiosk', 6],
-  ['tree', 10],
-  ['car', 8],
-  ['van', 4],
-  ['house', 5],
-  ['shop', 3],
-  ['building', 2],
-];
-
-export function pickKind(rng) {
-  let total = 0;
-  for (let i = 0; i < SPAWN_WEIGHTS.length; i++) total += SPAWN_WEIGHTS[i][1];
-  let r = rng() * total;
-  for (let i = 0; i < SPAWN_WEIGHTS.length; i++) {
-    r -= SPAWN_WEIGHTS[i][1];
-    if (r <= 0) return SPAWN_WEIGHTS[i][0];
-  }
-  return 'crumb';
-}
+/** Variant counts per kind (sprite silhouettes, not recolors only). */
+export const VARIANTS = {
+  crumb: 3,
+  cone: 2,
+  lamp: 2,
+  hydrant: 2,
+  person: 10,
+  planter: 3,
+  bike: 3,
+  bench: 2,
+  kiosk: 5,
+  tree: 6,
+  car: 6,
+  van: 3,
+  house: 6,
+  shop: 6,
+  building: 4,
+};
