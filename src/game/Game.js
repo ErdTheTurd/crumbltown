@@ -4,7 +4,9 @@ import { Input } from './input/Input.js';
 import { Sfx } from './audio/Sfx.js';
 import { loadNickname, saveNickname, preferReducedMotion } from './util.js';
 import { Profile } from './meta/profile.js';
-import { roundReward } from './meta/rewards.js';
+import { roundReward, claimDailyWin } from './meta/rewards.js';
+import { POWERUPS } from './entities/powerups.js';
+import { powerIconSvg } from './ui/powerIcons.js';
 import { CoinReport } from './ui/CoinReport.js';
 import { Shop } from './ui/Shop.js';
 
@@ -18,9 +20,14 @@ export class Game {
     this.input = new Input(this.canvas);
     this.profile = new Profile();
     this.swallows = 0;
-    this.world.onGulp = (h) => {
-      if (h.isPlayer) this.swallows++;
+    this.world.onGulp = (h, kind) => {
+      if (h.isPlayer && kind === 'hole') this.swallows++;
     };
+    this.world.onPickup = (type) => {
+      if (type === 'gold') this.sfx.coin();
+      else this.sfx.ui();
+    };
+    this._powerHtml = '';
     this.state = 'title'; // title | playing | results | shop
     this.raf = 0;
     this.last = 0;
@@ -35,6 +42,7 @@ export class Game {
       score: document.getElementById('score'),
       board: document.getElementById('leaderboard'),
       callout: document.getElementById('finish-callout'),
+      powerups: document.getElementById('powerups'),
       nick: document.getElementById('nickname'),
       play: document.getElementById('btn-play'),
       again: document.getElementById('btn-again'),
@@ -167,6 +175,8 @@ export class Game {
       this.el.callout.textContent = '';
     }
     this._calloutHtml = '';
+    this._powerHtml = '';
+    if (this.el.powerups) this.el.powerups.innerHTML = '';
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -190,8 +200,11 @@ export class Game {
         ? 'You gulped the town — first place!'
         : `You finished ${ordinal} this round.`;
 
-    const score = this.world.player ? this.world.player.score : 0;
-    const reward = roundReward({ score, place, swallows: this.swallows });
+    const player = this.world.player;
+    const score = player ? player.score : 0;
+    const gold = player ? player.goldCoins : 0;
+    const dailyWin = place === 1 && claimDailyWin(this.profile.storage);
+    const reward = roundReward({ score, place, swallows: this.swallows, gold, dailyWin });
     const before = this.profile.coins;
     this.profile.earn(reward.total);
     this.coinReport.show(reward, before, this.profile.coins);
@@ -262,6 +275,42 @@ export class Game {
     this.raf = requestAnimationFrame(this._loop);
   }
 
+  _updatePowerups() {
+    const el = this.el.powerups;
+    if (!el) return;
+    const w = this.world;
+    const p = w.player;
+    const t = w.time;
+    const chips = [];
+    if (p && p.alive && w.running) {
+      const timed = [
+        ['magnet', p._magnetUntil],
+        ['speed', p._speedUntil],
+        ['grow', p._growUntil],
+        ['shield', p._shieldUntil],
+      ];
+      for (const [type, until] of timed) {
+        if (until <= t) continue;
+        const left = until - t;
+        const dur = POWERUPS[type].dur;
+        const pct = Math.max(0, Math.min(100, (left / dur) * 100));
+        chips.push(
+          `<div class="power-chip power-${type}">${powerIconSvg(type)}<span class="power-name">${POWERUPS[type].label}</span><span class="power-time">${left.toFixed(1)}s</span><span class="power-bar" aria-hidden="true"><span style="width:${pct.toFixed(1)}%"></span></span></div>`
+        );
+      }
+      if (p.goldCoins > 0) {
+        chips.push(
+          `<div class="power-chip power-gold">${powerIconSvg('gold')}<span class="power-name">Gold</span><span class="power-count">×${p.goldCoins}</span></div>`
+        );
+      }
+    }
+    const html = chips.join('');
+    if (html !== this._powerHtml) {
+      this._powerHtml = html;
+      el.innerHTML = html;
+    }
+  }
+
   _updateHud() {
     const t = Math.ceil(this.world.timeLeft);
     const m = (t / 60) | 0;
@@ -287,6 +336,8 @@ export class Game {
       this.el.board.innerHTML = html;
     }
 
+    this._updatePowerups();
+
     if (this.el.callout) {
       if (this.world.timeLeft <= 10 && this.world.running) {
         const leader = ranked[0];
@@ -309,6 +360,7 @@ export class Game {
     }
   }
 }
+
 
 function ordinal(n) {
   if (n === 1) return '1st';
