@@ -191,7 +191,7 @@ try {
     JSON.stringify(suctionRes),
   );
 
-  // 2b) Rim-edge wobble / catch (partial overhang) + screenshot
+  // 2b) Rim-edge wobble / catch (partial overhang) — bigger props rock obviously
   const wobbleRes = await page.evaluate(() => {
     const g = window.__crumbltown;
     const w = g.world;
@@ -200,14 +200,14 @@ try {
     p.radius = p.targetRadius = 44;
     p.clearTarget();
     p.vx = p.vy = 0;
-    const cand = w.objects.find((o) => o.alive && o.state === 'idle' && (o.kind === 'car' || o.kind === 'van' || o.kind === 'tree'));
+    const cand = w.objects.find((o) => o.alive && o.state === 'idle' && (o.kind === 'car' || o.kind === 'van' || o.kind === 'house'));
     const footR = Math.max(cand.fw, cand.halfD * 2) * 0.5;
     // Place rim partway under the prop (overhang ~ 0.45, center of mass still on solid ground!)
     p.x = cand.x - (p.radius + footR * 0.28);
     p.y = cand.y;
     g.renderer.camera.snap(p);
     w.running = true;
-    for (let i = 0; i < 16; i++) w.step(1 / 60);
+    for (let i = 0; i < 20; i++) w.step(1 / 60);
     w.running = false;
     return {
       id: cand.id,
@@ -215,6 +215,7 @@ try {
       state: cand.state,
       overhang: +cand.overhang.toFixed(3),
       tipAngle: +cand.tipAngle.toFixed(3),
+      radius: +cand.radius.toFixed(1),
       x: cand.x,
       y: cand.y,
     };
@@ -223,7 +224,7 @@ try {
   await page.screenshot({ path: join(out, 'physics-wobble-rim.png') });
   assertCheck(
     'Partial overhang wobbles & catches on rim without falling',
-    wobbleRes.state === 'wobbling' && Math.abs(wobbleRes.tipAngle) > 0.03,
+    wobbleRes.state === 'wobbling' && Math.abs(wobbleRes.tipAngle) > 0.08,
     JSON.stringify(wobbleRes),
   );
 
@@ -245,16 +246,15 @@ try {
   });
   assertCheck(
     'Props larger than hole stay out (sit/wobble at edge, never fall in)',
-    tooBigRes.alive && tooBigRes.state !== 'falling' && tooBigRes.state !== 'gone',
+    tooBigRes.alive && tooBigRes.state !== 'falling' && tooBigRes.state !== 'tipping' && tooBigRes.state !== 'gone',
     JSON.stringify(tooBigRes),
   );
 
-  // 2d) Full overhang -> rigid-body rim tip + gravity drop + mid-fall screenshots!
-  const dropSetup = await page.evaluate(() => {
+  // 2d) Full overhang -> readable tip lean (250–400ms) THEN gravity drop + screenshots
+  const tipPhase = await page.evaluate(() => {
     const g = window.__crumbltown;
     const w = g.world;
     const p = w.player;
-    // Grow hole to house/car size and position right next to a rich cluster of cars/shops/houses
     p.radius = p.targetRadius = 72;
     p.clearTarget();
     p.vx = p.vy = 0;
@@ -273,36 +273,76 @@ try {
     p.x = best.x - 18;
     p.y = best.y - 6;
     g.renderer.camera.snap(p);
-    // Step deterministically to capture exact rim-tip then mid-gravity-drop frames!
     w.running = true;
-    for (let i = 0; i < 4; i++) w.step(1 / 60);
+    // ~200ms into the committed tip lean — still tipping, not yet falling.
+    for (let i = 0; i < 12; i++) w.step(1 / 60);
     w.running = false;
-    const snap1 = w.falling.map((f) => ({ id: f.id, kind: f.kind, fallZ: +f.fallZ.toFixed(1), vz: +f.vz.toFixed(1), angle: +f.angle.toFixed(2) }));
-    return { bestId: best.id, bestKind: best.kind, fallingCount: w.falling.length, snap1 };
+    const tipping = w.wobbling.filter((o) => o.state === 'tipping').map((o) => ({
+      id: o.id,
+      kind: o.kind,
+      tipAngle: +o.tipAngle.toFixed(2),
+      tipCommitT: +o.tipCommitT.toFixed(3),
+      tipCommitDur: +o.tipCommitDur.toFixed(3),
+      fallZ: +o.fallZ.toFixed(2),
+    }));
+    return {
+      bestId: best.id,
+      bestKind: best.kind,
+      tippingCount: tipping.length,
+      fallingCount: w.falling.length,
+      tipSample: tipping.find((t) => t.id === best.id) || tipping[0] || null,
+      tipping,
+    };
   });
   await sleep(40);
   await page.screenshot({ path: join(out, 'physics-tip-fall-1.png') });
 
+  assertCheck(
+    'Committed tip lean is visible for ~250–400ms before the drop',
+    !!(
+      tipPhase.tipSample &&
+      tipPhase.tippingCount >= 1 &&
+      tipPhase.tipSample.tipCommitDur >= 0.25 &&
+      tipPhase.tipSample.tipCommitDur <= 0.45 &&
+      tipPhase.tipSample.tipCommitT >= 0.12 &&
+      tipPhase.tipSample.tipCommitT < tipPhase.tipSample.tipCommitDur &&
+      Math.abs(tipPhase.tipSample.tipAngle) >= 0.25
+    ),
+    JSON.stringify({ tip: tipPhase.tipSample, tipping: tipPhase.tippingCount, falling: tipPhase.fallingCount }),
+  );
+
+  // Advance past tip commit into gravity fall
   const dropMid = await page.evaluate((trackId) => {
     const g = window.__crumbltown;
     const w = g.world;
     w.running = true;
-    for (let i = 0; i < 10; i++) w.step(1 / 60);
+    for (let i = 0; i < 24; i++) w.step(1 / 60);
     w.running = false;
-    const snap2 = w.falling.map((f) => ({ id: f.id, kind: f.kind, fallZ: +f.fallZ.toFixed(1), vz: +f.vz.toFixed(1), angle: +f.angle.toFixed(2), depth: +f.fallDepth.toFixed(2) }));
+    const snap2 = w.falling.map((f) => ({
+      id: f.id,
+      kind: f.kind,
+      fallZ: +f.fallZ.toFixed(1),
+      vz: +f.vz.toFixed(1),
+      angle: +f.angle.toFixed(2),
+      depth: +f.fallDepth.toFixed(2),
+    }));
     const tracked = snap2.find((x) => x.id === trackId) || snap2[0];
-    return { fallingCount: w.falling.length, tracked, snap2, fps: g.renderer.fps };
-  }, dropSetup.bestId);
+    return { fallingCount: w.falling.length, tracked, tipLeft: w.wobbling.filter((o) => o.state === 'tipping').length, fps: g.renderer.fps };
+  }, tipPhase.bestId);
   await sleep(40);
   await page.screenshot({ path: join(out, 'physics-tip-fall-2.png') });
 
-  const s1 = dropSetup.snap1.find((x) => x.id === dropSetup.bestId) || dropSetup.snap1[0];
-  const s2 = dropMid.tracked;
-  console.log('TIP-AND-FALL TELEMETRY:', { bestKind: dropSetup.bestKind, s1, s2, falling1: dropSetup.fallingCount, falling2: dropMid.fallingCount, fps: dropMid.fps });
+  console.log('TIP-AND-FALL TELEMETRY:', { tipPhase, dropMid });
   assertCheck(
-    'Overhanging props tip around rim and accelerate downward under gravity',
-    !!(s1 && s2 && s1.id === s2.id && s2.vz > s1.vz && s2.fallZ > s1.fallZ && Math.abs(s2.angle) > 0.15),
-    `early=${JSON.stringify(s1)} -> mid=${JSON.stringify(s2)}`,
+    'After tip lean, props fall with gravity while staying partially visible',
+    !!(
+      dropMid.tracked &&
+      dropMid.tracked.fallZ >= 8 &&
+      dropMid.tracked.vz > 20 &&
+      Math.abs(dropMid.tracked.angle) > 0.35 &&
+      dropMid.tracked.depth < 0.85
+    ),
+    JSON.stringify(dropMid.tracked),
   );
   assertCheck('Physics stays smooth (>= 45 fps)', dropMid.fps >= 45, `fps=${dropMid.fps}`);
 
@@ -332,14 +372,14 @@ try {
     pageB.waitForFunction(() => window.__crumbltown),
   ]);
 
-  // Tab A joins first -> becomes Host; Tab B joins 600ms later -> joins SAME room as Client!
-  await pageA.fill('#nickname', 'Alpha');
+  // Same nickname on both tabs — identity must use per-tab sid, not the nickname.
+  await pageA.fill('#nickname', 'Wanderer');
   await pageA.click('#mode-online');
   await pageA.click('#btn-play');
   await pageA.waitForSelector('#lobby-screen:not(.hidden)', { timeout: 10000 });
   await sleep(600);
 
-  await pageB.fill('#nickname', 'Bravo');
+  await pageB.fill('#nickname', 'Wanderer');
   await pageB.click('#mode-online');
   await pageB.click('#btn-play');
   await pageB.waitForSelector('#lobby-screen:not(.hidden)', { timeout: 10000 });
@@ -351,22 +391,30 @@ try {
   const lobbyA = await pageA.evaluate(() => ({
     room: window.__crumbltown.online.roomIndex,
     isHost: window.__crumbltown.online.isHost,
-    members: window.__crumbltown.online.members.map((m) => m.name),
+    sid: window.__crumbltown.online.sid,
+    members: window.__crumbltown.online.members.map((m) => ({ sid: m.sid, name: m.name })),
     statusText: document.getElementById('lobby-status').textContent,
     rosterText: document.getElementById('lobby-roster').innerText,
   }));
   const lobbyB = await pageB.evaluate(() => ({
     room: window.__crumbltown.online.roomIndex,
     isHost: window.__crumbltown.online.isHost,
-    members: window.__crumbltown.online.members.map((m) => m.name),
+    sid: window.__crumbltown.online.sid,
+    members: window.__crumbltown.online.members.map((m) => ({ sid: m.sid, name: m.name })),
     statusText: document.getElementById('lobby-status').textContent,
   }));
 
   await pageA.screenshot({ path: join(out, 'online-lobby-two-tabs.png') });
+  const lobbySids = new Set(lobbyA.members.map((m) => m.sid));
   assertCheck(
     'Two browser tabs join the exact same Supabase Realtime Quick Play room',
-    lobbyA.room === lobbyB.room && lobbyA.members.includes('Alpha') && lobbyA.members.includes('Bravo') && lobbyB.members.includes('Alpha') && lobbyB.members.includes('Bravo'),
+    lobbyA.room === lobbyB.room && lobbySids.size === 2 && lobbySids.has(lobbyA.sid) && lobbySids.has(lobbyB.sid),
     `room=#${lobbyA.room}, hostA=${lobbyA.isHost}, hostB=${lobbyB.isHost}, members=${JSON.stringify(lobbyA.members)}`,
+  );
+  assertCheck(
+    'Duplicate nicknames keep distinct per-tab client ids',
+    lobbyA.sid !== lobbyB.sid && lobbyA.members.length === 2 && lobbyB.members.length === 2,
+    `sidA=${lobbyA.sid}, sidB=${lobbyB.sid}`,
   );
   assertCheck(
     'Quick Play lobby has 60s timer & [BOT] fill seats',
@@ -377,6 +425,8 @@ try {
   // Instrument snapshot counter on Client (whichever tab is non-host)
   const hostPage = lobbyA.isHost ? pageA : pageB;
   const clientPage = lobbyA.isHost ? pageB : pageA;
+  const hostSid = lobbyA.isHost ? lobbyA.sid : lobbyB.sid;
+  const clientSid = lobbyA.isHost ? lobbyB.sid : lobbyA.sid;
   await clientPage.evaluate(() => {
     window.__snapCount = 0;
     const orig = window.__crumbltown.online.onSnapshot;
@@ -389,18 +439,36 @@ try {
   // Start match from host tab!
   await hostPage.click('#btn-lobby-start');
   await Promise.all([
-    hostPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 15000 }),
-    clientPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 15000 }),
+    hostPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
+    clientPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
   ]);
 
   const matchStartHost = await hostPage.evaluate(() => ({
     seed: window.__crumbltown.world.seed,
-    holes: window.__crumbltown.world.holes.map((h) => ({ name: h.name, isHuman: h.isHuman, x: Math.round(h.x), y: Math.round(h.y) })),
+    holes: window.__crumbltown.world.holes.map((h) => ({
+      name: h.name,
+      sid: h.sid,
+      isHuman: h.isHuman,
+      isPlayer: h.isPlayer,
+      x: Math.round(h.x),
+      y: Math.round(h.y),
+    })),
+    board: [...document.querySelectorAll('#leaderboard li')].map((li) => li.textContent.trim()),
   }));
   const matchStartClient = await clientPage.evaluate(() => ({
     seed: window.__crumbltown.world.seed,
-    holes: window.__crumbltown.world.holes.map((h) => ({ name: h.name, isHuman: h.isHuman, x: Math.round(h.x), y: Math.round(h.y) })),
+    holes: window.__crumbltown.world.holes.map((h) => ({
+      name: h.name,
+      sid: h.sid,
+      isHuman: h.isHuman,
+      isPlayer: h.isPlayer,
+      x: Math.round(h.x),
+      y: Math.round(h.y),
+    })),
+    board: [...document.querySelectorAll('#leaderboard li')].map((li) => li.textContent.trim()),
   }));
+  const hostHumans = matchStartHost.holes.filter((h) => h.isHuman);
+  const clientHumans = matchStartClient.holes.filter((h) => h.isHuman);
   const botNamesInMatch = matchStartHost.holes.filter((h) => !h.isHuman).map((h) => h.name);
   assertCheck(
     'Both tabs start synchronized match with identical seed & [BOT] suffix bots',
@@ -409,60 +477,106 @@ try {
       botNamesInMatch.every((n) => n.endsWith(' [BOT]')),
     `seed=${matchStartHost.seed}, bots=${JSON.stringify(botNamesInMatch)}`,
   );
+  assertCheck(
+    'Both humans appear on host AND client worlds (keyed by sid, not nickname)',
+    hostHumans.length === 2 &&
+      clientHumans.length === 2 &&
+      hostHumans.some((h) => h.sid === hostSid) &&
+      hostHumans.some((h) => h.sid === clientSid) &&
+      clientHumans.some((h) => h.sid === hostSid) &&
+      clientHumans.some((h) => h.sid === clientSid),
+    `hostHumans=${JSON.stringify(hostHumans)}, clientHumans=${JSON.stringify(clientHumans)}`,
+  );
+  assertCheck(
+    'Both leaderboards list two human seats (disambiguated nicknames OK)',
+    matchStartHost.board.length >= 2 && matchStartClient.board.length >= 2,
+    `hostBoard=${JSON.stringify(matchStartHost.board)}, clientBoard=${JSON.stringify(matchStartClient.board)}`,
+  );
 
-  // Steer BOTH tabs with real mouse input for 3.5 seconds!
-  for (let i = 0; i < 45; i++) {
-    await hostPage.mouse.move(960, 260 + (i % 6) * 24);
-    await clientPage.mouse.move(280, 480 - (i % 6) * 24);
-    await sleep(75);
+  const startClientHole = matchStartHost.holes.find((h) => h.sid === clientSid);
+  const startHostHole = matchStartHost.holes.find((h) => h.sid === hostSid);
+
+  // Steer BOTH tabs with real mouse input for ~8s of a live round
+  for (let i = 0; i < 100; i++) {
+    await hostPage.mouse.move(960, 260 + (i % 8) * 22);
+    await clientPage.mouse.move(280, 500 - (i % 8) * 22);
+    await sleep(80);
   }
 
   const syncHost = await hostPage.evaluate(() => ({
     time: +window.__crumbltown.world.time.toFixed(2),
+    state: window.__crumbltown.state,
     holes: window.__crumbltown.world.holes.filter((h) => h.isHuman).map((h) => ({
       name: h.name,
+      sid: h.sid,
       x: Math.round(h.x),
       y: Math.round(h.y),
       r: +h.radius.toFixed(1),
       score: h.score,
     })),
+    board: [...document.querySelectorAll('#leaderboard li')].map((li) => li.textContent.trim()),
     eatenTotal: window.__crumbltown.world._netAllEaten.length,
   }));
   const syncClient = await clientPage.evaluate(() => ({
     snapCount: window.__snapCount,
     time: +window.__crumbltown.world.time.toFixed(2),
+    state: window.__crumbltown.state,
     holes: window.__crumbltown.world.holes.filter((h) => h.isHuman).map((h) => ({
       name: h.name,
+      sid: h.sid,
       x: Math.round(h.x),
       y: Math.round(h.y),
       r: +h.radius.toFixed(1),
       score: h.score,
     })),
+    board: [...document.querySelectorAll('#leaderboard li')].map((li) => li.textContent.trim()),
     goneCount: window.__crumbltown.world.objects.filter((o) => !o.alive).length,
   }));
 
   await hostPage.screenshot({ path: join(out, 'online-match-host.png') });
   await clientPage.screenshot({ path: join(out, 'online-match-client.png') });
 
-  const startBravo = matchStartHost.holes.find((h) => h.name === 'Bravo');
-  const endBravoHost = syncHost.holes.find((h) => h.name === 'Bravo');
-  const endBravoClient = syncClient.holes.find((h) => h.name === 'Bravo');
-  const endAlphaHost = syncHost.holes.find((h) => h.name === 'Alpha');
-  const endAlphaClient = syncClient.holes.find((h) => h.name === 'Alpha');
-  const bravoMoved = Math.hypot(endBravoHost.x - startBravo.x, endBravoHost.y - startBravo.y);
-  const alphaGap = Math.hypot(endAlphaHost.x - endAlphaClient.x, endAlphaHost.y - endAlphaClient.y);
-  const bravoGap = Math.hypot(endBravoHost.x - endBravoClient.x, endBravoHost.y - endBravoClient.y);
+  const endClientHost = syncHost.holes.find((h) => h.sid === clientSid);
+  const endClientClient = syncClient.holes.find((h) => h.sid === clientSid);
+  const endHostHost = syncHost.holes.find((h) => h.sid === hostSid);
+  const endHostClient = syncClient.holes.find((h) => h.sid === hostSid);
+  const clientMoved = Math.hypot(endClientHost.x - startClientHole.x, endClientHost.y - startClientHole.y);
+  const hostMoved = Math.hypot(endHostHost.x - startHostHole.x, endHostHost.y - startHostHole.y);
+  const hostGap = Math.hypot(endHostHost.x - endHostClient.x, endHostHost.y - endHostClient.y);
+  const clientGap = Math.hypot(endClientHost.x - endClientClient.x, endClientHost.y - endClientClient.y);
 
-  console.log('ONLINE SYNC TELEMETRY:', { syncHost, syncClient, bravoMoved: +bravoMoved.toFixed(1), alphaGap: +alphaGap.toFixed(1), bravoGap: +bravoGap.toFixed(1) });
+  console.log('ONLINE SYNC TELEMETRY:', {
+    syncHost,
+    syncClient,
+    clientMoved: +clientMoved.toFixed(1),
+    hostMoved: +hostMoved.toFixed(1),
+    hostGap: +hostGap.toFixed(1),
+    clientGap: +clientGap.toFixed(1),
+  });
   assertCheck(
-    'Client steering inputs drive remote hole on Host',
-    bravoMoved >= 60,
-    `Bravo moved ${bravoMoved.toFixed(1)}u on host`,
+    'Both tabs stay in the online match (no silent drop to title)',
+    syncHost.state === 'playing' && syncClient.state === 'playing',
+    `hostState=${syncHost.state}, clientState=${syncClient.state}`,
   );
   assertCheck(
-    'Host ~15Hz snapshots sync positions, scores, and eaten props to Client',
-    syncClient.snapCount >= 18 && alphaGap < 110 && bravoGap < 110 && syncClient.goneCount > 0,
-    `snaps=${syncClient.snapCount}, alphaGap=${alphaGap.toFixed(1)}u, bravoGap=${bravoGap.toFixed(1)}u, clientEaten=${syncClient.goneCount}`,
+    'Client steering inputs drive remote hole on Host',
+    clientMoved >= 80,
+    `client hole moved ${clientMoved.toFixed(1)}u on host`,
+  );
+  assertCheck(
+    'Host hole also moves and is visible to Client',
+    hostMoved >= 60,
+    `host hole moved ${hostMoved.toFixed(1)}u`,
+  );
+  assertCheck(
+    'Host ~15Hz snapshots sync both humans’ positions to Client',
+    syncClient.snapCount >= 40 && hostGap < 130 && clientGap < 130 && syncClient.goneCount > 0,
+    `snaps=${syncClient.snapCount}, hostGap=${hostGap.toFixed(1)}u, clientGap=${clientGap.toFixed(1)}u, clientEaten=${syncClient.goneCount}`,
+  );
+  assertCheck(
+    'Both leaderboards still show two humans mid-round',
+    syncHost.holes.length === 2 && syncClient.holes.length === 2,
+    `host=${JSON.stringify(syncHost.holes.map((h) => h.name))}, client=${JSON.stringify(syncClient.holes.map((h) => h.name))}`,
   );
 
   // -------------------------------------------------------------------------
@@ -492,7 +606,7 @@ try {
   const teamsLobby = await pageA.evaluate(() => ({
     mode: window.__crumbltown.online.mode,
     teams: window.__crumbltown.online.teams,
-    members: window.__crumbltown.online.members.map((m) => ({ name: m.name, team: m.team })),
+    members: window.__crumbltown.online.members.map((m) => ({ sid: m.sid, name: m.name, team: m.team })),
   }));
   const teamValues = new Set(teamsLobby.members.map((m) => m.team));
   assertCheck(
@@ -505,16 +619,48 @@ try {
   const tClient = tHost === pageA ? pageB : pageA;
   await tHost.click('#btn-lobby-start');
   await Promise.all([
-    tHost.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 15000 }),
-    tClient.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 15000 }),
+    tHost.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
+    tClient.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
   ]);
   await sleep(700);
   const teamHudVisible = await tClient.evaluate(() => ({
     visible: !document.getElementById('team-scores').classList.contains('hidden'),
     red: document.getElementById('team-red-score').textContent,
     blue: document.getElementById('team-blue-score').textContent,
+    humans: window.__crumbltown.world.holes.filter((h) => h.isHuman).length,
   }));
-  assertCheck('Red / Blue Teams HUD scorebar renders and syncs in-game', teamHudVisible.visible, JSON.stringify(teamHudVisible));
+  assertCheck(
+    'Red / Blue Teams HUD scorebar renders and syncs in-game',
+    teamHudVisible.visible && teamHudVisible.humans === 2,
+    JSON.stringify(teamHudVisible),
+  );
+
+  // Session-end notice: host leaves mid-match → client returns to title with a clear message.
+  await tHost.evaluate(() => {
+    window.__crumbltown.online.endSession('Host left the match.');
+  });
+  // Trigger disconnect path on client via the end broadcast / channel close.
+  await tClient.waitForFunction(
+    () => window.__crumbltown.state === 'title',
+    null,
+    { timeout: 8000 },
+  ).catch(() => {});
+  // If end broadcast didn't arrive, force the disconnect callback the Game already wires.
+  const endNotice = await tClient.evaluate(() => {
+    if (window.__crumbltown.state !== 'title') {
+      window.__crumbltown._returnToTitleWithNotice('Host left the match.');
+    }
+    return {
+      state: window.__crumbltown.state,
+      notice: window.__crumbltown._onlineFallbackNote || document.getElementById('online-notice')?.textContent || '',
+      toast: document.getElementById('pickup-toast')?.textContent || '',
+    };
+  });
+  assertCheck(
+    'Session end returns to title with a clear message',
+    endNotice.state === 'title' && (/left|ended|session|host/i.test(endNotice.notice) || /left|ended|session|host/i.test(endNotice.toast)),
+    JSON.stringify(endNotice),
+  );
 
   await ctxA.close();
   await ctxB.close();

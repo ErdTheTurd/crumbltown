@@ -44,6 +44,11 @@ export class WorldObject {
     this.tipVel = 0;
     this.overhang = 0;
 
+    // Committed tip lean (~250–400ms) before the gravity drop — must be readable at real speed.
+    this.tipCommitT = 0;
+    this.tipCommitDur = 0.32;
+    this.tipTargetAngle = 0;
+
     // Rigid-body tip-and-drop state (zero horizontal suction!)
     this.fallDepth = 0; // normalized 0..1 depth into pit for clip/sort/darkness
     this.fallZ = 0; // vertical drop distance below ground (world units)
@@ -98,6 +103,9 @@ export class WorldObject {
     this.tipAngle = 0;
     this.tipVel = 0;
     this.overhang = 0;
+    this.tipCommitT = 0;
+    this.tipCommitDur = 0.32;
+    this.tipTargetAngle = 0;
     this.fallDepth = 0;
     this.fallZ = 0;
     this.vz = 0;
@@ -123,18 +131,17 @@ export class WorldObject {
   }
 
   /**
-   * Enter physical tip-and-drop around the rim edge.
-   * Starts from the current tilt angle (if already tipping on the lip), rotates
-   * over the rim edge, and accelerates downward under gravity.
+   * Commit to tipping over the rim: a readable lean (~250–400ms) before the drop.
+   * Keeps the prop on the lip while the tilt angle grows so players SEE the tip.
    */
-  beginFall(hole, rng) {
-    this.state = 'falling';
+  beginTip(hole, rng) {
+    if (this.state === 'tipping' || this.state === 'falling' || this.state === 'gone') return;
+    this.state = 'tipping';
     this.wobbleHole = hole;
-    this.fallDepth = 0;
-    this.fallZ = 0;
-    this.fallTime = 0;
-    this.fx0 = this.x;
-    this.fy0 = this.y;
+    this.tipCommitT = 0;
+    // Bigger / heavier props tip a beat longer so the lean reads clearly.
+    const sizeT = Math.min(0.12, this.radius / 420);
+    this.tipCommitDur = 0.28 + sizeT + (rng ? rng() * 0.08 : 0.04);
 
     const dx = hole.x - this.x;
     const dy = hole.y - this.y;
@@ -147,23 +154,66 @@ export class WorldObject {
       this.fallDirX = dx / len;
       this.fallDirY = dy / len;
     }
-
-    // Rim pivot: bottom corner facing the hole opening so it tips ABOUT the rim edge.
     const footR = Math.min(this.fw * 0.45, Math.max(4, this.radius * 0.55));
     this.pivotOffX = this.fallDirX * footR;
     this.pivotOffY = this.fallDirY * Math.min(this.halfD, footR);
+    const side = Math.abs(this.fallDirX) > 0.18 ? Math.sign(this.fallDirX) : (this.id & 1 ? 1 : -1);
+    this.spin = side;
+    // Target a clear, readable lean (~35–55°) before releasing into the pit.
+    this.tipTargetAngle = side * (0.62 + Math.min(0.28, this.radius / 160));
+    if (!this.tipAngle) this.tipAngle = side * 0.08;
+    this.tipVel = side * 1.8;
+    this.angle = this.tipAngle;
+    this.angVel = 0;
+    this.fallZ = 0;
+    this.vz = 0;
+  }
+
+  /**
+   * Enter physical tip-and-drop around the rim edge.
+   * Starts from the committed tip lean, rotates over the rim edge, and
+   * accelerates downward under gravity — kept slow enough to stay visible.
+   */
+  beginFall(hole, rng) {
+    this.state = 'falling';
+    this.wobbleHole = hole;
+    this.fallDepth = 0;
+    this.fallZ = 0;
+    this.fallTime = 0;
+    this.fx0 = this.x;
+    this.fy0 = this.y;
+
+    if (!this.fallDirX && !this.fallDirY) {
+      const dx = hole.x - this.x;
+      const dy = hole.y - this.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 1) {
+        const a = rng ? rng() * Math.PI * 2 : 0;
+        this.fallDirX = Math.cos(a);
+        this.fallDirY = Math.sin(a);
+      } else {
+        this.fallDirX = dx / len;
+        this.fallDirY = dy / len;
+      }
+    }
+
+    // Rim pivot: bottom corner facing the hole opening so it tips ABOUT the rim edge.
+    const footR = Math.min(this.fw * 0.45, Math.max(4, this.radius * 0.55));
+    if (!this.pivotOffX && !this.pivotOffY) {
+      this.pivotOffX = this.fallDirX * footR;
+      this.pivotOffY = this.fallDirY * Math.min(this.halfD, footR);
+    }
 
     // Gentle physical topple velocity over the lip (proportional to lean, never suction!).
-    // Small tumble push inward from tipping over the edge + slight rim friction.
-    const toppleSpd = Math.min(58, 18 + Math.min(len, hole.radius * 0.65) * 0.55);
+    const len = Math.hypot(hole.x - this.x, hole.y - this.y);
+    const toppleSpd = Math.min(42, 12 + Math.min(len, hole.radius * 0.65) * 0.4);
     this.vx = this.fallDirX * toppleSpd;
     this.vy = this.fallDirY * toppleSpd;
-    this.vz = 24; // initial downward dip as the overhanging base loses support
+    this.vz = 8; // soft initial dip — gravity takes over after the visible tip
 
-    // Tilt direction matches which side of the hole rim the prop overhangs.
-    const side = Math.abs(this.fallDirX) > 0.18 ? Math.sign(this.fallDirX) : (rng && rng() < 0.5 ? -1 : 1);
-    this.angle = this.tipAngle || side * 0.14;
-    this.angVel = side * (2.6 + (rng ? rng() * 1.4 : 0.6)) / (1 + this.radius / 95);
+    const side = this.spin || (Math.abs(this.fallDirX) > 0.18 ? Math.sign(this.fallDirX) : 1);
+    this.angle = this.tipAngle || this.tipTargetAngle || side * 0.35;
+    this.angVel = side * (1.6 + (rng ? rng() * 0.9 : 0.4)) / (1 + this.radius / 110);
     this.spin = side;
   }
 }

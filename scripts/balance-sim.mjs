@@ -42,7 +42,7 @@ function steerCasualPlayer(hole, world, rng) {
   const near = world.grid.queryCircle(hole.x, hole.y, look, nearBuf);
   for (let i = 0; i < near.length; i++) {
     const o = near[i];
-    if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
+    if (!o.alive || o.state === 'falling' || o.state === 'tipping' || o.state === 'gone') continue;
     if (o.radius > hole.radius * 0.92) continue;
     const d = Math.sqrt(dist2(hole.x, hole.y, o.x, o.y)) || 1;
     const value = (o.score * (1 + o.mass * 0.012)) / d + rng() * 0.03;

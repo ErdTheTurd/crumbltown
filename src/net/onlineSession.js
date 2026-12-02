@@ -30,14 +30,32 @@ function getSupabase() {
 
 function makeSid() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
-    return crypto.randomUUID().slice(0, 12);
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 12);
   }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function sanitizeNick(raw) {
   const s = String(raw || '').replace(/[^\w \-.]/g, '').trim().slice(0, 14);
   return s || 'Player';
+}
+
+/** Disambiguate duplicate nicknames for display; identity always stays on sid. */
+export function disambiguateNames(members) {
+  const counts = new Map();
+  const seen = new Map();
+  for (const m of members) {
+    const base = sanitizeNick(m.name);
+    counts.set(base, (counts.get(base) || 0) + 1);
+  }
+  return members.map((m) => {
+    const base = sanitizeNick(m.name);
+    if ((counts.get(base) || 0) <= 1) return { ...m, name: base, displayName: base };
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    const displayName = n === 1 ? base : `${base}·${n}`;
+    return { ...m, name: displayName, displayName, rawName: base };
+  });
 }
 
 export class OnlineSession {
@@ -51,16 +69,20 @@ export class OnlineSession {
     this.phase = 'idle'; // 'idle' | 'joining' | 'lobby' | 'playing'
     this.hostSid = null;
     this.seed = 0;
+    this.matchId = '';
     this.startsAt = 0;
     this.teams = {}; // sid -> 0 (Red) | 1 (Blue)
     this.members = []; // [{ sid, name, joinedAt, skin, rim, trail, team }]
     this.remoteInputs = new Map(); // sid -> { tx, ty, hasTarget, dx, dy, at }
     this.lastSnap = null;
     this._lobbyTimer = null;
+    this._startRetryTimer = null;
+    this._presencePulse = null;
     this._snapAcc = 0;
     this._inputAcc = 0;
     this._lastSentInput = null;
     this._closed = false;
+    this._matchHumans = null; // locked roster from start handshake
 
     // Callbacks wired by Game
     this.onLobbyUpdate = null;
@@ -80,6 +102,7 @@ export class OnlineSession {
   async join({ nickname = 'Player', mode = 'ffa', skin = 'classic', rim = 'classic', trail = 'none', roomStart = null } = {}) {
     this.leave();
     this._closed = false;
+    // Fresh per-tab client id every join — never keyed off nickname.
     this.sid = makeSid();
     this.joinedAt = Date.now();
     this.mode = mode === 'teams' ? 'teams' : 'ffa';
@@ -173,6 +196,7 @@ export class OnlineSession {
           this._broadcastLobby();
         }
         this._startLobbyLoop();
+        this._startPresencePulse();
         resolve(true);
       };
 
@@ -193,9 +217,29 @@ export class OnlineSession {
         }
       });
 
-      ch.on('broadcast', { event: 'start' }, () => {
-        if (this.channel === ch && this.isHost && this.phase === 'lobby') {
+      // Dedicated start handshake carries the locked human roster + seed.
+      ch.on('broadcast', { event: 'start' }, ({ payload }) => {
+        if (this.channel !== ch || !payload) return;
+        if (this.isHost && payload.needResync && this.phase === 'playing' && this._matchHumans) {
+          // Client missed the first pulses — resend the locked roster.
+          this._sendStart({
+            from: this.sid,
+            matchId: this.matchId,
+            seed: this.seed,
+            mode: this.mode,
+            hostSid: this.hostSid,
+            teams: { ...this.teams },
+            humans: this._matchHumans,
+          });
+          return;
+        }
+        if (this.isHost && this.phase === 'lobby' && payload.from && payload.from !== this.sid) {
+          // Non-host requested an early start.
           this._beginMatchAsHost();
+          return;
+        }
+        if (!this.isHost && this.phase === 'lobby') {
+          this._applyStartPayload(payload);
         }
       });
 
@@ -216,6 +260,12 @@ export class OnlineSession {
         if (this.channel === ch && !this.isHost && payload) {
           this.lastSnap = payload;
           this.onSnapshot?.(payload);
+        }
+      });
+
+      ch.on('broadcast', { event: 'end' }, ({ payload }) => {
+        if (this.channel === ch && payload && payload.reason) {
+          this.onDisconnect?.(payload.reason);
         }
       });
 
@@ -240,6 +290,17 @@ export class OnlineSession {
         }
       });
     });
+  }
+
+  _startPresencePulse() {
+    clearInterval(this._presencePulse);
+    // Keep presence alive during long world builds so peers don't vanish mid-handshake.
+    this._presencePulse = setInterval(() => {
+      if (this._closed || !this.channel || !this.profile) return;
+      try {
+        this.channel.track({ ...this.profile, pulse: Date.now() });
+      } catch {}
+    }, 8000);
   }
 
   _readPresence(ch) {
@@ -343,6 +404,7 @@ export class OnlineSession {
         seed: this.seed,
         mode: this.mode,
         teams: this.teams,
+        matchId: this.matchId || '',
       },
     });
   }
@@ -362,15 +424,13 @@ export class OnlineSession {
     if (p.startsAt) this.startsAt = p.startsAt;
     if (p.mode) this.mode = p.mode;
     if (p.teams) this.teams = { ...p.teams };
+    if (p.matchId) this.matchId = p.matchId;
     for (const m of this.members) {
       m.team = this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1;
     }
 
-    if (p.phase === 'playing' && this.phase === 'lobby') {
-      this.phase = 'playing';
-      clearInterval(this._lobbyTimer);
-      this.onMatchStart?.(this._matchConfig());
-    } else if (this.phase === 'lobby') {
+    // Lobby phase pulse only — match start goes through the dedicated `start` event.
+    if (this.phase === 'lobby') {
       this.onLobbyUpdate?.(this._lobbyState());
     }
   }
@@ -389,22 +449,105 @@ export class OnlineSession {
   }
 
   _beginMatchAsHost() {
-    if (this.phase !== 'lobby') return;
+    if (this.phase !== 'lobby' || !this.isHost) return;
+    // Re-read presence right before locking the roster so late joiners aren't dropped.
+    this._syncPresence();
+    if (!this.members.some((m) => m.sid === this.sid) && this.profile) {
+      this.members.push({ ...this.profile });
+      this.members.sort((a, b) => (a.joinedAt - b.joinedAt) || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0));
+    }
     this._assignTeams();
     for (const m of this.members) {
       m.team = this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1;
     }
+    if (!this.seed) this.seed = Math.floor(Math.random() * 1e9) + 1;
+    this.matchId = `${this.seed.toString(36)}-${this.sid.slice(0, 4)}`;
     this.phase = 'playing';
     this.startsAt = Date.now();
     clearInterval(this._lobbyTimer);
+
+    const humans = disambiguateNames(this.members).map((m) => ({
+      sid: m.sid,
+      name: m.displayName || m.name,
+      joinedAt: m.joinedAt,
+      skin: m.skin || 'classic',
+      rim: m.rim || 'classic',
+      trail: m.trail || 'none',
+      team: this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1,
+    }));
+    this._matchHumans = humans;
+
+    const payload = {
+      from: this.sid,
+      matchId: this.matchId,
+      seed: this.seed,
+      mode: this.mode,
+      hostSid: this.hostSid,
+      teams: { ...this.teams },
+      humans,
+    };
+
+    this._sendStart(payload);
+    // Retransmit so late/lossy clients still catch the handshake.
+    let pulses = 0;
+    clearInterval(this._startRetryTimer);
+    this._startRetryTimer = setInterval(() => {
+      if (this._closed || this.phase !== 'playing') {
+        clearInterval(this._startRetryTimer);
+        return;
+      }
+      this._sendStart(payload);
+      if (++pulses >= 6) clearInterval(this._startRetryTimer);
+    }, 180);
+
     this._broadcastLobby();
-    // Send a second pulse 120ms later so no client misses start on an ack:false channel.
-    setTimeout(() => { if (!this._closed && this.phase === 'playing') this._broadcastLobby(); }, 120);
+    this.onMatchStart?.(this._matchConfig());
+  }
+
+  _sendStart(payload) {
+    if (!this.channel || this._closed) return;
+    this.channel.send({
+      type: 'broadcast',
+      event: 'start',
+      payload,
+    });
+  }
+
+  _applyStartPayload(payload) {
+    if (!payload || this.phase !== 'lobby') return;
+    if (!payload.seed || !Array.isArray(payload.humans) || !payload.humans.length) return;
+    // Reject starts that don't include us — host roster was stale.
+    if (!payload.humans.some((h) => h.sid === this.sid)) {
+      // Ask host to retry once presence catches up; stay in lobby.
+      this.channel?.send({
+        type: 'broadcast',
+        event: 'start',
+        payload: { from: this.sid, needResync: true },
+      });
+      return;
+    }
+    this.seed = payload.seed;
+    this.matchId = payload.matchId || '';
+    this.mode = payload.mode === 'teams' ? 'teams' : 'ffa';
+    this.hostSid = payload.hostSid || this.hostSid;
+    if (payload.teams) this.teams = { ...payload.teams };
+    this._matchHumans = payload.humans.map((h) => ({
+      sid: h.sid,
+      name: h.name,
+      joinedAt: h.joinedAt || 0,
+      skin: h.skin || 'classic',
+      rim: h.rim || 'classic',
+      trail: h.trail || 'none',
+      team: this.mode === 'teams' ? (h.team === 1 ? 1 : 0) : -1,
+    }));
+    this.phase = 'playing';
+    clearInterval(this._lobbyTimer);
     this.onMatchStart?.(this._matchConfig());
   }
 
   _lobbyState() {
     const secsLeft = this.startsAt ? Math.max(0, Math.ceil((this.startsAt - Date.now()) / 1000)) : Math.ceil(LOBBY_MS / 1000);
+    const named = disambiguateNames(this.members);
     return {
       roomIndex: this.roomIndex,
       roomName: this.roomName,
@@ -414,21 +557,34 @@ export class OnlineSession {
       sid: this.sid,
       secsLeft,
       capacity: ROOM_CAPACITY,
-      members: this.members.map((m) => ({ ...m })),
+      members: named.map((m) => ({
+        ...m,
+        name: m.displayName || m.name,
+        team: this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1,
+      })),
     };
   }
 
   _matchConfig() {
+    const humans = this._matchHumans
+      ? this._matchHumans.map((m) => ({ ...m }))
+      : disambiguateNames(this.members).map((m) => ({
+          sid: m.sid,
+          name: m.displayName || m.name,
+          joinedAt: m.joinedAt,
+          skin: m.skin || 'classic',
+          rim: m.rim || 'classic',
+          trail: m.trail || 'none',
+          team: this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1,
+        }));
     return {
       seed: this.seed || 1,
       mode: this.mode,
       isHost: this.isHost,
       localSid: this.sid,
+      matchId: this.matchId,
       roomIndex: this.roomIndex,
-      humans: this.members.map((m) => ({
-        ...m,
-        team: this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1,
-      })),
+      humans,
     };
   }
 
@@ -473,6 +629,7 @@ export class OnlineSession {
         t: Math.round(world.time * 100) / 100,
         left: Math.round(world.timeLeft * 100) / 100,
         run: world.running ? 1 : 0,
+        matchId: this.matchId,
         holes,
         falls,
         pickups,
@@ -507,10 +664,28 @@ export class OnlineSession {
     });
   }
 
+  /** Tell peers why this session is ending, then leave. */
+  endSession(reason) {
+    if (this.channel && !this._closed && this.isHost) {
+      try {
+        this.channel.send({
+          type: 'broadcast',
+          event: 'end',
+          payload: { reason: reason || 'Host ended the session.' },
+        });
+      } catch {}
+    }
+    this.leave();
+  }
+
   leave() {
     this._closed = true;
     clearInterval(this._lobbyTimer);
+    clearInterval(this._startRetryTimer);
+    clearInterval(this._presencePulse);
     this._lobbyTimer = null;
+    this._startRetryTimer = null;
+    this._presencePulse = null;
     if (this.channel) {
       try {
         const sb = getSupabase();
@@ -521,9 +696,11 @@ export class OnlineSession {
     this.phase = 'idle';
     this.hostSid = null;
     this.seed = 0;
+    this.matchId = '';
     this.startsAt = 0;
     this.teams = {};
     this.members = [];
+    this._matchHumans = null;
     this.remoteInputs.clear();
     this.lastSnap = null;
   }

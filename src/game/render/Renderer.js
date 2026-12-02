@@ -413,18 +413,24 @@ export class Renderer {
       if (lodStride > 1 && o.state === 'idle' && o.radius < lodMaxR && (o.id & 1) === 1) continue;
       const s = sprites.get(o);
       const sc = z / s.scale;
-      const bx = o.x * z + ox;
-      const by = o.y * T * z + oy;
+      const tipLean = o.state === 'tipping' || o.state === 'wobbling';
+      const dropPx = tipLean && o.fallZ ? o.fallZ * z * 0.55 : 0;
+      const px = tipLean && o.state === 'tipping' ? (o.pivotOffX || 0) * 0.55 : 0;
+      const py = tipLean && o.state === 'tipping' ? (o.pivotOffY || 0) * 0.55 : 0;
+      const bx = (o.x + px) * z + ox;
+      const by = (o.y + py) * T * z + oy + dropPx;
       const dw = s.cw * sc;
       const dh = s.ch * sc;
       const dx = sc === 1 ? Math.round(bx) - s.ax : bx - s.ax * sc;
       const dy = sc === 1 ? Math.round(by) - s.ay : by - s.ay * sc;
       if (dy > H || dy + dh < 0 || dx > W || dx + dw < 0) continue;
-      if (o.state === 'wobbling' && o.wobbleHole) {
-        // Physical rim-edge lean: rotates about the prop's overhanging bottom edge.
-        const a = o.tipAngle || 0;
+      if (tipLean && o.wobbleHole) {
+        // Physical rim-edge lean / committed tip: rotates about the overhanging lip.
+        const a = o.tipAngle || o.angle || 0;
         ctx.setTransform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), bx, by);
-        ctx.drawImage(s.canvas, -s.ax * sc, -s.ay * sc, dw, dh);
+        const offX = tipLean && o.state === 'tipping' ? -px * z : 0;
+        const offY = tipLean && o.state === 'tipping' ? -py * T * z : 0;
+        ctx.drawImage(s.canvas, offX - s.ax * sc, offY - s.ay * sc, dw, dh);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
       } else if (sc === 1) {
         ctx.drawImage(s.canvas, dx, dy);
@@ -627,15 +633,16 @@ export class Renderer {
   _drawFalling(ctx, o, h, z, ox, oy) {
     const s = this.sprites.get(o);
     const d = o.fallDepth;
-    // Physical rim-pivot tip + real gravity drop (fallZ) + receding scale into pit darkness.
+    // Physical rim-pivot tip + gravity drop + slow receding scale into pit darkness.
     const dropPx = o.fallZ * z;
-    const pivotBlend = Math.max(0, 1 - o.fallZ / Math.max(18, o.height * 0.45));
+    const pivotBlend = Math.max(0, 1 - o.fallZ / Math.max(28, o.height * 0.7));
     const px = o.pivotOffX * pivotBlend;
     const py = o.pivotOffY * pivotBlend;
     const bx = (o.x + px) * z + ox;
     const by = (o.y + py) * T * z + oy + dropPx;
 
-    const sc = 1 / (1 + o.fallZ / Math.max(85, h.radius * 1.65));
+    // Keep scale larger longer so the prop stays partially readable while sinking.
+    const sc = 1 / (1 + o.fallZ / Math.max(140, h.radius * 2.4));
     const cos = Math.cos(o.angle) * sc;
     const sin = Math.sin(o.angle) * sc;
     ctx.setTransform(cos, sin, -sin, cos, bx, by);
@@ -643,7 +650,7 @@ export class Renderer {
     const offX = -px * z;
     const offY = -py * T * z;
     ctx.drawImage(s.canvas, offX - s.ax * ks, offY - s.ay * ks, s.cw * ks, s.ch * ks);
-    const dark = Math.min(1, d * 1.12);
+    const dark = Math.min(1, d * 0.95);
     if (dark > 0.03) {
       const ds = this.sprites.dark(o);
       const kd = z / ds.scale;

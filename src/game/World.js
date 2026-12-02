@@ -2186,7 +2186,7 @@ export class World {
         let hitAny = false;
         for (let i = 0; i < near.length; i++) {
           const o = near[i];
-          if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
+          if (!o.alive || o.state === 'falling' || o.state === 'tipping' || o.state === 'gone') continue;
           if (o.radius < SOLID_MIN_RADIUS || o.radius <= maxSwallow) continue;
           const hx = Math.max(16, o.fw * 0.45);
           const hy = Math.max(14, o.halfD * 0.88);
@@ -2337,14 +2337,23 @@ export class World {
     }
   }
 
-  /** Soften early bot gains so a decent human can stay competitive; no late clawback. */
+  /**
+   * Soften early bot gains so a decent human can stay competitive.
+   * When the (possibly upgraded) player runs away, trailing bots get a mild catch-up bump
+   * instead of staying soft forever — keeps leader pressure without clawing player score.
+   */
   _botGainScale(h) {
     if (!h || h.isPlayer) return 1;
-    if (this.time >= 85) return 1;
     const p = this.player;
     if (!p) return 1;
     const ref = Math.max(p.score, 1);
     const ratio = h.score / ref;
+    // Trailing bots vs a runaway leader: mild mid/late catch-up (no early snowball).
+    if (ratio < 0.65 && this.time >= 50) {
+      if (this.time >= 80) return ratio < 0.5 ? 1.16 : 1.08;
+      return ratio < 0.5 ? 1.1 : 1.04;
+    }
+    if (this.time >= 85) return 1;
     if (this.time < 50) {
       if (ratio > 1.25) return 0.4;
       if (ratio > 1.05) return 0.62;
@@ -2377,6 +2386,7 @@ export class World {
       if (
         o.alive &&
         o.state !== 'falling' &&
+        o.state !== 'tipping' &&
         o.state !== 'gone' &&
         o.radius <= maxR &&
         dist2(o.x, o.y, p.x, p.y) <= 160 * 160
@@ -2431,7 +2441,7 @@ export class World {
       const near = this.grid.queryCircle(hole.x, hole.y, effR + 48, this._nearBuf);
       for (let i = 0; i < near.length; i++) {
         const o = near[i];
-        if (o.alive && o.state !== 'falling') this._trySwallowObject(hole, o, rng, effR);
+        if (o.alive && o.state !== 'falling' && o.state !== 'tipping') this._trySwallowObject(hole, o, rng, effR);
       }
     }
   }
@@ -2444,7 +2454,7 @@ export class World {
    *   and accelerates downward under gravity.
    */
   _trySwallowObject(hole, obj, rng, effR = this.effectiveRim(hole)) {
-    if (obj.state === 'falling' || obj.state === 'gone') return;
+    if (obj.state === 'falling' || obj.state === 'tipping' || obj.state === 'gone') return;
     const footR = Math.max(obj.fw, obj.halfD * 2) * 0.5;
     const edgeTouch = effR + footR * 0.82;
     const d2 = dist2(hole.x, hole.y, obj.x, obj.y);
@@ -2453,7 +2463,7 @@ export class World {
 
     // Too big to fit through the opening: stays on solid ground, only wobbles lightly at the rim.
     if (obj.radius > effR * SWALLOW_RATIO) {
-      const rimOver = clamp((edgeTouch - d) / Math.max(footR * 0.9, 10), 0, 0.35);
+      const rimOver = clamp((edgeTouch - d) / Math.max(footR * 0.9, 10), 0, 0.55);
       if (obj.state === 'idle') {
         obj.beginWobble(hole, rimOver);
         this.wobbling.push(obj);
@@ -2463,11 +2473,11 @@ export class World {
       return;
     }
 
-    // Overhang threshold: center of mass must cross past the effective rim to topple in.
-    // Small props drop right as they cross the edge; bulkier props catch on the rim first.
+    // Overhang threshold: center of mass must cross past the effective rim to commit a tip.
+    // Small props tip sooner; bulkier props catch/wobble on the rim first.
     const tipR = footR < effR * 0.35 ? effR * 0.98 : effR * 0.92;
     if (d <= tipR) {
-      this._startPropFall(obj, hole, rng);
+      this._startPropTip(obj, hole, rng);
     } else {
       const span = Math.max(edgeTouch - tipR, 6);
       const over = clamp((edgeTouch - d) / span, 0.08, 1);
@@ -2480,36 +2490,101 @@ export class World {
     }
   }
 
-  _startPropFall(obj, hole, rng) {
-    if (!obj || !obj.alive || obj.state === 'falling' || obj.state === 'gone') return;
-    obj.beginFall(hole, rng || this.rng);
-    this.falling.push(obj);
+  /** Begin the readable rim-lean tip; gravity drop follows after ~250–400ms. */
+  _startPropTip(obj, hole, rng) {
+    if (!obj || !obj.alive || obj.state === 'tipping' || obj.state === 'falling' || obj.state === 'gone') return;
+    // Drop out of the wobble list if present.
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    if (this.reducedMotion) {
+      // Reduced motion: skip the long lean, still tip briefly then fall.
+      obj.beginTip(hole, rng || this.rng);
+      obj.tipCommitDur = 0.08;
+      this.wobbling.push(obj);
+      return;
+    }
+    obj.beginTip(hole, rng || this.rng);
+    this.wobbling.push(obj);
     if (this.online && !this.isClient) {
       this._netFallDelta.push([obj.id, hole.id]);
       this._netAllEaten.push(obj.id);
     }
+    this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 28), 2);
+  }
+
+  _releaseTipIntoFall(obj) {
+    if (!obj || obj.state !== 'tipping') return;
+    const hole = obj.wobbleHole;
+    if (!hole || !hole.alive) {
+      this._removeObject(obj);
+      return;
+    }
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    obj.beginFall(hole, this.rng);
+    this.falling.push(obj);
     this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 36), this.reducedMotion ? 2 : 4);
   }
 
   /** Online client hook: mirror a host-confirmed prop tip-and-fall locally. */
   triggerRemoteFall(objId, holeId) {
     const obj = this.objectById(objId);
-    if (!obj || !obj.alive || obj.state === 'falling' || obj.state === 'gone') return;
+    if (!obj || !obj.alive || obj.state === 'tipping' || obj.state === 'falling' || obj.state === 'gone') return;
     const hole = this.holeById(holeId) || this.player;
     if (!hole) {
       this._removeObject(obj);
       return;
     }
-    obj.beginFall(hole, this.rng);
-    this.falling.push(obj);
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    obj.beginTip(hole, this.rng);
+    this.wobbling.push(obj);
   }
 
   _updateWobbling(dt) {
     const list = this.wobbling;
-    const rm = this.reducedMotion ? 0.3 : 1;
+    const rm = this.reducedMotion ? 0.35 : 1;
     for (let i = list.length - 1; i >= 0; i--) {
       const o = list[i];
       const h = o.wobbleHole;
+
+      // Committed tip: ramp a big readable lean, then release into the pit.
+      if (o.state === 'tipping') {
+        if (!h || !h.alive || !o.alive) {
+          list[i] = list[list.length - 1];
+          list.pop();
+          continue;
+        }
+        o.tipCommitT += dt;
+        const dur = Math.max(0.18, o.tipCommitDur || 0.32);
+        const u = Math.min(1, o.tipCommitT / dur);
+        // Ease-out lean so the tip settles visibly before the drop.
+        const ease = 1 - (1 - u) * (1 - u);
+        const target = (o.tipTargetAngle || 0.7) * rm;
+        o.tipAngle = o.tipAngle * (1 - ease) + target * ease;
+        o.angle = o.tipAngle;
+        // Tiny settle into the lip while tipping (not suction — just losing support).
+        o.fallZ = Math.min(6, u * u * 5);
+        if (u >= 1) {
+          this._releaseTipIntoFall(o);
+          // Object moved to falling list; remove from wobbling.
+          if (list[i] === o) {
+            list[i] = list[list.length - 1];
+            list.pop();
+          }
+        }
+        continue;
+      }
+
       let touching = o.state === 'wobbling' && o.alive && h && h.alive;
       let targetLean = 0;
       if (touching) {
@@ -2520,20 +2595,23 @@ export class World {
         if (d < rim) {
           o.wobbleT += dt;
           const tooBig = o.radius > effR * SWALLOW_RATIO;
-          const maxLean = tooBig ? 0.1 : 0.32;
+          // Bigger props rock harder at the rim so partial overhang is obvious.
+          const sizeBoost = clamp(o.radius / 55, 0.7, 1.55);
+          const maxLean = (tooBig ? 0.22 : 0.48) * sizeBoost;
           const side = Math.abs(h.x - o.x) > 2 ? Math.sign(h.x - o.x) : (o.id & 1 ? 1 : -1);
-          const rock = Math.sin(o.wobbleT * 14 + o.id) * (tooBig ? 0.03 : 0.055);
-          targetLean = (side * (0.04 + o.overhang * maxLean) + rock) * rm;
+          const rock = Math.sin(o.wobbleT * 11 + o.id) * (tooBig ? 0.07 : 0.09) * sizeBoost;
+          targetLean = (side * (0.08 + o.overhang * maxLean) + rock) * rm;
         } else {
           touching = false;
         }
       }
       if (o.state === 'wobbling') {
         // Spring-damper tilts toward rim while overhanging, rocks back upright when released.
-        const kSpring = touching ? 42 : 55;
-        const kDamp = touching ? 7.5 : 10;
+        const kSpring = touching ? 28 : 48;
+        const kDamp = touching ? 5.5 : 9;
         o.tipVel += ((targetLean - o.tipAngle) * kSpring - o.tipVel * kDamp) * dt;
         o.tipAngle += o.tipVel * dt;
+        o.angle = o.tipAngle;
         if (!touching && Math.abs(o.tipAngle) < 0.01 && Math.abs(o.tipVel) < 0.05) {
           o.state = 'idle';
           o.wobbleHole = null;
@@ -2608,7 +2686,6 @@ export class World {
    */
   _updateFalling(dt, visualOnly = false) {
     const rm = this.reducedMotion;
-    const grav = rm ? 440 : 560;
     const list = this.falling;
 
     // 1) Integrate gravity, rim torque, and inner pit-wall containment.
@@ -2622,15 +2699,18 @@ export class World {
         continue;
       }
       o.fallTime += dt;
+      // Soft early gravity so the tipped prop stays readable as it sinks; then accelerates.
+      const early = o.fallZ < 28;
+      const grav = rm ? (early ? 220 : 400) : (early ? 260 : 480);
       o.vz += grav * dt;
       o.fallZ += o.vz * dt;
 
       // Torque about the rim edge while clearing the lip, then damped free tumble.
-      const lipClearZ = Math.max(16, o.height * 0.42);
+      const lipClearZ = Math.max(22, o.height * 0.55);
       if (o.fallZ < lipClearZ) {
-        o.angVel += o.spin * 11.5 * dt;
+        o.angVel += o.spin * 7.5 * dt;
       } else {
-        o.angVel *= Math.max(0, 1 - 1.5 * dt);
+        o.angVel *= Math.max(0, 1 - 1.2 * dt);
       }
       o.angle += o.angVel * dt * (rm ? 0.28 : 1);
 
@@ -2662,7 +2742,8 @@ export class World {
         }
       }
 
-      const pitDepth = Math.max(52, h.radius * 1.45 + o.height * 0.55);
+      // Deeper pit so props stay partially visible longer while scaling into darkness.
+      const pitDepth = Math.max(78, h.radius * 1.85 + o.height * 0.85);
       o.fallDepth = Math.min(1, o.fallZ / pitDepth);
     }
 

@@ -66,13 +66,18 @@ export function updateBot(hole, world, dt, rng) {
 
     // Hunt — hunters commit hard; others lightly pressure a runaway score leader (bot or human).
     if (spawnProtected && other.isPlayer) continue;
+    const runawayLeader =
+      other.score >= leadScore * 0.92 &&
+      other.score >= hole.score * 1.25 &&
+      other.radius < hole.radius * 1.05;
     const canHunt =
       type === 'hunter'
         ? other.radius < hole.radius * 0.92
-        : world.time >= 50 &&
-          other.score >= leadScore * 0.92 &&
-          other.score >= hole.score * 0.95 &&
-          other.radius < hole.radius * 1.02;
+        : (world.time >= 45 && runawayLeader) ||
+          (world.time >= 55 &&
+            other.score >= leadScore * 0.92 &&
+            other.score >= hole.score * 0.95 &&
+            other.radius < hole.radius * 1.02);
     if (canHunt) {
       const huntRange = (type === 'hunter' ? 720 : 480) + hole.radius * 5;
       if (d2 < huntRange * huntRange) {
@@ -80,12 +85,19 @@ export function updateBot(hole, world, dt, rng) {
         const sizeBonus = hole.radius / Math.max(other.radius, 8);
         let w = (type === 'hunter' ? 1.8 : 0.85) + sizeBonus * 0.45;
         w *= 1 - d / huntRange;
-        // Prefer snacks/other bots over the player early; late leaders get real pressure.
-        if (other.isPlayer) w *= world.time < 45 ? 0.05 : world.time < 80 ? 0.45 : 0.7;
-        else if (world.time < 45) w *= type === 'hunter' ? 1.15 : 0.4;
+        // Prefer snacks/other bots over the player early; runaway leaders get real pressure.
+        if (other.isPlayer) {
+          const leadRatio = other.score / Math.max(hole.score, 1);
+          if (world.time < 40) w *= 0.06;
+          else if (world.time < 60) w *= leadRatio > 1.4 ? 0.5 : 0.18;
+          else if (world.time < 90) w *= leadRatio > 1.3 ? 0.8 : 0.5;
+          else w *= leadRatio > 1.2 ? 0.95 : 0.7;
+        } else if (world.time < 45) {
+          w *= type === 'hunter' ? 1.15 : 0.4;
+        }
         // Extra pull toward the current score leader (visible pressure, not score clawback).
-        if (world.time >= 55 && other.score >= leadScore) {
-          w *= type === 'hunter' ? 1.35 : 1.15;
+        if (world.time >= 50 && other.score >= leadScore) {
+          w *= type === 'hunter' ? 1.4 : 1.2;
         }
         huntX += ((other.x - hole.x) / d) * w;
         huntY += ((other.y - hole.y) / d) * w;
@@ -128,12 +140,12 @@ export function updateBot(hole, world, dt, rng) {
   let ix = tx;
   let iy = ty;
 
-  // Hunters (and mild mid/late leader pressure): when prey is in range, bias off snacks.
+  // Hunters (and mid/late leader pressure): when prey is in range, bias off snacks.
   if (huntW > 0.12 && world.time >= 40) {
     const blend =
       type === 'hunter'
-        ? Math.min(0.9, 0.5 + huntW * 0.25)
-        : Math.min(0.55, 0.22 + huntW * 0.2);
+        ? Math.min(0.9, 0.52 + huntW * 0.26)
+        : Math.min(0.62, 0.25 + huntW * 0.22);
     ix = ix * (1 - blend) + (huntX / huntW) * blend;
     iy = iy * (1 - blend) + (huntY / huntW) * blend;
   }
@@ -192,7 +204,7 @@ function pickTarget(hole, world, type, rng) {
   if (!preferWander) {
     for (let s = (rng() * stride) | 0; s < n; s += stride) {
       const o = near[s];
-      if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
+      if (!o.alive || o.state === 'falling' || o.state === 'tipping' || o.state === 'gone') continue;
       if (o.radius > reach * 0.92) continue;
       const d2 = dist2(hole.x, hole.y, o.x, o.y);
       const d = Math.sqrt(d2) || 1;

@@ -129,24 +129,36 @@ export class Game {
     }
     if (this.el.lobbyLeave) {
       this.el.lobbyLeave.addEventListener('click', () => {
-        this.online.leave();
+        this.online.endSession('A player left the lobby.');
+        this._setOnlineNotice('Left the online lobby.');
         this.toTitle();
       });
     }
 
-    this.online.onLobbyUpdate = (st) => this._renderLobby(st);
+    this.online.onLobbyUpdate = (st) => {
+      if (this.state === 'lobby') this._renderLobby(st);
+    };
     this.online.onMatchStart = (cfg) => this._startOnlineMatch(cfg);
     this.online.onSnapshot = (snap) => {
-      if (this.world.isClient) {
-        this.world.applyHostSnapshot(snap);
-        if (this.state === 'countdown' && snap.run === 1) {
-          this._countdown = 0;
-        }
+      if (!this.world.isClient) return;
+      this._clientGotSnap = true;
+      this.world.applyHostSnapshot(snap);
+      if (this.state === 'countdown' && snap.run === 1) {
+        this._countdown = 0;
       }
     };
     this.online.onDisconnect = (msg) => {
+      const note = msg || 'Online session ended.';
       if (this.state === 'lobby') {
-        this._fallbackToOffline(msg || 'Online connection lost — switched to Offline solo play.');
+        this._fallbackToOffline(`${note} — switched to Offline solo play.`);
+        return;
+      }
+      if (
+        this.state === 'loading' ||
+        this.state === 'countdown' ||
+        this.state === 'playing'
+      ) {
+        this._returnToTitleWithNotice(note);
       }
     };
     this._syncModeUi();
@@ -327,6 +339,7 @@ export class Game {
   _fallbackToOffline(reason) {
     this.online.leave();
     this._matchCfg = null;
+    this._clearSyncWatch();
     this.netMode = 'offline';
     this._syncModeUi();
     const note = reason || 'Online unavailable right now — switched to Offline solo play.';
@@ -337,8 +350,41 @@ export class Game {
     this._beginOfflineRound(note);
   }
 
+  _returnToTitleWithNotice(reason) {
+    this._clearSyncWatch();
+    this.online.leave();
+    this._matchCfg = null;
+    const note = reason || 'Online session ended.';
+    this._setOnlineNotice(note);
+    this.state = 'title';
+    this.world.running = false;
+    this.el.title.classList.remove('hidden');
+    if (this.el.lobby) this.el.lobby.classList.add('hidden');
+    if (this.el.loading) this.el.loading.classList.add('hidden');
+    this.el.results.classList.add('hidden');
+    this.el.hud.classList.add('hidden');
+    if (this.el.callout) this.el.callout.classList.add('hidden');
+    if (this.el.teamScores) this.el.teamScores.classList.add('hidden');
+    if (this.el.pickupToast) {
+      this._toastText = note;
+      this._toastUntil = performance.now() + 5200;
+      this.el.pickupToast.textContent = note;
+      this.el.pickupToast.classList.remove('hidden');
+    }
+    this._renderWallet();
+    this._renderBoostBars();
+  }
+
+  _clearSyncWatch() {
+    if (this._syncWatch) {
+      clearTimeout(this._syncWatch);
+      this._syncWatch = null;
+    }
+  }
+
   toTitle() {
     this.sfx.ui();
+    this._clearSyncWatch();
     this.online.leave();
     this._matchCfg = null;
     this.state = 'title';
@@ -459,6 +505,8 @@ export class Game {
 
   _startOnlineMatch(cfg) {
     this._matchCfg = cfg;
+    this._clientGotSnap = !!cfg.isHost;
+    this._clearSyncWatch();
     this.renderer._titleMode = false;
     this.renderer._titleCam = null;
     this.coinReport.cancel();
@@ -489,7 +537,24 @@ export class Game {
       this.el.pickupToast.textContent = '';
     }
     if (this.el.loading) this.el.loading.classList.remove('hidden');
-    this._setLoadingProgress(0.06, 'Syncing Crumbltown room…');
+    const humanN = (cfg.humans && cfg.humans.length) || 1;
+    this._setLoadingProgress(
+      0.06,
+      cfg.isHost
+        ? `Hosting match · ${humanN} player${humanN === 1 ? '' : 's'}…`
+        : 'Syncing Crumbltown room…',
+    );
+
+    // Clients must receive a host snapshot soon; otherwise bail with a clear message.
+    if (!cfg.isHost) {
+      this._syncWatch = setTimeout(() => {
+        if (this._clientGotSnap) return;
+        if (this.state !== 'loading' && this.state !== 'countdown' && this.state !== 'playing') return;
+        this._returnToTitleWithNotice(
+          'Couldn’t sync with the host — back at the title screen. Try Quick Play again.',
+        );
+      }, 12000);
+    }
   }
 
   _beginOfflineRound(fallbackToast = '') {
@@ -589,7 +654,12 @@ export class Game {
           ? 'You gulped the town — first place!'
           : `You finished ${ordinalLabel} this round.`;
     }
-    this.online.leave();
+    this._clearSyncWatch();
+    if (this.world.online && this.online.isHost) {
+      this.online.endSession('Match finished.');
+    } else {
+      this.online.leave();
+    }
 
     const player = this.world.player;
     const score = player ? player.score : 0;
@@ -657,17 +727,23 @@ export class Game {
       } else if (this._loadPhase === 1) {
         if (this._matchCfg) {
           const cfg = this._matchCfg;
-          const humans = cfg.humans.map((m) => ({
+          const humans = (cfg.humans || []).map((m) => ({
             ...m,
             isLocal: m.sid === cfg.localSid,
           }));
+          if (!humans.some((m) => m.isLocal)) {
+            this._returnToTitleWithNotice(
+              'Online roster missed this tab — back at the title screen. Try again.',
+            );
+            return;
+          }
           this.world.start(this._pendingName, cfg.seed, null, {
             online: true,
             isClient: !cfg.isHost,
             mode: cfg.mode,
             humans,
           });
-          // Apply each online human's cosmetics.
+          // Apply each online human's cosmetics (keyed by sid, never by nickname).
           for (const h of this.world.holes) {
             if (!h.isHuman) continue;
             const hm = humans.find((m) => m.sid === h.sid);
