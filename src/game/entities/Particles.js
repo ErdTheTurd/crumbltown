@@ -1,9 +1,10 @@
-import { PALETTE } from '../palette.js';
-
-const MAX = 220;
+const MAX = 260;
+const DUST_TONES = 3;
 
 /**
  * Fixed pool — no allocations while emitting during gameplay.
+ * Particles live in world space with a height (z) so dust can rise
+ * out of the hole and settle on the ground in the same 3/4 camera.
  */
 export class ParticlePool {
   constructor() {
@@ -11,15 +12,18 @@ export class ParticlePool {
     for (let i = 0; i < MAX; i++) {
       this.items[i] = {
         alive: false,
+        kind: 'dust',
         x: 0,
         y: 0,
+        z: 0,
         vx: 0,
         vy: 0,
+        vz: 0,
         life: 0,
-        maxLife: 0,
+        maxLife: 1,
         size: 2,
-        color: PALETTE.crumb[0],
-        kind: 'puff',
+        tone: 0,
+        text: '',
       };
     }
     this._i = 0;
@@ -42,38 +46,64 @@ export class ParticlePool {
     return p;
   }
 
-  gulp(x, y, radius, reduced) {
-    const count = reduced ? 4 : 10 + ((radius / 8) | 0);
+  /** Kicked-up dirt where an object leaves the ground at the rim. */
+  dust(x, y, r, count) {
     for (let i = 0; i < count; i++) {
       const p = this._next();
       const a = Math.random() * Math.PI * 2;
-      const sp = 40 + Math.random() * 90;
+      const sp = 14 + Math.random() * 30;
       p.alive = true;
-      p.kind = 'puff';
-      p.x = x + Math.cos(a) * radius * 0.4;
-      p.y = y + Math.sin(a) * radius * 0.4;
+      p.kind = 'dust';
+      p.x = x + Math.cos(a) * r * 0.4;
+      p.y = y + Math.sin(a) * r * 0.3;
+      p.z = 2;
       p.vx = Math.cos(a) * sp;
-      p.vy = Math.sin(a) * sp - 30;
+      p.vy = Math.sin(a) * sp;
+      p.vz = 18 + Math.random() * 26;
       p.life = 0;
-      p.maxLife = 0.28 + Math.random() * 0.35;
-      p.size = 2 + Math.random() * 4;
-      p.color = PALETTE.crumb[(Math.random() * PALETTE.crumb.length) | 0];
+      p.maxLife = 0.45 + Math.random() * 0.35;
+      p.size = 3 + Math.random() * 3 + r * 0.06;
+      p.tone = (Math.random() * DUST_TONES) | 0;
     }
   }
 
-  scorePop(x, y, text) {
+  /** Little puff kicked up off the rim on a gulp; `amount` 0..1 by bite size. */
+  puff(x, y, r, amount, reduced) {
+    const count = reduced ? 3 : Math.round((4 + Math.min(r, 120) / 20) * amount);
+    for (let i = 0; i < count; i++) {
+      const p = this._next();
+      const a = Math.random() * Math.PI * 2;
+      const sp = 12 + Math.random() * 18;
+      p.alive = true;
+      p.kind = 'dust';
+      p.x = x + Math.cos(a) * r * 0.95;
+      p.y = y + Math.sin(a) * r * 0.95;
+      p.z = 1;
+      p.vx = Math.cos(a) * sp;
+      p.vy = Math.sin(a) * sp;
+      p.vz = 16 + Math.random() * 22;
+      p.life = 0;
+      p.maxLife = 0.35 + Math.random() * 0.3;
+      p.size = 3 + Math.random() * 3 + Math.min(r, 80) * 0.04;
+      p.tone = (Math.random() * DUST_TONES) | 0;
+    }
+  }
+
+  scorePop(x, y, r, text) {
     const p = this._next();
     p.alive = true;
     p.kind = 'score';
-    p.x = x;
-    p.y = y;
-    // Drift out and up — stays clear of the name chip above the hole
-    p.vx = 28 + Math.random() * 24;
-    p.vy = -36 - Math.random() * 20;
+    this._popSide = (this._popSide || 0) + 1;
+    const side = this._popSide % 3;
+    p.x = x + r * (0.35 + side * 0.25);
+    p.y = y - side * 4;
+    p.z = r * 0.55 + 10 + side * 9;
+    p.vx = 10 + side * 8;
+    p.vy = 0;
+    p.vz = 46;
     p.life = 0;
-    p.maxLife = 0.75;
-    p.size = 14;
-    p.color = PALETTE.scorePop;
+    p.maxLife = 0.8;
+    p.size = 1;
     p.text = text;
   }
 
@@ -88,9 +118,18 @@ export class ParticlePool {
       }
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      if (p.kind === 'puff') {
-        p.vx *= 0.92;
-        p.vy *= 0.92;
+      p.z += p.vz * dt;
+      if (p.kind === 'dust') {
+        const drag = 1 - Math.min(0.9, 3 * dt);
+        p.vx *= drag;
+        p.vy *= drag;
+        p.vz -= 60 * dt;
+        if (p.z < 0 && p.vz < 0) {
+          p.z = 0;
+          p.vz = 0;
+        }
+      } else {
+        p.vz *= 1 - Math.min(0.9, 2.5 * dt);
       }
     }
   }

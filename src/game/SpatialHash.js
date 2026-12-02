@@ -39,6 +39,20 @@ export class SpatialHash {
     }
   }
 
+  remove(entity) {
+    const cells = entity._cells;
+    if (!cells) return;
+    for (let c = 0; c < cells.length; c++) {
+      const bucket = this.buckets[cells[c]];
+      const i = bucket.indexOf(entity);
+      if (i >= 0) {
+        bucket[i] = bucket[bucket.length - 1];
+        bucket.pop();
+      }
+    }
+    cells.length = 0;
+  }
+
   /** Returns unique entities overlapping circle; reuses internal buffer. */
   queryCircle(x, y, radius, out = this._queryBuf) {
     out.length = 0;
