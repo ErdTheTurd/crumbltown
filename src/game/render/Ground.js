@@ -428,11 +428,10 @@ function paintGround(g, world, x0, y0, x1, y1) {
   }
 }
 
-/** Narrow hand-drawn outskirts — no big farm grid beyond a thin countryside band. */
-/** Soft plaza discs and brick character streets so the road grid is not a perfect waffle. */
+/** Soft plazas, diagonal avenues, river and rail so the town is not a tiled waffle. */
 function paintCharacterStreets(g, world, x0, y0, x1, y1) {
   const { ctx, pat } = g;
-  const { N, M, C, SHW } = LAYOUT;
+  const { N, M, C } = LAYOUT;
   g.flat();
   // Per-feature seeds so chunk culling never desyncs the shared stream —
   // neighboring chunks must draw the same plaza / alley where they overlap.
@@ -453,7 +452,58 @@ function paintCharacterStreets(g, world, x0, y0, x1, y1) {
       ctx.fill();
     }
   }
-  // A few diagonal alleys as soft brick strips.
+
+  const feats = world.features || {};
+  // Curving river corridor.
+  const river = feats.river || [];
+  if (river.length > 1) {
+    ctx.strokeStyle = 'rgba(110,150,160,0.92)';
+    ctx.lineWidth = 34;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(river[0].x, river[0].y);
+    for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(150,186,190,0.75)';
+    ctx.lineWidth = 18;
+    ctx.beginPath();
+    ctx.moveTo(river[0].x, river[0].y);
+    for (let i = 1; i < river.length; i++) ctx.lineTo(river[i].x, river[i].y);
+    ctx.stroke();
+  }
+  // Rail cutting through town.
+  const rail = feats.rail || [];
+  if (rail.length > 1) {
+    ctx.strokeStyle = 'rgba(90,78,68,0.7)';
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(rail[0].x, rail[0].y);
+    for (let i = 1; i < rail.length; i++) ctx.lineTo(rail[i].x, rail[i].y);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(200,188,168,0.55)';
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([10, 12]);
+    ctx.beginPath();
+    ctx.moveTo(rail[0].x, rail[0].y);
+    for (let i = 1; i < rail.length; i++) ctx.lineTo(rail[i].x, rail[i].y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // Seeded + world avenues (diagonal / curving).
+  const avenues = feats.avenues || [];
+  for (let k = 0; k < avenues.length; k++) {
+    const a = avenues[k];
+    if (!overlaps(x0, y0, x1, y1, Math.min(a.xA, a.xB) - 24, Math.min(a.yA, a.yB) - 24, Math.max(a.xA, a.xB) + 24, Math.max(a.yA, a.yB) + 24)) continue;
+    ctx.strokeStyle = 'rgba(160,148,128,0.9)';
+    ctx.lineWidth = a.w || 20;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(a.xA, a.yA);
+    ctx.quadraticCurveTo(a.cpx, a.cpy, a.xB, a.yB);
+    ctx.stroke();
+  }
   for (let k = 0; k < 8; k++) {
     const fr = mulberry32((world.seed ^ 0xa11e) + k * 4099);
     const gx = 1 + ((fr() * (N - 3)) | 0);

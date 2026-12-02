@@ -401,33 +401,36 @@ function windowPane(ctx, x, y, w, h, rng, frame = PALETTE.plaster, glass = PALET
 const SPECS = {
   tower: (def, v) => ({
     x0: -42,
-    y0: -178,
+    y0: -220,
     x1: 42,
     y1: 16,
     draw(ctx, rng) {
       blobShadow(ctx, 48, 28, rng);
       const leg = '#4E463F';
-      stroke(ctx, [-22, 0, -14, -108], 3.4, leg, rng, 0.25);
-      stroke(ctx, [22, 0, 14, -108], 3.4, leg, rng, 0.25);
-      stroke(ctx, [-2, 0, -2, -108], 2.2, leg, rng, 0.2);
+      const top = -148;
+      stroke(ctx, [-22, 0, -14, top + 40], 3.4, leg, rng, 0.25);
+      stroke(ctx, [22, 0, 14, top + 40], 3.4, leg, rng, 0.25);
+      stroke(ctx, [-2, 0, -2, top + 40], 2.2, leg, rng, 0.2);
       stroke(ctx, [-18, -36, 18, -58], 1.6, leg, rng, 0.15);
       stroke(ctx, [18, -36, -18, -58], 1.6, leg, rng, 0.15);
       stroke(ctx, [-18, -72, 18, -90], 1.6, leg, rng, 0.15);
       stroke(ctx, [18, -72, -18, -90], 1.6, leg, rng, 0.15);
-      stroke(ctx, [-28, -108, 28, -108], 2.2, leg, rng, 0.15);
+      stroke(ctx, [-18, -108, 18, -126], 1.6, leg, rng, 0.15);
+      stroke(ctx, [18, -108, -18, -126], 1.6, leg, rng, 0.15);
+      stroke(ctx, [-28, top + 40, 28, top + 40], 2.2, leg, rng, 0.15);
       const wood = v ? '#9A7150' : '#B08A64';
-      poly(ctx, [-30, -108, 30, -108, 26, -148, -26, -148], rng, 0.5);
+      poly(ctx, [-30, top + 40, 30, top + 40, 26, top, -26, top], rng, 0.5);
       paint(ctx, wood, 1.2);
-      stroke(ctx, [-28, -122, 28, -122], 1.4, INK, rng, 0.12);
-      stroke(ctx, [-27, -136, 27, -136], 1.4, INK, rng, 0.12);
-      poly(ctx, [-34, -148, 34, -148, 0, -174], rng, 0.4);
+      stroke(ctx, [-28, top + 14, 28, top + 14], 1.4, INK, rng, 0.12);
+      stroke(ctx, [-27, top + 28, 27, top + 28], 1.4, INK, rng, 0.12);
+      poly(ctx, [-34, top, 34, top, 0, top - 36], rng, 0.4);
       paint(ctx, v ? '#5A7A8A' : '#7A5548', 1.1);
       ctx.fillStyle = '#E8DCC8';
       ctx.font = '700 11px Fredoka, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('WATER', 0, -128);
+      ctx.fillText('WATER', 0, top + 22);
       ctx.fillStyle = PALETTE.coneStripe;
-      ctx.fillRect(-7, -118, 14, 6);
+      ctx.fillRect(-7, top + 30, 14, 6);
     },
   }),
 
@@ -969,6 +972,171 @@ const SPECS = {
     };
   },
 
+  hay: (def, v) => ({
+    x0: -14,
+    y0: -18,
+    x1: 18,
+    y1: 10,
+    draw(ctx, rng) {
+      blobShadow(ctx, 20, 12, rng);
+      const straw = ['#C9AE6A', '#B8964E', '#D4BC7A'][v];
+      for (let i = 0; i < 3; i++) {
+        const y = -i * 5;
+        rect(ctx, -11 + i * 0.6, y - 4, 20 - i * 1.2, 6, rng, 0.35);
+        paint(ctx, shade(straw, 1 - i * 0.08), 0.9);
+        for (let k = 0; k < 4; k++) {
+          stroke(ctx, [-8 + k * 5, y - 3, -6 + k * 5, y + 1], 0.5, shade(straw, 0.7), rng, 0.2);
+        }
+      }
+    },
+  }),
+
+  sheep: (def, v) => ({
+    x0: -12,
+    y0: -16,
+    x1: 14,
+    y1: 8,
+    draw(ctx, rng) {
+      blobShadow(ctx, 16, 9, rng);
+      const wool = ['#EDE6D8', '#E2D8C6', '#D6CBB8'][v];
+      blob(ctx, 0, -6, 9, 6.5, rng, 0.25, 10);
+      paint(ctx, wool, 1);
+      blob(ctx, -7, -8, 4.5, 4, rng, 0.2, 8);
+      paint(ctx, shade(wool, 0.95), 0.8);
+      // head
+      ellipse(ctx, 8, -7, 3.2, 2.8);
+      paint(ctx, '#3E3833', 0.7);
+      ctx.fillStyle = '#EADFB8';
+      ellipse(ctx, 9.2, -7.4, 0.7, 0.7);
+      ctx.fill();
+      // legs
+      for (const x of [-5, -1, 3, 6]) {
+        stroke(ctx, [x, 0, x + (rng() - 0.5), 4], 1.3, '#3E3833', rng, 0.1);
+      }
+    },
+  }),
+
+  crate: (def, v) => ({
+    x0: -12,
+    y0: -16,
+    x1: 16,
+    y1: 10,
+    draw(ctx, rng) {
+      const w = 18;
+      const d = 16;
+      const H = 14;
+      boxShadow(ctx, w, d, H, rng);
+      const wood = ['#8B6548', '#A07A52', '#6E533E'][v];
+      const f = faces(d, H);
+      rect(ctx, -w / 2, f.bt, w, f.ft - f.bt, rng, 0.3);
+      paint(ctx, shade(wood, 1.12), 0.9);
+      rect(ctx, -w / 2, f.ft, w, f.fb - f.ft, rng, 0.3);
+      paint(ctx, wood, 1);
+      stroke(ctx, [-w / 2 + 2, f.ft + 2, w / 2 - 2, f.fb - 2], 0.7, shade(wood, 0.7), rng, 0.15);
+      stroke(ctx, [w / 2 - 2, f.ft + 2, -w / 2 + 2, f.fb - 2], 0.7, shade(wood, 0.7), rng, 0.15);
+      for (let i = 1; i < 3; i++) {
+        stroke(ctx, [-w / 2 + 1, f.ft + i * 3.5, w / 2 - 1, f.ft + i * 3.5], 0.55, INK, rng, 0.15);
+      }
+    },
+  }),
+
+  fencepost: (def, v) => ({
+    x0: -5,
+    y0: -18,
+    x1: 8,
+    y1: 6,
+    draw(ctx, rng) {
+      blobShadow(ctx, 6, 4, rng);
+      const post = v ? '#8B6548' : '#EDE4D4';
+      rect(ctx, -2, -14, 4, 16, rng, 0.2);
+      paint(ctx, post, 0.9);
+      stroke(ctx, [-5, -10, 5, -10], 1.4, post, rng, 0.1);
+      stroke(ctx, [-5, -5, 5, -5], 1.4, post, rng, 0.1);
+    },
+  }),
+
+  tractor: (def, v) => ({
+    x0: -34,
+    y0: -30,
+    x1: 40,
+    y1: 18,
+    draw(ctx, rng) {
+      const w = 58;
+      const d = 28;
+      boxShadow(ctx, w, d, 22, rng);
+      const body = v ? '#6B8FA3' : '#C4785A';
+      const f = faces(d, 14);
+      ctx.fillStyle = INK;
+      ellipse(ctx, -16, f.fb + 1, 8, 6.5);
+      ctx.fill();
+      ellipse(ctx, 18, f.fb + 1, 5.5, 4.5);
+      ctx.fill();
+      rect(ctx, -w / 2 + 4, f.bt, w - 18, f.ft - f.bt, rng, 0.35);
+      paint(ctx, shade(body, 1.1), 0.9);
+      rect(ctx, -w / 2 + 4, f.ft, w - 18, f.fb - f.ft, rng, 0.35);
+      paint(ctx, body, 1);
+      const c = faces(18, 12, 4);
+      rect(ctx, 4, c.ft, 18, c.fb - c.ft, rng, 0.3);
+      paint(ctx, shade(body, 0.92), 0.9);
+      windowPane(ctx, 8, c.ft + 1.5, 10, 6, rng, body);
+      rect(ctx, -w / 2 + 6, f.ft + 2, 10, 6, rng, 0.2);
+      paint(ctx, PALETTE.mustard, 0.7);
+    },
+  }),
+
+  silo: (def, v) => ({
+    x0: -28,
+    y0: -100,
+    x1: 36,
+    y1: 20,
+    draw(ctx, rng) {
+      blobShadow(ctx, 40, 24, rng);
+      const body = v ? '#B8C4C0' : '#D2BC98';
+      const H = 88;
+      // cylinder facade
+      rect(ctx, -20, -H * HS + 8, 40, H * HS - 4, rng, 0.4);
+      paint(ctx, body, 1.1);
+      wash(ctx, shade(body, 0.82), 0.25, -20, -H * HS + 8, 40, H * HS - 4, rng, 3);
+      for (let i = 0; i < 5; i++) {
+        stroke(ctx, [-18, -12 - i * 14, 18, -12 - i * 14], 0.55, shade(body, 0.7), rng, 0.15);
+      }
+      // dome
+      ctx.beginPath();
+      ctx.ellipse(0, -H * HS + 8, 22, 12, 0, Math.PI, 0);
+      ctx.closePath();
+      paint(ctx, shade(body, 1.12), 1);
+      // ladder
+      stroke(ctx, [16, -4, 16, -H * HS + 18], 1.2, INK, rng, 0.1);
+      for (let i = 0; i < 8; i++) {
+        stroke(ctx, [13, -8 - i * 10, 19, -8 - i * 10], 0.7, INK, rng, 0.1);
+      }
+    },
+  }),
+
+  boat: (def, v) => ({
+    x0: -30,
+    y0: -22,
+    x1: 34,
+    y1: 12,
+    draw(ctx, rng) {
+      blobShadow(ctx, 42, 14, rng);
+      const hull = ['#5A7A8A', '#C4785A', '#7A8B5C'][v];
+      poly(ctx, [-24, 2, 24, 2, 18, 8, -18, 8], rng, 0.3);
+      paint(ctx, hull, 1);
+      poly(ctx, [-20, 2, 16, 2, 10, -6, -14, -6], rng, 0.3);
+      paint(ctx, shade(hull, 1.15), 0.9);
+      stroke(ctx, [0, -6, 0, -18], 1.4, '#6B4E38', rng, 0.1);
+      poly(ctx, [0, -18, 14, -8, 0, -8], rng, 0.25);
+      paint(ctx, '#EDE4D4', 0.8);
+    },
+  }),
+
+  flats: (def, v) => flatsSpec(v),
+  warehouse: (def, v) => warehouseSpec(v),
+  school: (def, v) => schoolSpec(v),
+  hospital: (def, v) => hospitalSpec(v),
+  church: (def, v) => churchSpec(v),
+  skyscraper: (def, v) => skyscraperSpec(v),
   house: (def, v) => houseSpec(v),
   shop: (def, v, orient, sign) => shopSpec(v, sign),
   building: (def, v, orient, sign) => buildingSpec(v, sign),
@@ -1084,17 +1252,333 @@ function carV(v) {
   };
 }
 
+function flatsSpec(v) {
+  const w = 108;
+  const d = 72;
+  const H = [88, 96, 104, 112, 120][v];
+  const walls = ['#C4A890', '#B86B52', '#D6CCB8', '#A9B5B6', '#B97A5E'];
+  return {
+    x0: -w / 2 - 6,
+    y0: -(H + 18) * HS - 8,
+    x1: w / 2 + 36,
+    y1: (d / 2) * T + 20,
+    draw(ctx, rng) {
+      boxShadow(ctx, w, d, H, rng);
+      const wall = walls[v];
+      const f = faces(d, H);
+      flatRoof(ctx, rng, w, f);
+      // water tank / terrace rail
+      if (v % 2 === 0) {
+        rect(ctx, 18, f.bt + 4, 16, 12, rng, 0.25);
+        paint(ctx, '#8A6B4A', 0.85);
+        ellipse(ctx, 26, f.bt + 4, 8, 3);
+        paint(ctx, '#A07F5C', 0.7);
+      } else {
+        stroke(ctx, [-w / 2 + 4, f.ft - 2, w / 2 - 4, f.ft - 2], 1.2, INK, rng, 0.15);
+        for (let i = 0; i < 9; i++) {
+          stroke(ctx, [-w / 2 + 6 + i * 12, f.ft - 2, -w / 2 + 6 + i * 12, f.ft - 8], 0.8, INK, rng, 0.1);
+        }
+      }
+      rect(ctx, -w / 2, f.ft, w, f.fb - f.ft, rng, 0.5);
+      paint(ctx, wall, 1.15);
+      wash(ctx, shade(wall, 0.84), 0.22, -w / 2, f.ft, w, f.fb - f.ft, rng, 3);
+      const rows = 4 + (v % 3);
+      const cols = 5;
+      const top = f.ft + 6;
+      const bottom = f.fb - 16;
+      const rowH = (bottom - top) / rows;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const wx = -w / 2 + 8 + c * ((w - 16) / cols);
+          const wy = top + r * rowH + 1;
+          const ww = (w - 16) / cols - 6;
+          const wh = rowH - 5;
+          windowPane(ctx, wx, wy, ww, wh * 0.7, rng, wall);
+          // balcony slab
+          rect(ctx, wx - 1, wy + wh * 0.7, ww + 2, 2.4, rng, 0.2);
+          paint(ctx, '#C9BFAE', 0.6);
+          stroke(ctx, [wx - 1, wy + wh * 0.7, wx - 1, wy + wh * 0.7 - 4, wx + ww + 1, wy + wh * 0.7 - 4, wx + ww + 1, wy + wh * 0.7], 0.55, INK, rng, 0.1);
+        }
+      }
+      rect(ctx, -10, f.fb - 18, 20, 16, rng, 0.3);
+      paint(ctx, PALETTE.wood, 0.9);
+      rect(ctx, -w / 2, f.fb - 2.2, w, 2.2, rng, 0.25);
+      paint(ctx, shade(wall, 0.7), 0.6);
+    },
+  };
+}
+
+function warehouseSpec(v) {
+  const w = 150;
+  const d = 90;
+  const H = 48;
+  const walls = ['#B8A890', '#A89F90', '#C4B49A'];
+  return {
+    x0: -w / 2 - 8,
+    y0: -70,
+    x1: w / 2 + 40,
+    y1: (d / 2) * T + 18,
+    draw(ctx, rng) {
+      boxShadow(ctx, w, d, H, rng);
+      const wall = walls[v];
+      const f = faces(d, H);
+      // sawtooth / low pitch roof
+      rect(ctx, -w / 2, f.bt, w, f.ft - f.bt, rng, 0.5);
+      paint(ctx, '#9E968A', 1);
+      for (let i = 0; i < 4; i++) {
+        const x = -w / 2 + 10 + i * 34;
+        poly(ctx, [x, f.ft, x + 16, f.bt + 4, x + 32, f.ft], rng, 0.3);
+        paint(ctx, shade('#9E968A', 1.1), 0.7);
+      }
+      rect(ctx, -w / 2, f.ft, w, f.fb - f.ft, rng, 0.5);
+      paint(ctx, wall, 1.1);
+      // loading bays
+      for (let i = 0; i < 4; i++) {
+        const x = -w / 2 + 14 + i * 34;
+        rect(ctx, x, f.fb - 22, 22, 20, rng, 0.25);
+        paint(ctx, '#3E3833', 0.85);
+        rect(ctx, x + 2, f.fb - 20, 18, 8, rng, 0.2);
+        paint(ctx, PALETTE.windowDark, 0.5);
+      }
+      // chimney
+      rect(ctx, w / 2 - 22, f.bt - 28, 10, 34, rng, 0.25);
+      paint(ctx, '#6E675D', 0.9);
+      // crane arm silhouette
+      if (v === 1) {
+        stroke(ctx, [-10, f.bt - 4, 50, f.bt - 22], 2.2, '#4E463F', rng, 0.15);
+        stroke(ctx, [50, f.bt - 22, 50, f.ft + 10], 1.4, '#4E463F', rng, 0.1);
+      }
+    },
+  };
+}
+
+function schoolSpec(v) {
+  const w = 130;
+  const d = 90;
+  const H = 56;
+  return {
+    x0: -w / 2 - 6,
+    y0: -86,
+    x1: w / 2 + 36,
+    y1: (d / 2) * T + 18,
+    draw(ctx, rng) {
+      boxShadow(ctx, w, d, H, rng);
+      const wall = v ? '#D6CCB8' : '#E2D3B8';
+      const f = faces(d, H);
+      flatRoof(ctx, rng, w, f);
+      rect(ctx, -w / 2, f.ft, w, f.fb - f.ft, rng, 0.5);
+      paint(ctx, wall, 1.1);
+      // central clock pediment
+      poly(ctx, [-28, f.ft, 28, f.ft, 0, f.ft - 18], rng, 0.3);
+      paint(ctx, shade(wall, 1.08), 0.9);
+      ellipse(ctx, 0, f.ft - 6, 6, 6);
+      paint(ctx, '#F2EBE0', 0.8);
+      stroke(ctx, [0, f.ft - 6, 0, f.ft - 9], 0.7, INK, rng, 0.05);
+      stroke(ctx, [0, f.ft - 6, 3, f.ft - 6], 0.7, INK, rng, 0.05);
+      for (let c = 0; c < 6; c++) {
+        windowPane(ctx, -w / 2 + 10 + c * 20, f.ft + 14, 14, 16, rng, wall);
+      }
+      rect(ctx, -12, f.fb - 20, 24, 18, rng, 0.25);
+      paint(ctx, PALETTE.awning, 0.9);
+      // yard flag
+      stroke(ctx, [w / 2 - 16, f.fb - 4, w / 2 - 16, f.ft + 8], 1.3, '#6B4E38', rng, 0.1);
+      rect(ctx, w / 2 - 16, f.ft + 8, 12, 8, rng, 0.2);
+      paint(ctx, PALETTE.awningAlt, 0.7);
+    },
+  };
+}
+
+function hospitalSpec(v) {
+  const w = 140;
+  const d = 100;
+  const H = 72;
+  return {
+    x0: -w / 2 - 6,
+    y0: -110,
+    x1: w / 2 + 40,
+    y1: (d / 2) * T + 20,
+    draw(ctx, rng) {
+      boxShadow(ctx, w, d, H, rng);
+      const wall = v ? '#D9E0DC' : '#E8DFD0';
+      const f = faces(d, H);
+      flatRoof(ctx, rng, w, f);
+      // helipad
+      ellipse(ctx, 0, (f.bt + f.ft) / 2, 16, 8);
+      paint(ctx, '#C9BFAE', 0.7);
+      stroke(ctx, [-8, (f.bt + f.ft) / 2, 8, (f.bt + f.ft) / 2], 1.4, PALETTE.awningAlt, rng, 0.1);
+      stroke(ctx, [0, (f.bt + f.ft) / 2 - 5, 0, (f.bt + f.ft) / 2 + 5], 1.4, PALETTE.awningAlt, rng, 0.1);
+      rect(ctx, -w / 2, f.ft, w, f.fb - f.ft, rng, 0.5);
+      paint(ctx, wall, 1.15);
+      // red cross plaque
+      rect(ctx, -14, f.ft + 6, 28, 18, rng, 0.25);
+      paint(ctx, '#F2EBE0', 0.9);
+      rect(ctx, -3, f.ft + 8, 6, 14, rng, 0.15);
+      paint(ctx, PALETTE.awningAlt, 0.8);
+      rect(ctx, -8, f.ft + 12, 16, 6, rng, 0.15);
+      paint(ctx, PALETTE.awningAlt, 0.8);
+      const rows = 3;
+      const cols = 6;
+      const top = f.ft + 30;
+      const bottom = f.fb - 18;
+      const rowH = (bottom - top) / rows;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const wx = -w / 2 + 10 + c * ((w - 20) / cols);
+          windowPane(ctx, wx, top + r * rowH, (w - 20) / cols - 7, rowH - 5, rng, wall);
+        }
+      }
+      rect(ctx, -16, f.fb - 18, 32, 16, rng, 0.25);
+      paint(ctx, '#5A7A8A', 0.9);
+    },
+  };
+}
+
+function churchSpec(v) {
+  const w = 80;
+  const d = 100;
+  const H = 56;
+  const spire = v ? 70 : 90;
+  return {
+    x0: -w / 2 - 8,
+    y0: -(H + spire) * HS - 6,
+    x1: w / 2 + 30,
+    y1: (d / 2) * T + 18,
+    draw(ctx, rng) {
+      boxShadow(ctx, w, d, H + 20, rng);
+      const wall = v ? '#D6CCB8' : '#E8DCC8';
+      const f = faces(d, H);
+      rect(ctx, -w / 2, f.ft, w, f.fb - f.ft, rng, 0.45);
+      paint(ctx, wall, 1.1);
+      // nave windows
+      for (const x of [-22, 0, 22]) {
+        ctx.beginPath();
+        ctx.moveTo(x - 6, f.ft + 28);
+        ctx.lineTo(x - 6, f.ft + 10);
+        ctx.arc(x, f.ft + 10, 6, Math.PI, 0);
+        ctx.lineTo(x + 6, f.ft + 28);
+        ctx.closePath();
+        paint(ctx, PALETTE.window, 0.8);
+      }
+      rect(ctx, -8, f.fb - 20, 16, 18, rng, 0.25);
+      paint(ctx, PALETTE.wood, 0.9);
+      // pitched roof
+      const ridge = -(H + 22) * HS;
+      pitchedRoof(ctx, rng, w, d, 4, f.ft + 2, ridge, f.bt, '#7A5548', false);
+      // tower + spire
+      rect(ctx, -12, ridge - spire * HS + 20, 24, spire * HS - 8, rng, 0.35);
+      paint(ctx, shade(wall, 0.95), 1);
+      windowPane(ctx, -5, ridge - 10, 10, 12, rng, wall);
+      poly(ctx, [-16, ridge - spire * HS + 22, 16, ridge - spire * HS + 22, 0, ridge - spire * HS - 8], rng, 0.3);
+      paint(ctx, '#5E6E78', 1);
+    },
+  };
+}
+
+function skyscraperSpec(v) {
+  // Several heights/shapes: glass tower, stepped art-deco, needle, slab, heli, crown.
+  const profiles = [
+    { w: 70, d: 70, H: 220, top: 'flat' },
+    { w: 78, d: 64, H: 200, top: 'step' },
+    { w: 56, d: 56, H: 260, top: 'needle' },
+    { w: 86, d: 72, H: 180, top: 'tank' },
+    { w: 64, d: 80, H: 240, top: 'heli' },
+    { w: 74, d: 74, H: 210, top: 'crown' },
+  ];
+  const p = profiles[v % profiles.length];
+  const { w, d, H, top } = p;
+  const walls = ['#A9B5B6', '#D6CCB8', '#8FA3A8', '#C4B49A', '#B8C4C0', '#9AA8A0'];
+  const tiers =
+    top === 'step'
+      ? [
+          { h: 0.55, s: 1 },
+          { h: 0.28, s: 0.78 },
+          { h: 0.17, s: 0.55 },
+        ]
+      : top === 'crown'
+        ? [
+            { h: 0.78, s: 1 },
+            { h: 0.22, s: 0.68 },
+          ]
+        : [{ h: 1, s: 1 }];
+  return {
+    x0: -w / 2 - 10,
+    y0: -(H + 48) * HS - 4,
+    x1: w / 2 + 42,
+    y1: (d / 2) * T + 22,
+    draw(ctx, rng) {
+      boxShadow(ctx, w + 6, d, H, rng);
+      const wall = walls[v % walls.length];
+      const glass = v % 2 === 0;
+      let raised = 0;
+      for (let ti = 0; ti < tiers.length; ti++) {
+        const th = H * tiers[ti].h;
+        const s = tiers[ti].s;
+        const tw = w * s;
+        const td = d * s;
+        const f = faces(td, th, -raised);
+        rect(ctx, -tw / 2, f.bt, tw, f.ft - f.bt, rng, 0.4);
+        paint(ctx, glass ? '#8FA3A8' : '#BDAF98', 1);
+        rect(ctx, -tw / 2, f.ft, tw, f.fb - f.ft, rng, 0.4);
+        paint(ctx, wall, 1.15);
+        wash(ctx, shade(wall, 0.82), 0.2, -tw / 2, f.ft, tw, f.fb - f.ft, rng, 3);
+        const rows = Math.max(3, (th / 16) | 0);
+        const cols = Math.max(3, (tw / 12) | 0);
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const wx = -tw / 2 + 4 + c * ((tw - 8) / cols);
+            const wy = f.ft + 3 + r * ((f.fb - f.ft - 6) / rows);
+            const ww = (tw - 8) / cols - 3.5;
+            const wh = (f.fb - f.ft - 6) / rows - 2.5;
+            if (glass) {
+              rect(ctx, wx, wy, ww, wh, rng, 0.12);
+              paint(ctx, shade(PALETTE.window, 0.95 + (c % 2) * 0.08), 0.55);
+            } else if (r % 2 === 0) {
+              windowPane(ctx, wx, wy, ww, wh, rng, wall);
+            }
+          }
+        }
+        raised += th;
+      }
+      const tipY = -H * HS;
+      if (top === 'needle') {
+        stroke(ctx, [0, tipY + 8, 0, tipY - 36], 2.2, '#5E6E78', rng, 0.12);
+        poly(ctx, [-6, tipY + 8, 6, tipY + 8, 0, tipY - 10], rng, 0.2);
+        paint(ctx, '#7A5548', 0.9);
+      } else if (top === 'tank') {
+        rect(ctx, -12, tipY + 4, 18, 14, rng, 0.25);
+        paint(ctx, '#8A6B4A', 0.85);
+        ellipse(ctx, -3, tipY + 4, 9, 3.2);
+        paint(ctx, '#A07F5C', 0.75);
+      } else if (top === 'heli') {
+        ellipse(ctx, 0, tipY + 10, 18, 8);
+        paint(ctx, '#C9BFAE', 0.75);
+        stroke(ctx, [-10, tipY + 10, 10, tipY + 10], 1.5, PALETTE.mustard, rng, 0.1);
+        stroke(ctx, [0, tipY + 5, 0, tipY + 15], 1.5, PALETTE.mustard, rng, 0.1);
+      } else if (top === 'crown' || top === 'step') {
+        poly(ctx, [-w * 0.22, tipY + 6, w * 0.22, tipY + 6, 0, tipY - 16], rng, 0.25);
+        paint(ctx, '#5E6E78', 1);
+      } else {
+        rect(ctx, -10, tipY + 2, 14, 10, rng, 0.2);
+        paint(ctx, '#C9C1B3', 0.7);
+      }
+      const base = faces(d, 18);
+      rect(ctx, -10, base.fb - 16, 20, 14, rng, 0.25);
+      paint(ctx, glass ? '#5A7A8A' : PALETTE.wood, 0.9);
+    },
+  };
+}
+
 function houseSpec(v) {
   const w = 92;
   const d = 66;
-  const H = 30;
+  const H = 34;
   const R = 22;
   const walls = [PALETTE.plaster, '#B97A5E', '#E2D3B8', PALETTE.plasterAlt, '#D2BC98', '#B8C4C0'];
   const roofs = ['#A85A44', '#5E6E78', '#7A5548', '#B86B52', '#6E7A58', '#8A8378'];
   const style = ['gable', 'gable', 'hip', 'hip', 'dormer', 'flat'][v];
   return {
     x0: -w / 2 - 8,
-    y0: -50,
+    y0: -56,
     x1: w / 2 + 30,
     y1: d / 2 * T + 18,
     draw(ctx, rng) {
@@ -1297,12 +1781,12 @@ const SHOP_GOODS = {
 function shopSpec(v, sign) {
   const w = 112;
   const d = 80;
-  const H = 40;
+  const H = 52;
   const walls = [PALETTE.plaster, '#D9C6A8', '#B8C4C0', '#E2D3B8', '#C8A994', '#D8CCB8'];
   const awnings = [PALETTE.awning, PALETTE.awningAlt, PALETTE.awningGold, '#7A5A6A', '#5A7A8A', PALETTE.brick];
   return {
     x0: -w / 2 - 6,
-    y0: -78,
+    y0: -92,
     x1: w / 2 + 30,
     y1: d / 2 * T + 18,
     draw(ctx, rng) {
@@ -1439,11 +1923,11 @@ function shopSpec(v, sign) {
 function buildingSpec(v, sign) {
   const w = 140;
   const d = 110;
-  const H = 76;
+  const H = 118;
   const walls = ['#D6CCB8', '#B97A5E', '#E2D3B8', '#A9B5B6'];
   return {
     x0: -w / 2 - 6,
-    y0: -128,
+    y0: -176,
     x1: w / 2 + 50,
     y1: d / 2 * T + 30,
     draw(ctx, rng) {

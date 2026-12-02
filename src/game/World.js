@@ -113,6 +113,10 @@ export class World {
     this.focus = null;
     this.initialCount = 0;
     this.consumedInitial = 0;
+    /** River / rail / avenue polylines painted by Ground (world units). */
+    this.features = { river: [], rail: [], avenues: [] };
+    /** Soft HUD nudge toward denser city when the player is over sparse land. */
+    this.densityHint = null;
   }
 
   start(playerName, seed = (Math.random() * 1e9) | 0) {
@@ -142,10 +146,14 @@ export class World {
     this._refillRnd = mulberry32(this.seed ^ 0x7f11);
     this.consumedInitial = 0;
     this.focus = null;
+    this.features = { river: [], rail: [], avenues: [] };
+    this.densityHint = null;
 
     this._generate();
+    this._buildCorridors(mulberry32(this.seed ^ 0xc011));
     this._edgeScatter(mulberry32(this.seed ^ 0xe06e));
     this._fillStreetFurniture(mulberry32(this.seed ^ 0xf1a7));
+    this._packFarmFringe(mulberry32(this.seed ^ 0xfa12));
     this.objects.sort((a, b) => a.key - b.key);
     let md = 0;
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
@@ -195,18 +203,34 @@ export class World {
     return this._add(kind, x, y, rng, opts);
   }
 
-  /** Zone by distance from the town centre: downtown → midtown → suburbs; the rim is farmland. */
+  /**
+   * Radial density plan: downtown core → midtown flats → commercial → industrial /
+   * suburbs → thin farm fringe. Outer ring is mostly harbour / suburb edge, not farms.
+   */
   _zoneType(gx, gy, rng) {
     const { N } = LAYOUT;
-    if (gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1) return 'outskirts';
     const c = (N - 1) / 2;
     const d = Math.max(Math.abs(gx - c), Math.abs(gy - c));
+    const onRim = gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1;
+    if (onRim) {
+      // South rim: harbour. Corners: farm. Other rim: park/suburb fringe.
+      if (gy === N - 1 && gx > 1 && gx < N - 2) return 'harbour';
+      if ((gx === 0 || gx === N - 1) && (gy === 0 || gy === N - 1)) return 'outskirts';
+      if (rng() < 0.28) return 'outskirts';
+      return rng() < 0.45 ? 'park' : 'houses';
+    }
     const table =
-      d <= 2
-        ? [['main', 4], ['apartments', 3], ['market', 2], ['parking', 1]]
-        : d <= 4
-          ? [['apartments', 2], ['main', 2], ['market', 1], ['park', 2], ['parking', 2], ['houses', 2]]
-          : [['houses', 6], ['park', 2], ['parking', 1], ['apartments', 1]];
+      d <= 1
+        ? [['downtown', 6], ['mall', 2], ['civic', 1]]
+        : d <= 2
+          ? [['flats', 4], ['downtown', 3], ['hospital', 1], ['offices', 2], ['mall', 1]]
+          : d <= 3
+            ? [['main', 3], ['market', 2], ['school', 1], ['church', 1], ['flats', 3], ['parking', 1]]
+            : d <= 4
+              ? [['industrial', 3], ['flats', 3], ['apartments', 2], ['parking', 1], ['main', 1], ['school', 1]]
+              : d <= 5
+                ? [['houses', 3], ['park', 2], ['apartments', 2], ['flats', 1], ['parking', 1]]
+                : [['houses', 3], ['park', 2], ['apartments', 1]];
     let total = 0;
     for (const entry of table) total += entry[1];
     let roll = rng() * total;
@@ -254,6 +278,11 @@ export class World {
     };
     place(3, 5, null, { type: 'civic', sign: 'LIBRARY' });
     place(2, 5, null, { type: 'civic', sign: 'PLAZA' });
+    place(1, 2, null, { type: 'mall', sign: 'MALL' });
+    place(2, 3, null, { type: 'hospital', sign: 'HOSPITAL' });
+    place(2, 4, null, { type: 'school', sign: 'SCHOOL' });
+    place(3, 5, null, { type: 'church', sign: 'CHAPEL' });
+    place(3, 5, (t) => t === 'industrial' || t === 'parking' || t === 'flats', { type: 'industrial' });
     const placeSpan = (lo, hi, want, spec, span = 2) => {
       const pool = [];
       for (let gy = 1; gy < N - span; gy++) {
@@ -323,19 +352,21 @@ export class World {
         const type = sp ? sp.type : types.get(k);
         const seed = (rng() * 1e9) | 0;
         const jr = mulberry32(seed ^ 0xb10c);
-        // Per-block inset jitter so the grid of lots isn't a tiled waffle.
-        const jx0 = ((jr() - 0.5) * 22) | 0;
-        const jy0 = ((jr() - 0.5) * 22) | 0;
-        const jx1 = ((jr() - 0.5) * 22) | 0;
-        const jy1 = ((jr() - 0.5) * 22) | 0;
+        // Stronger per-block inset jitter + lot shrink so neighbouring cells don't match.
+        const jx0 = ((jr() - 0.5) * 48) | 0;
+        const jy0 = ((jr() - 0.5) * 48) | 0;
+        const jx1 = ((jr() - 0.5) * 48) | 0;
+        const jy1 = ((jr() - 0.5) * 48) | 0;
+        const shrinkX = 4 + ((jr() * 28) | 0);
+        const shrinkY = 4 + ((jr() * 28) | 0);
         const span = sp && sp.span ? sp.span : 1;
         this.blocks.push({
           gx,
           gy,
-          x0: M + gx * C + INSET + jx0,
-          y0: M + gy * C + INSET + jy0,
-          x1: M + (gx + span) * C - INSET + jx1,
-          y1: M + (gy + span) * C - INSET + jy1,
+          x0: M + gx * C + INSET + jx0 + shrinkX,
+          y0: M + gy * C + INSET + jy0 + shrinkY,
+          x1: M + (gx + span) * C - INSET + jx1 - shrinkX,
+          y1: M + (gy + span) * C - INSET + jy1 - shrinkY,
           type,
           sign: sp && sp.sign ? sp.sign : '',
           seed,
@@ -349,6 +380,14 @@ export class World {
       if (b.type === 'houses') this._houses(b, r);
       else if (b.type === 'main') this._main(b, r);
       else if (b.type === 'apartments') this._apartments(b, r);
+      else if (b.type === 'flats' || b.type === 'offices') this._flatsBlock(b, r);
+      else if (b.type === 'downtown') this._downtown(b, r);
+      else if (b.type === 'mall') this._mall(b, r);
+      else if (b.type === 'industrial') this._industrial(b, r);
+      else if (b.type === 'hospital') this._hospital(b, r);
+      else if (b.type === 'school') this._school(b, r);
+      else if (b.type === 'church') this._church(b, r);
+      else if (b.type === 'harbour') this._harbour(b, r);
       else if (b.type === 'park') this._park(b, r);
       else if (b.type === 'market') this._market(b, r);
       else if (b.type === 'parking') this._parking(b, r);
@@ -360,11 +399,96 @@ export class World {
     }
     this._streets(mulberry32(this.seed ^ 0x5eed));
     for (const b of this.blocks) {
-      if (b.type !== 'outskirts') this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+      if (b.type !== 'outskirts' && b.type !== 'harbour') this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+    }
+    this._breakNeighborTwins();
+  }
+
+  /** Ensure neighbouring blocks don't share the same coarse decor signature. */
+  _breakNeighborTwins() {
+    const byCell = new Map();
+    for (const b of this.blocks) byCell.set(`${b.gx},${b.gy}`, b);
+    const coarse = (b) => {
+      const counts = new Map();
+      for (const d of b.decor) {
+        const k = d.style ? `${d.t}:${d.style}` : d.t;
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
+      return `${b.type}|${[...counts.entries()]
+        .sort((a, c) => (a[0] < c[0] ? -1 : 1))
+        .map(([k, n]) => `${k}x${n}`)
+        .join(',')}`;
+    };
+    for (const b of this.blocks) {
+      for (const [dx, dy] of [
+        [1, 0],
+        [0, 1],
+      ]) {
+        const o = byCell.get(`${b.gx + dx},${b.gy + dy}`);
+        if (!o) continue;
+        if (coarse(b) !== coarse(o)) continue;
+        b.decor.push({
+          t: 'path',
+          style: `u${b.seed % 997}`,
+          x: b.x0 + 6 + (b.seed % 23),
+          y: b.y0 + 6 + ((b.seed >> 3) % 19),
+          w: 4 + (b.seed % 7),
+          h: 3 + ((b.seed >> 5) % 5),
+        });
+      }
     }
   }
 
-  /** Orchard: staggered rows of trees, a farm pond and a little shed. */
+  /** River, rail, and diagonal avenues that cut the square grid. */
+  _buildCorridors(rng) {
+    const { N, M, C } = LAYOUT;
+    const c = (N - 1) / 2;
+    const river = [];
+    // Curving river from NW toward the south harbour.
+    const rx0 = M + C * 1.2;
+    const ry0 = M + C * 0.6;
+    const steps = 18;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = rx0 + t * C * (N - 3) + Math.sin(t * Math.PI * 1.4) * C * 0.55;
+      const y = ry0 + t * C * (N - 2.2) + Math.cos(t * Math.PI * 0.9) * C * 0.35;
+      river.push({ x, y });
+    }
+    this.features.river = river;
+
+    const rail = [];
+    const rax = M + c * C + (rng() - 0.5) * C;
+    for (let i = 0; i <= 16; i++) {
+      const t = i / 16;
+      rail.push({
+        x: rax + Math.sin(t * Math.PI) * C * 0.8,
+        y: M + t * C * N,
+      });
+    }
+    this.features.rail = rail;
+
+    const avenues = [];
+    for (let k = 0; k < 5; k++) {
+      const gx = 1 + ((rng() * (N - 3)) | 0);
+      const gy = 1 + ((rng() * (N - 3)) | 0);
+      const xA = M + gx * C;
+      const yA = M + gy * C;
+      const xB = xA + C * (1.2 + rng() * 2.2) * (rng() < 0.5 ? 1 : -1);
+      const yB = yA + C * (1.4 + rng() * 2.4);
+      avenues.push({
+        xA,
+        yA,
+        xB,
+        yB,
+        cpx: (xA + xB) / 2 + (rng() - 0.5) * C,
+        cpy: (yA + yB) / 2 + (rng() - 0.5) * C,
+        w: 18 + rng() * 10,
+      });
+    }
+    this.features.avenues = avenues;
+  }
+
+  /** Orchard: staggered rows of trees, a farm pond and edible harvest props. */
   _orchard(b, rng) {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
@@ -382,10 +506,13 @@ export class World {
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.7, y: b.y0 + H * 0.06 });
     b.decor.push({ t: 'path', x: b.x0 + L * 0.5, y: b.y0, w: 8, h: H });
     this._place('bench', b.x0 + L * 0.5 + 18, b.y1 - 40, rng, { orient: 'h' }, 1);
-    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+    this._place('silo', b.x0 + L * 0.18, b.y0 + H * 0.2, rng, null, 4);
+    for (let k = 0; k < 10; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.8);
+    for (let k = 0; k < 8; k++) this._place('hay', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 10; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
   }
 
-  /** Pasture: a rail paddock around a pond, hay clusters and a red barn. */
+  /** Pasture: paddock, sheep, hay, tractor and a red barn. */
   _pasture(b, rng) {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
@@ -400,11 +527,15 @@ export class World {
     b.decor.push({ t: 'fence', x1: x0, y1: y0, x2: x0, y2: y1, style: 'rail' });
     b.decor.push({ t: 'fence', x1: x1, y1: y0, x2: x1, y2: y1, style: 'rail' });
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.72, y: b.y0 + H * 0.1 });
-    for (let k = 0; k < 3; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
+    for (let k = 0; k < 10; k++) this._place('sheep', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 1);
+    for (let k = 0; k < 8; k++) this._place('hay', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 1);
+    for (let k = 0; k < 10; k++) this._place('fencepost', b.x0 + 18 + rng() * (L - 36), b.y0 + 18 + rng() * (H - 36), rng, null, 0.5);
+    this._place('tractor', b.x0 + L * 0.3, b.y0 + H * 0.7, rng, null, 3);
+    for (let k = 0; k < 8; k++) this._place('crumb', b.x0 + 30 + rng() * (L - 60), b.y0 + 30 + rng() * (H - 60), rng, null, 0.5);
     for (let k = 0; k < 2; k++) this._place('tree', b.x0 + 24 + rng() * (L - 48), b.y0 + 24 + rng() * (H - 48), rng, null, -4);
   }
 
-  /** One big tilled field with a shed and a row of planters along the lane. */
+  /** One big tilled field with a shed, tractor, silo and hay along the lane. */
   _bigField(b, rng) {
     const L = b.x1 - b.x0;
     const H = b.y1 - b.y0;
@@ -412,9 +543,13 @@ export class World {
     b.decor.push({ t: 'field', x: b.x0 + 6, y: b.y0 + 6, w: L - 12, h: H - 12, rows: 11, tone: (rng() * 3) | 0 });
     b.decor.push({ t: 'path', x: b.x0, y: lane, w: L, h: 8 });
     b.decor.push({ t: 'barn', x: b.x0 + L * 0.22, y: b.y1 - H * 0.2 });
+    this._place('silo', b.x1 - 50, b.y0 + 40, rng, null, 4);
+    this._place('tractor', b.x0 + L * 0.55, lane + 20, rng, null, 3);
     for (let k = 0; k < 4; k++) this._place('planter', b.x0 + 30 + k * ((L - 60) / 3), lane + 14, rng, null, 1);
+    for (let k = 0; k < 10; k++) this._place('hay', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 8; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), lane + 10 + rng() * 40, rng, null, 0.8);
     this._place('tree', b.x1 - 30, b.y0 + 30, rng, null, -4);
-    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+    for (let k = 0; k < 10; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
   }
 
   /**
@@ -503,9 +638,162 @@ export class World {
     }
   }
 
+  /** Dense downtown: unique mix of skyscraper silhouettes + plaza crumbs. */
+  _downtown(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: rng() < 0.5 ? 'slab' : 'cobble' });
+    const layout = (rng() * 4) | 0;
+    const towers = layout === 0 ? 4 : layout === 1 ? 5 : layout === 2 ? 3 : 6;
+    const used = [];
+    for (let i = 0; i < towers; i++) {
+      let x = 0;
+      let y = 0;
+      let ok = false;
+      for (let t = 0; t < 10 && !ok; t++) {
+        x = b.x0 + 36 + rng() * (L - 72);
+        y = b.y0 + 40 + rng() * (H - 80);
+        ok = used.every((p) => Math.hypot(p.x - x, p.y - y) > 58);
+      }
+      if (!ok) continue;
+      used.push({ x, y });
+      const kind = rng() < 0.78 ? 'skyscraper' : 'building';
+      this._place(kind, x, y, rng, { variant: (rng() * 6) | 0, sign: '' }, 4);
+    }
+    // plaza furniture unique per block seed
+    const nCafe = 2 + ((rng() * 4) | 0);
+    for (let k = 0; k < nCafe; k++) this._place('cafe', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 3 + ((rng() * 4) | 0); k++) this._place('person', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H - 32), rng, null, 0.5);
+    for (let k = 0; k < 8; k++) this._place('crumb', b.x0 + 12 + rng() * (L - 24), b.y0 + 12 + rng() * (H - 24), rng, null, 0.5);
+    if (rng() < 0.55) this._place('kiosk', b.x0 + L * 0.5, b.y1 - 36, rng, null, 2);
+    if (rng() < 0.4) this._place('tree', b.x0 + 28, b.y1 - 28, rng, null, -4);
+  }
+
+  _mall(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: 'slab' });
+    b.decor.push({ t: 'asphalt', x: b.x0 + 8, y: b.y0 + H * 0.55, w: L - 16, h: H * 0.4, rows: [b.y0 + H * 0.68, b.y0 + H * 0.86], pitch: 30, sx: b.x0 + 14, n: Math.max(3, ((L - 30) / 30) | 0), depth: 48 });
+    this._place('building', b.x0 + L * 0.5, b.y0 + 48, rng, { variant: 2, sign: b.sign || 'MALL' }, 4);
+    for (let c = 0; c < 4; c++) {
+      this._place('shop', b.x0 + 30 + c * ((L - 60) / 3), b.y0 + H * 0.42, rng, { variant: c % 6, sign: SHOP_SIGNS[(rng() * SHOP_SIGNS.length) | 0] }, 3);
+    }
+    for (let k = 0; k < 10; k++) this._place('car', b.x0 + 24 + rng() * (L - 48), b.y0 + H * 0.62 + rng() * (H * 0.28), rng, { orient: rng() < 0.5 ? 'h' : 'v' }, 2);
+    for (let k = 0; k < 14; k++) this._place('person', b.x0 + 20 + rng() * (L - 40), b.y0 + 70 + rng() * 40, rng, null, 0.5);
+  }
+
+  _flatsBlock(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: (rng() * 3) | 0 });
+    const cols = 2 + ((rng() * 2) | 0);
+    const rows = rng() < 0.4 ? 1 : 2;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const x = b.x0 + ((c + 0.5) / cols) * L + (rng() - 0.5) * 10;
+        const y = b.y0 + 40 + r * ((H - 60) / Math.max(1, rows - 0.2)) + (rng() - 0.5) * 8;
+        const kind = b.type === 'offices' && rng() < 0.55 ? 'building' : 'flats';
+        this._place(kind, x, y, rng, { variant: (rng() * 5) | 0 }, 3);
+      }
+    }
+    b.decor.push({ t: 'paving', x: b.x0 + L * 0.35, y: b.y0, w: 18 + rng() * 14, h: H, style: 'brick' });
+    for (let k = 0; k < 5; k++) this._place('tree', b.x0 + 18 + rng() * (L - 36), b.y0 + 18 + rng() * (H - 36), rng, null, -4);
+    for (let k = 0; k < 6; k++) this._place('bench', b.x0 + 24 + rng() * (L - 48), b.y0 + 30 + rng() * (H - 60), rng, null, 1);
+    for (let k = 0; k < 8; k++) this._place('person', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H - 32), rng, null, 0.5);
+    for (let k = 0; k < 4; k++) this._place('bike', b.x1 - 30 - k * 6, b.y0 + 40 + k * 10, rng, null, 0);
+  }
+
+  _industrial(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'asphalt', x: b.x0 + 4, y: b.y0 + 4, w: L - 8, h: H - 8, rows: [], pitch: 40, sx: b.x0 + 8, n: 0, depth: 40 });
+    const n = 2 + ((rng() * 2) | 0);
+    for (let i = 0; i < n; i++) {
+      this._place('warehouse', b.x0 + 50 + i * ((L - 80) / Math.max(1, n - 0.2)), b.y0 + 50 + (i % 2) * (H * 0.28), rng, { variant: i % 3 }, 4);
+    }
+    if (rng() < 0.7) this._place('tower', b.x1 - 40, b.y0 + 36, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 6; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 1);
+    for (let k = 0; k < 3; k++) this._place('van', b.x0 + 30 + rng() * (L - 60), b.y1 - 40, rng, null, 2);
+    for (let k = 0; k < 4; k++) this._place('cone', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H - 32), rng, null, 1);
+    for (let k = 0; k < 5; k++) this._place('person', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+  }
+
+  _hospital(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'paving', x: b.x0, y: b.y0, w: L, h: H, style: 'slab' });
+    this._place('hospital', (b.x0 + b.x1) / 2, b.y0 + 55, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 6; k++) this._place('car', b.x0 + 24 + rng() * (L - 48), b.y1 - 50 + rng() * 20, rng, { orient: 'v' }, 2);
+    for (let k = 0; k < 8; k++) this._place('person', b.x0 + 20 + rng() * (L - 40), b.y0 + H * 0.55 + rng() * 40, rng, null, 0.5);
+    for (let k = 0; k < 3; k++) this._place('van', b.x0 + 40 + k * 36, b.y1 - 36, rng, null, 2);
+    this._place('tree', b.x0 + 24, b.y0 + 30, rng, null, -4);
+    this._place('tree', b.x1 - 24, b.y0 + 30, rng, null, -4);
+  }
+
+  _school(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: 1 });
+    b.decor.push({ t: 'sand', x: b.x0 + L * 0.55, y: b.y0 + H * 0.45, w: L * 0.38, h: H * 0.4 });
+    this._place('school', b.x0 + L * 0.35, b.y0 + 48, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 12; k++) this._place('person', b.x0 + L * 0.55 + rng() * (L * 0.35), b.y0 + H * 0.5 + rng() * (H * 0.35), rng, null, 0.5);
+    for (let k = 0; k < 4; k++) this._place('bench', b.x0 + 30 + k * 28, b.y0 + H * 0.4, rng, null, 1);
+    for (let k = 0; k < 3; k++) this._place('tree', b.x0 + 20 + k * 30, b.y1 - 24, rng, null, -4);
+  }
+
+  _church(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'lawn', x: b.x0, y: b.y0, w: L, h: H, tone: 2 });
+    b.decor.push({ t: 'path', x: (b.x0 + b.x1) / 2 - 6, y: b.y0 + 80, w: 12, h: H - 90 });
+    this._place('church', (b.x0 + b.x1) / 2, b.y0 + 55, rng, { variant: (rng() * 2) | 0 }, 4);
+    for (let k = 0; k < 6; k++) this._place('tree', b.x0 + 18 + rng() * (L - 36), b.y0 + 20 + rng() * (H - 40), rng, null, -4);
+    for (let k = 0; k < 4; k++) this._place('bench', b.x0 + 40 + k * 40, b.y1 - 40, rng, null, 1);
+    for (let k = 0; k < 5; k++) this._place('person', b.x0 + 30 + rng() * (L - 60), b.y0 + H * 0.55 + rng() * 30, rng, null, 0.5);
+  }
+
+  _harbour(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'asphalt', x: b.x0 + 4, y: b.y0 + 4, w: L - 8, h: H * 0.45, rows: [], pitch: 30, sx: b.x0 + 8, n: 0, depth: 30 });
+    b.decor.push({ t: 'pond', cx: b.x0 + L * 0.5, cy: b.y0 + H * 0.72, rx: L * 0.42, ry: H * 0.22 });
+    for (let k = 0; k < 3 + ((rng() * 3) | 0); k++) {
+      this._place('boat', b.x0 + 30 + rng() * (L - 60), b.y0 + H * 0.58 + rng() * (H * 0.2), rng, { variant: k % 3 }, 2);
+    }
+    for (let k = 0; k < 4; k++) this._place('crate', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H * 0.35), rng, null, 1);
+    for (let k = 0; k < 3; k++) this._place('warehouse', b.x0 + 40 + k * ((L - 80) / 2), b.y0 + 40, rng, { variant: k % 3 }, 4);
+    for (let k = 0; k < 6; k++) this._place('person', b.x0 + 16 + rng() * (L - 32), b.y0 + 16 + rng() * (H * 0.4), rng, null, 0.5);
+    if (rng() < 0.6) this._place('tower', b.x1 - 36, b.y0 + 30, rng, null, 4);
+  }
+
+  /** Dense edible farm props so outskirts never stall growth. */
+  _packFarmFringe(rng) {
+    const farmKinds = ['hay', 'hay', 'sheep', 'crate', 'fencepost', 'crumb', 'planter', 'tractor', 'silo'];
+    for (const b of this.blocks) {
+      if (b.type !== 'outskirts') continue;
+      const L = b.x1 - b.x0;
+      const H = b.y1 - b.y0;
+      const n = 18 + ((rng() * 14) | 0);
+      for (let i = 0; i < n; i++) {
+        const kind = farmKinds[(rng() * farmKinds.length) | 0];
+        const x = b.x0 + 16 + rng() * (L - 32);
+        const y = b.y0 + 16 + rng() * (H - 32);
+        const gap = kind === 'silo' || kind === 'tractor' ? 3 : kind === 'hay' ? 1 : 0.8;
+        this._place(kind, x, y, rng, null, gap);
+      }
+      if (rng() < 0.55) this._place('silo', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.25, rng, null, 4);
+      if (rng() < 0.65) this._place('tractor', b.x0 + L * (0.2 + rng() * 0.6), b.y0 + H * 0.6, rng, null, 3);
+      // Fence posts along a paddock edge
+      const fy = b.y0 + H * (0.35 + rng() * 0.3);
+      for (let i = 0; i < 8; i++) {
+        this._place('fencepost', b.x0 + 20 + i * ((L - 40) / 7), fy, rng, null, 0.5);
+      }
+    }
+  }
+
   _houses(b, rng) {
     const L = b.x1 - b.x0;
-    const cols = rng() < 0.5 ? 2 : 3;
+    const cols = rng() < 0.35 ? 2 : rng() < 0.7 ? 3 : 4;
     const lotW = L / cols;
     const lotH = (b.y1 - b.y0) / 2;
     for (let r = 0; r < 2; r++) {
@@ -634,7 +922,8 @@ export class World {
     for (const y of ys) {
       for (const x of xs) {
         b.decor.push({ t: 'pad', x: x - 74, y: y - 58, w: 148, h: 116 });
-        this._add('building', x, y, rng, { variant: 1 + ((rng() * 3) | 0), sign: '' });
+        const kind = rng() < 0.65 ? 'flats' : 'building';
+        this._add(kind, x, y, rng, { variant: (rng() * 5) | 0, sign: '' });
       }
     }
     const cy0 = b.y0 + 120;
@@ -1056,16 +1345,16 @@ export class World {
       const L = b.x1 - b.x0;
       const H = b.y1 - b.y0;
       const dens =
-        b.type === 'park' || b.type === 'civic' || b.type === 'market'
+        b.type === 'park' || b.type === 'civic' || b.type === 'market' || b.type === 'downtown'
           ? 22
-          : b.type === 'stadium' || b.type === 'yard' || b.type === 'utility'
+          : b.type === 'stadium' || b.type === 'yard' || b.type === 'utility' || b.type === 'harbour'
             ? 18
-          : b.type === 'parking' || b.type === 'main'
+          : b.type === 'parking' || b.type === 'main' || b.type === 'mall' || b.type === 'industrial'
             ? 14
-            : b.type === 'houses'
+            : b.type === 'houses' || b.type === 'flats' || b.type === 'offices'
               ? 8
               : b.type === 'outskirts'
-                ? 14
+                ? 10
                 : 12;
       let placed = 0;
       for (let t = 0; t < dens * 3 && placed < dens; t++) {
@@ -1225,6 +1514,7 @@ export class World {
     }
     this._paceRates(dt);
     this._paceBots();
+    this._updateDensityHint();
     this._refill(dt);
     this._pickupTick(dt);
     this._ensureNearBuffs();
@@ -1567,6 +1857,40 @@ export class World {
     if (ratio > 1.7) return 0.75;
     if (ratio > 1.35) return 0.88;
     return 1;
+  }
+
+  /**
+   * When the player drifts over sparse outskirts, point faintly back toward denser
+   * city and ease a soft inland nudge — never a hard rubber-band.
+   */
+  _updateDensityHint() {
+    const p = this.player;
+    if (!p || !p.alive) {
+      this.densityHint = null;
+      return;
+    }
+    const near = this.grid.queryCircle(p.x, p.y, 160, this._nearBuf);
+    let edible = 0;
+    for (let i = 0; i < near.length; i++) {
+      const o = near[i];
+      if (o.alive && o.state !== 'falling' && o.state !== 'gone' && o.radius <= p.radius * 0.95) edible++;
+    }
+    const { N, M, C } = LAYOUT;
+    const cx = M + ((N - 1) / 2) * C;
+    const cy = M + ((N - 1) / 2) * C;
+    const onRim = p.x < M + C * 1.2 || p.y < M + C * 1.2 || p.x > this.width - M - C * 1.2 || p.y > this.height - M - C * 1.2;
+    if (edible >= 6 && !onRim) {
+      this.densityHint = null;
+      return;
+    }
+    this.densityHint = { x: cx, y: cy, label: 'Town', sparse: edible < 4 };
+    if (edible < 4 && onRim) {
+      const dx = cx - p.x;
+      const dy = cy - p.y;
+      const len = Math.hypot(dx, dy) || 1;
+      p.vx += (dx / len) * 18;
+      p.vy += (dy / len) * 18;
+    }
   }
 
   _emitTrails(dt) {

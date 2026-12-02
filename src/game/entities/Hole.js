@@ -127,7 +127,8 @@ export class Hole {
   }
 
   maxSpeed() {
-    let s = clamp(250 - this.radius * 0.45, 115, 250);
+    // ~30% slower than the old 250→115 curve; slows further as the hole grows.
+    let s = clamp(172 - this.radius * 0.55, 78, 172);
     if (this._speedUntil > this._now) s *= POWERUPS.speed.mult;
     return s;
   }
@@ -136,14 +137,16 @@ export class Hole {
     const s = scale < 0 ? 0 : scale;
     // Calibrated to real-browser humans (prior sim was ~3–4× too fast vs playtest).
     // Target: obviously bigger by 8s, cars ~15–20s, houses ~45–50s.
+    // Late game: tiny props give diminishing returns — bigger bites needed to keep growing.
     const r = this.targetRadius;
-    const scoreMul = r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.12 : 0.9;
-    this.score += Math.round(mass * scoreMul * s);
-    // Thresholds carry most of the car/house timing; ease is a modest lift vs the
-    // overcorrection so dense spawn snacks feel rewarding without instant tiers.
-    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.15 : r < 85 ? 0.1 : 0.06;
+    const massNeed = Math.max(1, r * 0.2);
+    const massFactor = mass >= massNeed ? 1 : 0.32 + 0.68 * (mass / massNeed);
+    const scoreMul =
+      r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.0 : r < 95 ? 0.7 : 0.45;
+    this.score += Math.round(mass * scoreMul * massFactor * s);
+    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.15 : r < 85 ? 0.09 : 0.05;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.32 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.32 * ease * massFactor * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;
@@ -160,7 +163,8 @@ export class Hole {
 
     let tvx = 0;
     let tvy = 0;
-    let blend = 24;
+    // Softer ease-in so the slower top speed still feels smooth and mouse-led.
+    let blend = 16;
 
     if (this.hasTarget) {
       // Use the raw cursor so inland intent isn't crushed by clamping the target
@@ -171,7 +175,7 @@ export class Hole {
       if (dist < 3) {
         tvx = 0;
         tvy = 0;
-        blend = 26;
+        blend = 18;
       } else {
         const arrive = Math.max(28, this.radius * 0.9);
         const desired = dist < arrive ? spd * (dist / arrive) : spd;
@@ -181,7 +185,7 @@ export class Hole {
     } else {
       tvx = this.inputX * spd;
       tvy = this.inputY * spd;
-      blend = 20;
+      blend = 14;
     }
 
     const eps = 0.75;

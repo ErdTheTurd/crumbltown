@@ -40,15 +40,14 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Start tight; by late round the view is ~3.5× wider (a few districts, not the whole map).
+    // Start tight; by late-round size opens ~2.5–2.8× — capped so skyline stays readable.
     const base = Math.max(1.4, Math.min(1.95, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    // Clear stepwise open: ~2× by car tier, ~3.5× by late-round size.
-    const t = clamp((hole.radius - 22) / 70, 0, 1);
+    const t = clamp((hole.radius - 20) / 52, 0, 1);
     const eased = t * t * (3 - 2 * t);
-    let z = base * (1 - eased * (1 - 1 / 3.5));
-    const cap = (Math.min(this.viewW, this.viewH) * 0.46) / Math.max(hole.radius * 1.95, 1);
+    let z = base * (1 - eased * (1 - 1 / 2.8));
+    const cap = (Math.min(this.viewW, this.viewH) * 0.5) / Math.max(hole.radius * 1.85, 1);
     z = Math.min(z, cap);
-    return Math.max(base / 3.6, z);
+    return Math.max(base / 2.85, z);
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -806,7 +805,7 @@ export class Renderer {
     }
   }
 
-  /** Faint edge arrows toward stadium / yard / water tower when off-screen. */
+  /** Faint edge arrows toward stadium / yard / water tower / denser town when off-screen. */
   _drawLandmarkHints(ctx, world, z, ox, oy) {
     if (this._titleMode || !world.player) return;
     const W = this.canvas.width;
@@ -814,9 +813,19 @@ export class Renderer {
     const dpr = this.dpr;
     const marks = [];
     for (const b of world.blocks) {
-      if (b.type !== 'stadium' && b.type !== 'yard' && b.type !== 'utility') continue;
-      const label = b.type === 'stadium' ? 'Stadium' : b.type === 'yard' ? 'Rail yard' : 'Water tower';
+      if (b.type !== 'stadium' && b.type !== 'yard' && b.type !== 'utility' && b.type !== 'downtown') continue;
+      const label =
+        b.type === 'stadium'
+          ? 'Stadium'
+          : b.type === 'yard'
+            ? 'Rail yard'
+            : b.type === 'downtown'
+              ? 'Downtown'
+              : 'Water tower';
       marks.push({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, label });
+    }
+    if (world.densityHint && world.densityHint.sparse) {
+      marks.push({ x: world.densityHint.x, y: world.densityHint.y, label: world.densityHint.label || 'Town' });
     }
     const pad = 28 * dpr;
     for (const m of marks) {

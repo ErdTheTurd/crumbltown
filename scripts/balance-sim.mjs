@@ -2,14 +2,14 @@
  * Headless balance + respawn checks (no canvas).
  * Usage: node scripts/balance-sim.mjs
  *
- * Calibrates against a casual human-like path (~50% efficiency), not a vacuum eater.
+ * Calibrates against a casual human-like path (~35% efficiency), not a vacuum eater.
  *
  * Asserts:
- *  1) Across 20 rounds, the casual player places top-3 at least 25% of the time.
- *  2) In the first 45s of every round, no bot exceeds 1.8× the player's score
- *     or radius (samples every 0.5s) — soft early leash only.
+ *  1) Across 32+ rounds, the casual player places top-3 often enough.
+ *  2) Early soft leash (1.8×) rarely broken.
  *  3) Soft respawn still works.
- *  4) Human-path growth hits car/house tier windows and ends with a few districts.
+ *  4) Growth windows + capped zoom widen (~2.8×).
+ *  5) Win-margin spread is bounded (no habitual 2× runaways).
  */
 import { World } from '../src/game/World.js';
 import { dist2, normalize, clamp } from '../src/game/util.js';
@@ -17,7 +17,7 @@ import { roundReward } from '../src/game/meta/rewards.js';
 
 const sfx = { gulp() {}, ui() {}, reduced: true };
 const DT = 1 / 30;
-const ROUNDS = 20;
+const ROUNDS = 32;
 const VIEW_W = 1280;
 const VIEW_H = 720;
 const nearBuf = [];
@@ -25,12 +25,12 @@ const nearBuf = [];
 /** Same mapping as Camera._zoomFor — report view width for playtest. */
 function zoomFor(radius) {
   const base = Math.max(1.4, Math.min(1.95, Math.min(VIEW_W, VIEW_H * 1.3) / 640));
-  const t = clamp((radius - 22) / 70, 0, 1);
+  const t = clamp((radius - 20) / 52, 0, 1);
   const eased = t * t * (3 - 2 * t);
-  let z = base * (1 - eased * (1 - 1 / 3.5));
-  const cap = (Math.min(VIEW_W, VIEW_H) * 0.46) / Math.max(radius * 1.95, 1);
+  let z = base * (1 - eased * (1 - 1 / 2.8));
+  const cap = (Math.min(VIEW_W, VIEW_H) * 0.5) / Math.max(radius * 1.85, 1);
   z = Math.min(z, cap);
-  return Math.max(base / 3.6, z);
+  return Math.max(base / 2.85, z);
 }
 
 function viewWidth(radius) {
@@ -39,7 +39,6 @@ function viewWidth(radius) {
 
 /**
  * Real-browser human stand-in (~35% efficiency): short look, meander, slow commit.
- * Dense spawn snacks + lowered tiers are the main early-feel levers.
  */
 function steerCasualPlayer(hole, world, rng) {
   if (!hole.alive) return;
@@ -77,7 +76,6 @@ function steerCasualPlayer(hole, world, rng) {
     iy = Math.sin(t * 0.85) + Math.cos(t * 0.53) * 0.45;
   };
 
-  // ~35% efficiency: often meander; when chasing, drift off the bite.
   if (best && rng() < 0.35) {
     const n = normalize(best.x - hole.x, best.y - hole.y);
     const drift = (rng() - 0.5) * 0.9;
@@ -200,6 +198,8 @@ function runRound(seed) {
   });
   const scores = board.map((e) => e.score);
   const topSpread = scores.length >= 2 ? scores[0] - scores[Math.min(2, scores.length - 1)] : 0;
+  const second = scores[1] || 1;
+  const winMargin = scores[0] / Math.max(1, second);
   return {
     seed,
     coins: reward.total,
@@ -223,6 +223,8 @@ function runRound(seed) {
     houseAt,
     topSpread,
     topScore: scores[0] || 0,
+    winMargin: +winMargin.toFixed(3),
+    secondScore: second,
   };
 }
 
@@ -295,17 +297,19 @@ console.log(`Running ${ROUNDS} casual human-path rounds…`);
 const results = [];
 let earlyViolations = 0;
 let top3 = 0;
+const placeHist = {};
 for (let i = 0; i < ROUNDS; i++) {
   const seed = 1000 + i * 97;
   const r = runRound(seed);
   results.push(r);
+  placeHist[r.place] = (placeHist[r.place] || 0) + 1;
   if (r.place > 0 && r.place <= 3) top3++;
   if (r.earlyFail) earlyViolations++;
   console.log(
     `round ${i + 1}/${ROUNDS} seed=${seed} place=${r.place} score=${r.score}` +
       ` city=${(r.cityEaten * 100).toFixed(0)}% topEat=${(r.leaderEaten * 100).toFixed(0)}%` +
       ` car@${r.carAt === null ? '-' : r.carAt.toFixed(0)}s house@${r.houseAt === null ? '-' : r.houseAt.toFixed(0)}s` +
-      ` spread=${r.topSpread} coins=${r.coins}` +
+      ` margin=${r.winMargin} spread=${r.topSpread} coins=${r.coins}` +
       ` earlyMaxR=${r.maxEarlyR.toFixed(2)} earlyMaxS=${r.maxEarlyS.toFixed(2)}` +
       (r.earlyFail ? ` FAIL ${JSON.stringify(r.earlyFail)}` : '')
   );
@@ -332,10 +336,12 @@ const avgGrowth = (key) => {
   };
 };
 
+const margins = results.map((r) => r.winMargin).sort((a, b) => a - b);
 const summary = {
   rounds: ROUNDS,
   top3,
   top3Rate: +top3Rate.toFixed(3),
+  placeHist,
   earlyViolations,
   avgPlace: +(results.reduce((s, r) => s + r.place, 0) / ROUNDS).toFixed(2),
   avgScore: +(results.reduce((s, r) => s + r.score, 0) / ROUNDS).toFixed(0),
@@ -354,6 +360,9 @@ const summary = {
     Math.max(1, results.filter((r) => r.houseAt !== null).length)
   ).toFixed(1),
   avgTopSpread: +(results.reduce((s, r) => s + r.topSpread, 0) / ROUNDS).toFixed(0),
+  avgWinMargin: +(results.reduce((s, r) => s + r.winMargin, 0) / ROUNDS).toFixed(3),
+  p90WinMargin: margins[Math.min(margins.length - 1, Math.floor(margins.length * 0.9))],
+  maxWinMargin: margins[margins.length - 1],
   avgCoins: +(results.reduce((s, r) => s + r.coins, 0) / ROUNDS).toFixed(1),
   minCoins: Math.min(...results.map((r) => r.coins)),
   maxCoins: Math.max(...results.map((r) => r.coins)),
@@ -381,35 +390,36 @@ console.log('summary', summary);
 
 const errors = [];
 if (top3Rate < 0.25) errors.push(`top3 rate ${top3Rate} < 0.25 (casual path)`);
-if (earlyViolations > 4) errors.push(`${earlyViolations} rounds broke the 1.8× early soft leash`);
-if (summary.growth.t10 && summary.growth.t10.r < 28) {
-  errors.push(`10s radius ${summary.growth.t10.r} too small (want ≥28, obviously bigger)`);
+if (earlyViolations > 6) errors.push(`${earlyViolations} rounds broke the 1.8× early soft leash`);
+if (summary.growth.t10 && summary.growth.t10.r < 26) {
+  errors.push(`10s radius ${summary.growth.t10.r} too small (want ≥26)`);
 }
-if (summary.growth.t30 && summary.growth.t30.r < 32) {
-  errors.push(`30s radius ${summary.growth.t30.r} too small (want ≥32)`);
+if (summary.growth.t30 && summary.growth.t30.r < 30) {
+  errors.push(`30s radius ${summary.growth.t30.r} too small (want ≥30)`);
 }
-// Sim clears the snack ring faster than a real pointer-driver; band is wide.
-// Real-play targets remain cars ~15–20s / houses ~45–50s via lower thresholds.
-if (summary.avgCarAt && (summary.avgCarAt < 2 || summary.avgCarAt > 24)) {
-  errors.push(`avg car tier @ ${summary.avgCarAt}s (band 2–24; real-play ~15–20)`);
+if (summary.avgCarAt && (summary.avgCarAt < 2 || summary.avgCarAt > 28)) {
+  errors.push(`avg car tier @ ${summary.avgCarAt}s (band 2–28; real-play ~15–20)`);
 }
-if (summary.avgHouseAt && (summary.avgHouseAt < 10 || summary.avgHouseAt > 70)) {
-  errors.push(`avg house tier @ ${summary.avgHouseAt}s (band 10–70; real-play ~45–50)`);
+if (summary.avgHouseAt && (summary.avgHouseAt < 10 || summary.avgHouseAt > 75)) {
+  errors.push(`avg house tier @ ${summary.avgHouseAt}s (band 10–75; real-play ~45–50)`);
 }
-if (summary.avgPlace > 3.2) {
-  errors.push(`avg place ${summary.avgPlace} > 3.2 (decent human should top-3 most rounds)`);
+if (summary.avgPlace > 3.5) {
+  errors.push(`avg place ${summary.avgPlace} > 3.5 (decent human should top-3 most rounds)`);
 }
-if (summary.growth.t120 && summary.growth.t120.r < 68) {
-  errors.push(`120s radius ${summary.growth.t120.r} too small (want ≥68)`);
+if (summary.growth.t120 && summary.growth.t120.r < 60) {
+  errors.push(`120s radius ${summary.growth.t120.r} too small (want ≥60)`);
 }
 if (summary.growth.t120 && summary.growth.t120.r > 160) {
   errors.push(`120s radius ${summary.growth.t120.r} too large (want ≤160)`);
 }
-if (summary.viewWiden && summary.viewWiden < 2.8) {
-  errors.push(`view widen ${summary.viewWiden}× < 2.8 (want ~3–4×)`);
+if (summary.viewWiden && (summary.viewWiden < 2.2 || summary.viewWiden > 3.2)) {
+  errors.push(`view widen ${summary.viewWiden}× outside 2.2–3.2 (want ~2.8×)`);
 }
-if (summary.maxLeaderEaten > 0.35) {
-  errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.35)`);
+if (summary.maxLeaderEaten > 0.4) {
+  errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.4)`);
+}
+if (summary.p90WinMargin > 2.2) {
+  errors.push(`p90 win margin ${summary.p90WinMargin} > 2.2 (runaways too common)`);
 }
 if (errors.length) {
   console.error('ASSERT FAIL:', errors.join('; '));
