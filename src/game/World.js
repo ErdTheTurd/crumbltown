@@ -68,12 +68,12 @@ export class World {
 
   _generateCityLayout() {
     const rng = this.rng;
-    // Road grid — irregular blocks for charm
     const cols = 7;
     const rows = 7;
     const margin = 160;
     const bw = (this.width - margin * 2) / cols;
     const bh = (this.height - margin * 2) / rows;
+    const styles = ['yard', 'plaza', 'garden', 'market', 'mews'];
     for (let gy = 0; gy < rows; gy++) {
       for (let gx = 0; gx < cols; gx++) {
         const jitter = 18;
@@ -81,13 +81,17 @@ export class World {
         const y = margin + gy * bh + (rng() - 0.5) * jitter;
         const w = bw - 70 - rng() * 20;
         const h = bh - 70 - rng() * 20;
+        const park = rng() < 0.16;
         this.blocks.push({
           x,
           y,
           w,
           h,
-          park: rng() < 0.18,
+          park,
+          style: park ? 'park' : styles[(rng() * styles.length) | 0],
           seed: (rng() * 1e6) | 0,
+          fence: rng() < 0.55,
+          patio: rng() < 0.4,
         });
       }
     }
@@ -95,26 +99,78 @@ export class World {
 
   _spawnObjects() {
     const rng = this.rng;
-    const count = MAX_OBJECTS;
+
+    // Anchor each parcel with real buildings so lots aren't empty canvases
+    for (let i = 0; i < this.blocks.length; i++) {
+      const b = this.blocks[i];
+      if (b.park || b.style === 'park') {
+        // park props
+        for (let t = 0; t < 3; t++) {
+          const x = b.x + 40 + rng() * (b.w - 80);
+          const y = b.y + 40 + rng() * (b.h - 80);
+          this.objects.push(this._allocObject().spawn(rng() < 0.7 ? 'tree' : 'bench', x, y, rng));
+        }
+        continue;
+      }
+      const bigKinds =
+        b.style === 'market'
+          ? ['shop', 'kiosk', 'shop']
+          : b.style === 'mews'
+            ? ['house', 'house', 'shop']
+            : b.style === 'plaza'
+              ? ['building', 'shop', 'kiosk']
+              : ['house', 'house', 'tree'];
+      const n = 1 + ((rng() * 2) | 0);
+      for (let k = 0; k < n; k++) {
+        const kind = bigKinds[(rng() * bigKinds.length) | 0];
+        const x = b.x + 36 + k * (b.w * 0.32) + rng() * 20;
+        const y = b.y + 40 + rng() * 30;
+        this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+      }
+      // yard clutter
+      for (let c = 0; c < 3; c++) {
+        const kind = rng() < 0.4 ? 'tree' : rng() < 0.7 ? 'bench' : 'hydrant';
+        const x = b.x + 20 + rng() * (b.w - 40);
+        const y = b.y + b.h * 0.55 + rng() * (b.h * 0.35);
+        if (!this._tooCrowded(x, y, 22)) {
+          this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+        }
+      }
+    }
+
+    // Clustered snacks so mid-round streets still hold uneaten pockets
+    const clusterCount = 28;
+    for (let c = 0; c < clusterCount; c++) {
+      const cx = 120 + rng() * (this.width - 240);
+      const cy = 120 + rng() * (this.height - 240);
+      const n = 4 + ((rng() * 5) | 0);
+      for (let k = 0; k < n; k++) {
+        const kind = rng() < 0.55 ? 'crumb' : rng() < 0.75 ? 'cone' : 'person';
+        const x = cx + (rng() - 0.5) * 70;
+        const y = cy + (rng() - 0.5) * 70;
+        if (this._tooCrowded(x, y, 14)) continue;
+        this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+      }
+    }
+
+    const count = Math.max(0, MAX_OBJECTS - this.objects.length);
     for (let i = 0; i < count; i++) {
       const kind = pickKind(rng);
       let x;
       let y;
       let tries = 0;
       do {
-        // Bias props onto parcels / sidewalks so blocks feel lived-in
-        if (this.blocks.length && rng() < 0.72) {
+        if (this.blocks.length && rng() < 0.65) {
           const b = this.blocks[(rng() * this.blocks.length) | 0];
-          x = b.x + 24 + rng() * Math.max(20, b.w - 48);
-          y = b.y + 24 + rng() * Math.max(20, b.h - 48);
+          x = b.x + 28 + rng() * Math.max(16, b.w - 56);
+          y = b.y + 28 + rng() * Math.max(16, b.h - 56);
         } else {
           x = 80 + rng() * (this.width - 160);
           y = 80 + rng() * (this.height - 160);
         }
         tries++;
-      } while (tries < 10 && this._tooCrowded(x, y, kindRadius(kind) * 1.6));
-      const o = this._allocObject().spawn(kind, x, y, rng);
-      this.objects.push(o);
+      } while (tries < 10 && this._tooCrowded(x, y, kindRadius(kind) * 1.7));
+      this.objects.push(this._allocObject().spawn(kind, x, y, rng));
     }
   }
 
@@ -328,7 +384,12 @@ export class World {
     a.score += Math.round(b.score * 0.35) + 50;
     b.alive = false;
     this.particles.gulp(b.x, b.y, b.radius, this.reducedMotion);
-    this.particles.scorePop(b.x, b.y - 20, `+${Math.round(b.score * 0.35) + 50}`);
+    // Offset away from name chip (chip sits above the hole)
+    this.particles.scorePop(
+      a.x + a.radius * 0.65,
+      a.y + a.radius * 0.15,
+      `+${Math.round(b.score * 0.35) + 50}`
+    );
     if (a.isPlayer) this.sfx.gulp(b.radius);
     if (this.onGulp) this.onGulp(a, 'hole', b);
   }
@@ -353,11 +414,11 @@ export class World {
         hole.growFromMass(o.mass);
         hole.score += o.score;
         this.particles.gulp(hole.x, hole.y, Math.min(hole.radius, 40), this.reducedMotion);
-        if (!this.reducedMotion) {
-          this.particles.scorePop(hole.x, hole.y - hole.radius * 0.6, `+${o.score}`);
-        } else {
-          this.particles.scorePop(hole.x, hole.y - hole.radius * 0.6, `+${o.score}`);
-        }
+        this.particles.scorePop(
+          hole.x + hole.radius * 0.7,
+          hole.y + hole.radius * 0.1,
+          `+${o.score}`
+        );
         if (hole.isPlayer) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(hole, o.kind, o);
         o.alive = false;

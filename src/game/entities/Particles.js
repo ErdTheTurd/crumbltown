@@ -67,10 +67,11 @@ export class ParticlePool {
     p.kind = 'score';
     p.x = x;
     p.y = y;
-    p.vx = 0;
-    p.vy = -48;
+    // Drift out and up — stays clear of the name chip above the hole
+    p.vx = 28 + Math.random() * 24;
+    p.vy = -36 - Math.random() * 20;
     p.life = 0;
-    p.maxLife = 0.7;
+    p.maxLife = 0.75;
     p.size = 14;
     p.color = PALETTE.scorePop;
     p.text = text;

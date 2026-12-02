@@ -1,6 +1,9 @@
 /**
- * Mouse: hole follows pointer direction from hole (or absolute aim toward cursor in world).
- * Touch: drag-anywhere virtual stick — origin at touch start, vector = current - origin.
+ * Mouse: hole aims toward pointer in world space.
+ * Touch: drag-anywhere virtual stick — origin at touch start.
+ *
+ * Coordinates are always CSS pixels (matching camera.viewW/H and the
+ * ctx transform after setTransform(dpr)). Never use canvas.width/height here.
  */
 export class Input {
   constructor(canvas) {
@@ -13,8 +16,6 @@ export class Input {
     this.stickOY = 0;
     this.stickX = 0;
     this.stickY = 0;
-    this.aimWorldX = 0;
-    this.aimWorldY = 0;
     this.mode = 'mouse'; // mouse | touch
     this._onMove = this._onMove.bind(this);
     this._onDown = this._onDown.bind(this);
@@ -43,11 +44,14 @@ export class Input {
     c.removeEventListener('touchcancel', this._onTouchEnd);
   }
 
+  /** Map client coords → CSS pixels relative to the canvas element. */
   _clientToCanvas(clientX, clientY) {
     const r = this.canvas.getBoundingClientRect();
+    const cssW = this.canvas.clientWidth || r.width;
+    const cssH = this.canvas.clientHeight || r.height;
     return {
-      x: ((clientX - r.left) / r.width) * this.canvas.width,
-      y: ((clientY - r.top) / r.height) * this.canvas.height,
+      x: ((clientX - r.left) / (r.width || 1)) * cssW,
+      y: ((clientY - r.top) / (r.height || 1)) * cssH,
     };
   }
 
@@ -99,7 +103,6 @@ export class Input {
   }
 
   /**
-   * Writes direction into hole input, using screen→world mapping from camera.
    * @param {import('../entities/Hole.js').Hole} hole
    * @param {{screenToWorld:(sx:number,sy:number)=>{x:number,y:number}}} camera
    */
@@ -110,12 +113,12 @@ export class Input {
       let dx = this.stickX - this.stickOX;
       let dy = this.stickY - this.stickOY;
       const len = Math.hypot(dx, dy);
-      const dead = 12;
+      const dead = 12; // CSS px
       if (len < dead) {
         hole.setInput(0, 0);
         return;
       }
-      const max = 70;
+      const max = 70; // CSS px → full throw
       const mag = Math.min(1, (len - dead) / max);
       dx = (dx / len) * mag;
       dy = (dy / len) * mag;
@@ -132,7 +135,6 @@ export class Input {
         hole.setInput(0, 0);
         return;
       }
-      // Soft falloff near hole, full speed beyond ~radius*2.5
       const mag = Math.min(1, len / (hole.radius * 2.5 + 40));
       hole.setInput((dx / len) * mag, (dy / len) * mag);
       return;

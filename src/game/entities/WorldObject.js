@@ -8,7 +8,6 @@ export function resetObjectIds() {
 
 /**
  * Static/swallowable city prop. States: idle | wobbling | falling | gone
- * Tip/tumble via lightweight angular physics — no heavy engine.
  */
 export class WorldObject {
   constructor() {
@@ -31,6 +30,7 @@ export class WorldObject {
     this.wobbleHole = null;
     this.variant = 0;
     this.sign = '';
+    this.signShort = '';
     this.huePick = 0;
     this._cells = null;
     this._qStamp = 0;
@@ -47,7 +47,7 @@ export class WorldObject {
     this.score = def.score;
     this.alive = true;
     this.state = 'idle';
-    this.angle = (rng() - 0.5) * 0.15;
+    this.angle = (rng() - 0.5) * 0.2;
     this.angularVel = 0;
     this.fallVx = 0;
     this.fallVy = 0;
@@ -55,9 +55,11 @@ export class WorldObject {
     this.wobbleT = 0;
     this.wobbleAmp = 0;
     this.wobbleHole = null;
-    this.variant = (rng() * 4) | 0;
-    this.huePick = (rng() * 5) | 0;
-    this.sign = pickSign(kind, rng);
+    this.variant = (rng() * 8) | 0;
+    this.huePick = (rng() * 8) | 0;
+    const named = pickSign(kind, rng);
+    this.sign = named.full;
+    this.signShort = named.short;
     return this;
   }
 
@@ -82,22 +84,55 @@ export class WorldObject {
   }
 }
 
-const SIGNS = [
-  'Bean & Bun',
-  'Nook Books',
-  'Puddle Tea',
-  'Mend It',
-  'Sunny Soap',
-  'Crumb Co.',
-  'Hat Hatch',
-  'Loop Yarn',
-  'Fig & Fork',
-  'Drift Maps',
-  'Oak Post',
-  'Little Latch',
+const SHOP_SIGNS = [
+  { full: 'Bean & Bun', short: 'BEAN' },
+  { full: 'Nook Books', short: 'NOOK' },
+  { full: 'Puddle Tea', short: 'TEA' },
+  { full: 'Mend It', short: 'MEND' },
+  { full: 'Sunny Soap', short: 'SOAP' },
+  { full: 'Crumb Co.', short: 'CRUMB' },
+  { full: 'Hat Hatch', short: 'HATS' },
+  { full: 'Loop Yarn', short: 'YARN' },
+  { full: 'Fig & Fork', short: 'FIG' },
+  { full: 'Drift Maps', short: 'MAPS' },
+  { full: 'Oak Post', short: 'POST' },
+  { full: 'Little Latch', short: 'LATCH' },
+];
+
+const HOUSE_SIGNS = [
+  { full: 'Rose Cottage', short: 'ROSE' },
+  { full: 'Pebble House', short: 'PEBBLE' },
+  { full: 'Willow End', short: 'WILLOW' },
+  { full: 'Cupboard Ln', short: 'CUP' },
+];
+
+const KIOSK_SIGNS = [
+  { full: 'Puddle Tea', short: 'TEA' },
+  { full: 'Corner Jam', short: 'JAM' },
+  { full: 'Bitty Bites', short: 'BITTY' },
+  { full: 'Ink Stand', short: 'INK' },
+];
+
+const VAN_SIGNS = [
+  { full: 'Parcel Van', short: 'MAIL' },
+  { full: 'Market Cart', short: 'MKT' },
+  { full: 'Flour Run', short: 'FLOUR' },
+];
+
+const BUILDING_SIGNS = [
+  { full: 'City Hall', short: 'HALL' },
+  { full: 'Library', short: 'LIB' },
+  { full: 'Town Works', short: 'WORKS' },
 ];
 
 function pickSign(kind, rng) {
-  if (kind !== 'shop' && kind !== 'kiosk' && kind !== 'house') return '';
-  return SIGNS[(rng() * SIGNS.length) | 0];
+  const empty = { full: '', short: '' };
+  let list = null;
+  if (kind === 'shop') list = SHOP_SIGNS;
+  else if (kind === 'house') list = HOUSE_SIGNS;
+  else if (kind === 'kiosk') list = KIOSK_SIGNS;
+  else if (kind === 'van') list = VAN_SIGNS;
+  else if (kind === 'building') list = BUILDING_SIGNS;
+  if (!list) return empty;
+  return list[(rng() * list.length) | 0];
 }
