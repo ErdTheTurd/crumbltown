@@ -5,8 +5,8 @@ import { POWERUPS } from './powerups.js';
 
 let holeIds = 1;
 
-const GROW_KNEE = 100;
-const GROW_SPAN = 120;
+const GROW_KNEE = 48;
+const GROW_SPAN = 90;
 
 export function resetHoleIds() {
   holeIds = 1;
@@ -131,12 +131,12 @@ export class Hole {
 
   growFromMass(mass, scale = 1) {
     const s = scale < 0 ? 0 : scale;
-    this.score += Math.round(mass * 6 * s);
+    // Score and radius grow slowly so a full round is needed to cover a few districts.
+    this.score += Math.round(mass * 1.15 * s);
     const r = this.targetRadius;
-    const ease = r < 36 ? 0.72 : r < 55 ? 0.55 : r < 75 ? 0.42 : 0.32;
-    // Soft knee: big holes still grow, but a city can't be cleared by one hole in a round.
+    const ease = r < 32 ? 0.3 : r < 48 ? 0.18 : r < 68 ? 0.1 : 0.055;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.62 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.16 * ease * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;

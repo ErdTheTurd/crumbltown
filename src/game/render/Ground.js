@@ -387,6 +387,7 @@ function paintGround(g, world, x0, y0, x1, y1) {
     if (overlaps(x0, y0, x1, y1, c - SHW, tx0, c + SHW, tx1)) ctx.fillRect(c - SHW, tx0, SHW * 2, tx1 - tx0);
   }
   paintRoadMarks(g, x0, y0, x1, y1);
+  paintCharacterStreets(g, world, x0, y0, x1, y1);
 
   // town wall (upright)
   g.upright();
@@ -428,6 +429,43 @@ function paintGround(g, world, x0, y0, x1, y1) {
 }
 
 /** Narrow hand-drawn outskirts — no big farm grid beyond a thin countryside band. */
+/** Soft plaza discs and brick character streets so the road grid is not a perfect waffle. */
+function paintCharacterStreets(g, world, x0, y0, x1, y1) {
+  const { ctx, pat } = g;
+  const { N, M, C, SHW } = LAYOUT;
+  g.flat();
+  const rnd = mulberry32(world.seed ^ 0xc2a1);
+  for (let j = 1; j < N; j++) {
+    for (let i = 1; i < N; i++) {
+      if (rnd() > 0.22) continue;
+      const cx = M + i * C;
+      const cy = M + j * C;
+      if (!overlaps(x0, y0, x1, y1, cx - 50, cy - 50, cx + 50, cy + 50)) continue;
+      ctx.fillStyle = rnd() < 0.5 ? pat.cobble : pat.brick;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 28 + rnd() * 18, 22 + rnd() * 14, rnd() * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // A few diagonal alleys as soft brick strips.
+  for (let k = 0; k < 8; k++) {
+    const gx = 1 + ((rnd() * (N - 3)) | 0);
+    const gy = 1 + ((rnd() * (N - 3)) | 0);
+    const xA = M + gx * C;
+    const yA = M + gy * C;
+    const xB = xA + C * (0.6 + rnd() * 0.8) * (rnd() < 0.5 ? 1 : -1);
+    const yB = yA + C * (0.6 + rnd() * 0.8);
+    if (!overlaps(x0, y0, x1, y1, Math.min(xA, xB) - 20, Math.min(yA, yB) - 20, Math.max(xA, xB) + 20, Math.max(yA, yB) + 20)) continue;
+    ctx.strokeStyle = 'rgba(170,140,110,0.85)';
+    ctx.lineWidth = 16;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(xA, yA);
+    ctx.quadraticCurveTo((xA + xB) / 2 + (rnd() - 0.5) * 40, (yA + yB) / 2 + (rnd() - 0.5) * 40, xB, yB);
+    ctx.stroke();
+  }
+}
+
 function paintFields(g, x0, y0, x1, y1, tx0, tx1) {
   const { ctx } = g;
   const BAND = 118;
@@ -759,6 +797,23 @@ function paintDecor(g, d, rng) {
       ctx.moveTo(d.cx, cy - 19);
       ctx.quadraticCurveTo(d.cx + 2, cy - 30, d.cx + 8, cy - 20);
       ctx.stroke();
+      break;
+    }
+    case 'mark': {
+      g.flat();
+      const { cx, cy, text, scale = 1 } = d;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(-0.04 + (rng() - 0.5) * 0.06);
+      ctx.fillStyle = 'rgba(42,36,31,0.55)';
+      ctx.font = `700 ${Math.round(22 * scale)}px Fredoka, "Shantell Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text || '', 0, 0);
+      ctx.strokeStyle = 'rgba(246,238,222,0.85)';
+      ctx.lineWidth = 1.2;
+      ctx.strokeText(text || '', 0, 0);
+      ctx.restore();
       break;
     }
     case 'stadium': {

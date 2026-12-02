@@ -26,8 +26,11 @@ export class Game {
     this.world.onPickup = (type) => {
       if (type === 'gold') this.sfx.coin();
       else this.sfx.ui();
+      this._showPickupToast(type);
     };
     this._powerHtml = '';
+    this._toastUntil = 0;
+    this._toastText = '';
     this.state = 'title'; // title | playing | results | shop
     this.raf = 0;
     this.last = 0;
@@ -43,6 +46,7 @@ export class Game {
       board: document.getElementById('leaderboard'),
       callout: document.getElementById('finish-callout'),
       powerups: document.getElementById('powerups'),
+      pickupToast: document.getElementById('pickup-toast'),
       nick: document.getElementById('nickname'),
       play: document.getElementById('btn-play'),
       again: document.getElementById('btn-again'),
@@ -176,7 +180,13 @@ export class Game {
     }
     this._calloutHtml = '';
     this._powerHtml = '';
+    this._toastUntil = 0;
+    this._toastText = '';
     if (this.el.powerups) this.el.powerups.innerHTML = '';
+    if (this.el.pickupToast) {
+      this.el.pickupToast.classList.add('hidden');
+      this.el.pickupToast.textContent = '';
+    }
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -275,6 +285,27 @@ export class Game {
     this.raf = requestAnimationFrame(this._loop);
   }
 
+  _showPickupToast(type) {
+    const el = this.el.pickupToast;
+    if (!el) return;
+    const text =
+      type === 'gold'
+        ? 'Gold coin — bonus at results'
+        : type === 'magnet'
+          ? 'Magnet!'
+          : type === 'speed'
+            ? 'Speed!'
+            : type === 'grow'
+              ? 'Grow!'
+              : type === 'shield'
+                ? 'Shield!'
+                : 'Pickup!';
+    this._toastText = text;
+    this._toastUntil = performance.now() + 1600;
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+
   _updatePowerups() {
     const el = this.el.powerups;
     if (!el) return;
@@ -298,16 +329,18 @@ export class Game {
           `<div class="power-chip power-${type}">${powerIconSvg(type)}<span class="power-name">${POWERUPS[type].label}</span><span class="power-time">${left.toFixed(1)}s</span><span class="power-bar" aria-hidden="true"><span style="width:${pct.toFixed(1)}%"></span></span></div>`
         );
       }
-      if (p.goldCoins > 0) {
-        chips.push(
-          `<div class="power-chip power-gold">${powerIconSvg('gold')}<span class="power-name">Gold</span><span class="power-count">×${p.goldCoins}</span></div>`
-        );
-      }
     }
     const html = chips.join('');
     if (html !== this._powerHtml) {
       this._powerHtml = html;
       el.innerHTML = html;
+    }
+    const toast = this.el.pickupToast;
+    if (toast && this._toastUntil && performance.now() > this._toastUntil) {
+      this._toastUntil = 0;
+      this._toastText = '';
+      toast.classList.add('hidden');
+      toast.textContent = '';
     }
   }
 

@@ -20,7 +20,7 @@ export const KINDS = {
   house: { radius: 58, mass: 55, score: 380, w: 92, d: 66, h: 30 },
   shop: { radius: 72, mass: 80, score: 520, w: 112, d: 80, h: 40 },
   building: { radius: 95, mass: 130, score: 900, w: 140, d: 110, h: 76 },
-  tower: { radius: 40, mass: 60, score: 600, w: 40, d: 40, h: 96 },
+  tower: { radius: 70, mass: 110, score: 1200, w: 72, d: 72, h: 170 },
 };
 
 export const KIND_LIST = Object.keys(KINDS);

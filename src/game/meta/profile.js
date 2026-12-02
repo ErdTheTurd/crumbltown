@@ -1,7 +1,9 @@
 import { CATALOG, ITEMS, DEFAULT_COSMETICS } from './catalog.js';
 
-export const PROFILE_KEY = 'crumbltown.profile.v1';
-const VERSION = 1;
+/** Current key. Older keys are read once and migrated here. */
+export const PROFILE_KEY = 'crumbltown.profile.v2';
+const LEGACY_KEYS = ['crumbltown.profile.v1', 'crumbltown.shop.v1', 'crumbltown.cosmetics.v1'];
+const VERSION = 2;
 const MAX_COINS = 1e9;
 const CATEGORIES = ['skin', 'puff', 'trail', 'tag'];
 const FREE_IDS = CATALOG.filter((item) => item.price === 0).map((item) => item.id);
@@ -10,7 +12,7 @@ function freshData() {
   return { v: VERSION, coins: 0, owned: [...FREE_IDS], equipped: { ...DEFAULT_COSMETICS } };
 }
 
-/** Returns a sanitised profile, or null when the raw text is not one we wrote. */
+/** Sanitise any saved blob: free items always owned; equipped must be owned. */
 export function parseProfile(raw) {
   let data;
   try {
@@ -18,7 +20,9 @@ export function parseProfile(raw) {
   } catch {
     return null;
   }
-  if (!data || typeof data !== 'object' || data.v !== VERSION) return null;
+  if (!data || typeof data !== 'object') return null;
+  // Accept v1 and v2; reject unknown shapes.
+  if (data.v !== 1 && data.v !== 2 && data.v !== VERSION) return null;
 
   const coins = Number.isFinite(data.coins)
     ? Math.min(MAX_COINS, Math.max(0, Math.floor(data.coins)))
@@ -63,22 +67,47 @@ export class Profile {
     this.data = this._load();
   }
 
+  _readRaw() {
+    if (!this.storage) return null;
+    try {
+      const cur = this.storage.getItem(PROFILE_KEY);
+      if (cur != null) return { raw: cur, from: PROFILE_KEY };
+      for (const key of LEGACY_KEYS) {
+        const raw = this.storage.getItem(key);
+        if (raw != null) return { raw, from: key };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   _load() {
-    let raw = null;
-    try {
-      raw = this.storage ? this.storage.getItem(PROFILE_KEY) : null;
-    } catch {
-      raw = null;
+    const found = this._readRaw();
+    if (!found) return freshData();
+    const parsed = parseProfile(found.raw);
+    if (!parsed) {
+      try {
+        this.storage.setItem(`${PROFILE_KEY}.corrupt`, found.raw);
+      } catch {
+        /* keep going with defaults */
+      }
+      return freshData();
     }
-    if (raw == null) return freshData();
-    const parsed = parseProfile(raw);
-    if (parsed) return parsed;
-    try {
-      this.storage.setItem(`${PROFILE_KEY}.corrupt`, raw);
-    } catch {
-      /* keep going with defaults */
+    // Always rewrite to the current key so equipped/owned stay consistent and
+    // stale legacy keys (cookie equipped without ownership, etc.) are retired.
+    this.data = parsed;
+    this.save();
+    if (found.from !== PROFILE_KEY) {
+      for (const key of LEGACY_KEYS) {
+        try {
+          this.storage.removeItem(key);
+        } catch {
+          /* ignore */
+        }
+      }
     }
-    return freshData();
+    return parsed;
   }
 
   save() {

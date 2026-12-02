@@ -10,7 +10,7 @@ const args = process.argv.slice(2);
 const root = join(process.cwd(), args[0] || 'preview');
 const out = args[1] || '/opt/cursor/artifacts';
 mkdirSync(out, { recursive: true });
-const PROFILE_KEY = 'crumbltown.profile.v1';
+const PROFILE_KEY = 'crumbltown.profile.v2';
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' };
 
 const server = createServer((req, res) => {
@@ -245,6 +245,33 @@ async function runProfile(name, viewport, touch) {
   await page.click('#btn-shop-back');
 
   // Corrupt save: boot must still work and recover to a clean profile.
+  // Stale v1 save: cookie equipped but not owned, and low coins — must not stay Equipped.
+  await page.evaluate((k) => {
+    localStorage.setItem(
+      'crumbltown.profile.v1',
+      JSON.stringify({
+        v: 1,
+        coins: 14,
+        owned: ['skin:classic', 'puff:dust', 'trail:none', 'tag:plain'],
+        equipped: { skin: 'skin:cookie', puff: 'puff:dust', trail: 'trail:none', tag: 'tag:plain' },
+      })
+    );
+    localStorage.removeItem(k);
+  }, PROFILE_KEY);
+  await page.reload();
+  await page.waitForFunction(() => window.__crumbltown);
+  if (touch) await page.tap('#btn-shop');
+  else await page.click('#btn-shop');
+  await page.waitForSelector('#shop-screen:not(.hidden)');
+  const stale = await page.evaluate(() => {
+    const p = window.__crumbltown.profile;
+    return { coins: p.coins, skin: p.equippedId('skin'), ownsCookie: p.owns('skin:cookie') };
+  });
+  check(`${name}: migrates stale equipped cookie`, stale.skin === 'skin:classic' && !stale.ownsCookie && stale.coins === 14, JSON.stringify(stale));
+  await page.click('#shop-grid [data-id="skin:cookie"]');
+  check(`${name}: stale cookie is not Equipped in UI`, (await shopDetail(page)).action !== 'Equipped');
+  await page.click('#btn-shop-back');
+
   await page.evaluate((k) => localStorage.setItem(k, '{"v":1,"coins":"lots",oops'), PROFILE_KEY);
   await page.reload({ waitUntil: 'load' });
   await page.waitForFunction(() => window.__crumbltown);

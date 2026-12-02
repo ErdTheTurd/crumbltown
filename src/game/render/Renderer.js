@@ -40,12 +40,12 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    // Noticeable pull-back as the hole grows: ~1.55 at start → ~0.7 when huge.
-    const base = Math.max(1.05, Math.min(1.75, Math.min(this.viewW, this.viewH * 1.3) / 640));
-    let z = base - (hole.radius - 22) * 0.012 * (base / 1.5);
-    const cap = (Math.min(this.viewW, this.viewH) * 0.38) / Math.max(hole.radius * 2.5, 1);
+    // Gradual pull-back: start close, end still covering only a few districts.
+    const base = Math.max(1.15, Math.min(1.85, Math.min(this.viewW, this.viewH * 1.3) / 640));
+    let z = base - (hole.radius - 22) * 0.0075 * (base / 1.5);
+    const cap = (Math.min(this.viewW, this.viewH) * 0.42) / Math.max(hole.radius * 2.5, 1);
     z = Math.min(z, cap);
-    return z < 0.32 ? 0.32 : z;
+    return z < 0.58 ? 0.58 : z;
   }
 
   /** Keep the view mostly over the city; hole goes off-centre near edges. */
@@ -278,19 +278,19 @@ export class Renderer {
       ? lodZ < 1.1
         ? 16
         : 12
-      : lodZ < 0.55
-        ? 24
-        : lodZ < 0.7
-          ? 18
-          : lodZ < 0.9
-            ? 13
-            : lodZ < 1.1
+      : lodZ < 0.65
+        ? 28
+        : lodZ < 0.8
+          ? 20
+          : lodZ < 0.95
+            ? 14
+            : lodZ < 1.15
               ? 9
-              : lodZ < 1.3
+              : lodZ < 1.35
                 ? 6
                 : 0;
-    const lodStride = title || lodZ < 0.9 ? 2 : lodZ < 1.15 ? 2 : 1;
-    const lodMaxR = lodZ < 0.7 ? 42 : lodZ < 0.9 ? 30 : 20;
+    const lodStride = title || lodZ < 0.75 ? 3 : lodZ < 0.95 ? 2 : lodZ < 1.2 ? 2 : 1;
+    const lodMaxR = lodZ < 0.75 ? 48 : lodZ < 0.95 ? 34 : 22;
     let hiIdx = 0;
     let drawn = 0;
     for (let i = lo; i < objs.length; i++) {
@@ -652,25 +652,29 @@ export class Renderer {
     const W = this.canvas.width;
     const H = this.canvas.height;
     const bob = world.reducedMotion ? 0 : 1;
+    const rim = { magnet: '#B86B52', speed: '#6FA8B8', grow: '#4F7A62', shield: '#5A8490', gold: '#C9952A' };
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       const sx = p.x * z + ox;
       const sy = p.y * T * z + oy;
-      const r = 17 * z;
+      const r = 26 * z;
       if (sx < -r * 2 || sx > W + r * 2 || sy < -r * 2 || sy > H + r * 2) continue;
-      const lift = Math.sin(world.time * 2.4 + p.ph) * 2.5 * z * bob;
-      ctx.fillStyle = 'rgba(42,36,31,0.18)';
+      const lift = Math.sin(world.time * 2.4 + p.ph) * 3.2 * z * bob;
+      ctx.fillStyle = 'rgba(42,36,31,0.22)';
       ctx.beginPath();
-      ctx.ellipse(sx, sy, r * 1.05, r * T * 1.05, 0, 0, Math.PI * 2);
+      ctx.ellipse(sx, sy, r * 1.1, r * T * 1.1, 0, 0, Math.PI * 2);
       ctx.fill();
-      const cy = sy - 8 * z + lift;
-      ctx.fillStyle = p.type === 'gold' ? '#E2B65A' : '#F4ECDC';
-      irregular(ctx, sx, cy, r, r * 0.92, p.id * 3.1, 0.06);
+      const cy = sy - 10 * z + lift;
+      ctx.fillStyle = p.type === 'gold' ? '#E8C56A' : '#F7F0E2';
+      irregular(ctx, sx, cy, r, r * 0.92, p.id * 3.1, 0.07);
       ctx.fill();
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = Math.max(1.2, z * 1.4);
+      ctx.strokeStyle = rim[p.type] || INK;
+      ctx.lineWidth = Math.max(2.2, z * 2.4);
       ctx.stroke();
-      this._drawPickupGlyph(ctx, p.type, sx, cy, r * 0.6);
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = Math.max(1.1, z * 1.2);
+      ctx.stroke();
+      this._drawPickupGlyph(ctx, p.type, sx, cy, r * 0.58);
     }
   }
 

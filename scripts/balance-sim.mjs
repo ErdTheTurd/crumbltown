@@ -101,10 +101,18 @@ function runRound(seed) {
   let cityEightyAt = null;
   let leaderHalfAt = null;
   let leaderPeak = 0;
+  const growth = { t15: null, t60: null, t120: null };
+  let nextMark = 15;
 
   while (world.running) {
     steerAveragePlayer(p, world);
     world.step(DT);
+
+    if (nextMark <= 120 && world.time >= nextMark) {
+      const key = nextMark === 15 ? 't15' : nextMark === 60 ? 't60' : 't120';
+      growth[key] = { score: p.score, r: +p.radius.toFixed(1), eaten: +(p.eaten / world.initialCount).toFixed(3) };
+      nextMark = nextMark === 15 ? 60 : nextMark === 60 ? 120 : 999;
+    }
 
     const cityFrac = world.consumedInitial / world.initialCount;
     if (cityHalfAt === null && cityFrac >= 0.5) cityHalfAt = world.time;
@@ -167,6 +175,7 @@ function runRound(seed) {
     earlyFail,
     maxEarlyR: Math.max(0, ...samples.map((s) => s.worstR)),
     maxEarlyS: Math.max(0, ...samples.map((s) => s.worstS)),
+    growth,
   };
 }
 
@@ -294,11 +303,26 @@ const summary = {
   avgLeaderHalfAt: +(results.filter((r) => r.leaderHalfAt !== null).reduce((s, r) => s + r.leaderHalfAt, 0) / Math.max(1, results.filter((r) => r.leaderHalfAt !== null).length)).toFixed(1),
 };
 
+const avgGrowth = (key) => {
+  const rows = results.map((r) => r.growth[key]).filter(Boolean);
+  if (!rows.length) return null;
+  return {
+    score: +(rows.reduce((a, r) => a + r.score, 0) / rows.length).toFixed(0),
+    r: +(rows.reduce((a, r) => a + r.r, 0) / rows.length).toFixed(1),
+    eaten: +(rows.reduce((a, r) => a + r.eaten, 0) / rows.length).toFixed(3),
+  };
+};
+summary.growth = { t15: avgGrowth('t15'), t60: avgGrowth('t60'), t120: avgGrowth('t120') };
+summary.maxLeaderR = +Math.max(...results.map((r) => (r.growth.t120 ? r.growth.t120.r : 0))).toFixed(1);
+
 console.log('summary', summary);
 
 const errors = [];
 if (top3Rate < 0.4) errors.push(`top3 rate ${top3Rate} < 0.4`);
 if (earlyViolations > 0) errors.push(`${earlyViolations} rounds broke the 1.5× early cap`);
+if (summary.growth.t15 && summary.growth.t15.r > 45) errors.push(`15s radius ${summary.growth.t15.r} too large (want ≤45)`);
+if (summary.growth.t120 && summary.growth.t120.r > 95) errors.push(`120s radius ${summary.growth.t120.r} too large (want ≤95)`);
+if (summary.maxLeaderEaten > 0.2) errors.push(`leader ate ${summary.maxLeaderEaten} of city (want ≤0.2)`);
 if (errors.length) {
   console.error('ASSERT FAIL:', errors.join('; '));
   process.exit(1);
