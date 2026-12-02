@@ -43,8 +43,8 @@ await page.goto('http://127.0.0.1:4227/?fps=1', { waitUntil: 'networkidle' });
 await page.waitForFunction(() => window.__crumbltown);
 await page.fill('#nickname', 'probe');
 await page.click('#btn-play');
-await page.waitForFunction(() => window.__crumbltown.state === 'playing');
-await page.waitForTimeout(400);
+await page.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 8000 });
+await page.waitForTimeout(200);
 
 // Ensure buffs exist near the player, then pointer-drive toward the closest one.
 await page.evaluate(() => {

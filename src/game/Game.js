@@ -37,7 +37,8 @@ export class Game {
     this._tierHouses = false;
     this._tierUntil = 0;
     this._tierText = '';
-    this.state = 'title'; // title | playing | results | shop
+    this._countdown = 0;
+    this.state = 'title'; // title | countdown | playing | results | shop
     this.raf = 0;
     this.last = 0;
     const params = new URLSearchParams(location.search);
@@ -175,17 +176,20 @@ export class Game {
     this.coinReport.cancel();
     this.profile.sanitize();
     this.world.start(name);
+    // Hold the sim during the ready countdown while caches prewarm.
+    this.world.running = false;
     if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
     this.swallows = 0;
-    this.state = 'playing';
+    this.state = 'countdown';
+    this._countdown = 3.15;
     this.el.title.classList.add('hidden');
     this.el.results.classList.add('hidden');
     this.el.hud.classList.remove('hidden');
     if (this.el.callout) {
-      this.el.callout.classList.add('hidden');
-      this.el.callout.textContent = '';
+      this.el.callout.textContent = '3';
+      this.el.callout.classList.remove('hidden');
     }
-    this._calloutHtml = '';
+    this._calloutHtml = '3';
     this._powerHtml = '';
     this._toastUntil = 0;
     this._toastText = '';
@@ -198,6 +202,11 @@ export class Game {
       this.el.pickupToast.classList.add('hidden');
       this.el.pickupToast.textContent = '';
     }
+
+    // Deep prewarm before the first playable frame (continues during countdown).
+    this.renderer._prepare(this.world);
+    this.renderer.sprites._flushPromote(120);
+    this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 3);
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -267,7 +276,30 @@ export class Game {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
 
-    if (this.state === 'playing') {
+    if (this.state === 'countdown') {
+      this._countdown -= dt;
+      // Keep uploading sprites / ground while the ready count plays.
+      this.renderer.sprites._flushPromote(36);
+      this.renderer.sprites.idle();
+      this.renderer.ground.warm(this.renderer.camera, this.renderer.level, 3);
+      const n = Math.ceil(this._countdown);
+      const text = n > 0 ? String(n) : 'Go!';
+      if (this.el.callout && text !== this._calloutHtml) {
+        this._calloutHtml = text;
+        this.el.callout.textContent = text;
+        this.el.callout.classList.remove('hidden');
+        if (n > 0) this.sfx.ui();
+      }
+      if (this._countdown <= 0) {
+        this.state = 'playing';
+        this.world.running = true;
+        this._calloutHtml = '';
+        if (this.el.callout) {
+          this.el.callout.classList.add('hidden');
+          this.el.callout.textContent = '';
+        }
+      }
+    } else if (this.state === 'playing') {
       this.input.applyToHole(this.world.player, this.renderer.camera);
       this.world.step(dt);
       this._hudT -= dt;
@@ -414,15 +446,16 @@ export class Game {
     }
   }
 
-  /** Celebrate tier jumps: cars ~20s, houses ~50s for a casual player. */
+  /** Celebrate tier jumps: cars ~15–20s, houses ~45–50s for a casual player. */
   _updateTierCallouts(p) {
     if (!p || !p.alive || this.state !== 'playing') return;
-    if (!this._tierCars && p.radius >= 35) {
+    // Match lowered swallow thresholds (car≈27 → r≈30; house≈46 → r≈50).
+    if (!this._tierCars && p.radius >= 30) {
       this._tierCars = true;
       this._tierText = 'Cars are snack-sized now!';
       this._tierUntil = performance.now() + 2800;
       this.sfx.ui();
-    } else if (!this._tierHouses && p.radius >= 63) {
+    } else if (!this._tierHouses && p.radius >= 50) {
       this._tierHouses = true;
       this._tierText = 'Houses are fair game!';
       this._tierUntil = performance.now() + 2800;

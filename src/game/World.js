@@ -1320,17 +1320,17 @@ export class World {
       'planter',
       'bench',
     ];
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 120; i++) {
       const ang = rnd() * Math.PI * 2;
-      const dist = 28 + rnd() * 240;
+      const dist = 22 + rnd() * 260;
       const kind = snacks[(rnd() * snacks.length) | 0];
       const opts = kind === 'bike' || kind === 'bench' ? { orient: rnd() < 0.5 ? 'h' : 'v' } : null;
       this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, opts, 1);
     }
-    for (let i = 0; i < 28; i++) {
+    for (let i = 0; i < 60; i++) {
       const ang = rnd() * Math.PI * 2;
-      const dist = 20 + rnd() * 90;
-      const kind = rnd() < 0.45 ? 'crumb' : rnd() < 0.72 ? 'cone' : 'person';
+      const dist = 16 + rnd() * 110;
+      const kind = rnd() < 0.4 ? 'crumb' : rnd() < 0.68 ? 'cone' : rnd() < 0.88 ? 'person' : 'hydrant';
       this._place(kind, h.x + Math.cos(ang) * dist, h.y + Math.sin(ang) * dist, rnd, null, 1);
     }
   }
@@ -1551,20 +1551,21 @@ export class World {
     }
   }
 
-  /** Soften only extreme bot snowballs; otherwise full credit. */
+  /** Soften early bot gains so a decent human can stay competitive; no late clawback. */
   _botGainScale(h) {
     if (!h || h.isPlayer) return 1;
+    if (this.time >= 85) return 1;
     const p = this.player;
     if (!p) return 1;
     const ref = Math.max(p.score, 1);
     const ratio = h.score / ref;
-    if (this.time < 35) {
-      if (ratio > 1.45) return 0.55;
-      if (ratio > 1.2) return 0.78;
-      return 0.92;
+    if (this.time < 50) {
+      if (ratio > 1.25) return 0.4;
+      if (ratio > 1.05) return 0.62;
+      return 0.78;
     }
-    if (ratio > 1.8) return 0.7;
-    if (ratio > 1.45) return 0.85;
+    if (ratio > 1.7) return 0.75;
+    if (ratio > 1.35) return 0.88;
     return 1;
   }
 

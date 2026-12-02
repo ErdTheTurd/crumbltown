@@ -45,10 +45,10 @@ export class Ground {
   }
 
   /** Bake every chunk in view at the renderer's level (right after a world starts). */
-  warm(cam, level) {
+  warm(cam, level, rings = 2) {
     this.level = level;
-    // Two rings so the first ~20s of wandering rarely forces a cold bake.
-    const r = this._range(cam, 2);
+    // Extra rings during the ready countdown so the first seconds stay warm.
+    const r = this._range(cam, Math.max(1, rings | 0));
     for (let j = r.j0; j <= r.j1; j++) for (let i = r.i0; i <= r.i1; i++) this._ensure(i, j, true);
   }
 

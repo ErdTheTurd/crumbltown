@@ -80,12 +80,17 @@ export function updateBot(hole, world, dt, rng) {
   hole._fear = fleeW > 0.15 ? Math.min(1, fleeW) : hole._fear * 0.85;
 
   if (hole._aiTimer <= 0) {
-    hole._aiTimer =
-      type === 'hunter'
-        ? 0.25 + rng() * 0.35
+    // Early: longer rethink intervals so bots hesitate and wander.
+    const early = world.time < 50;
+    hole._aiTimer = early
+      ? type === 'hunter'
+        ? 0.55 + rng() * 0.7
+        : 0.7 + rng() * 1.1
+      : type === 'hunter'
+        ? 0.28 + rng() * 0.4
         : type === 'cautious'
-          ? 0.4 + rng() * 0.55
-          : 0.45 + rng() * (type === 'wanderer' ? 1.0 : 0.65);
+          ? 0.45 + rng() * 0.6
+          : 0.5 + rng() * (type === 'wanderer' ? 1.0 : 0.7);
     pickTarget(hole, world, type, rng);
   }
 
@@ -95,8 +100,9 @@ export function updateBot(hole, world, dt, rng) {
   tx /= tlen;
   ty /= tlen;
 
-  if (type === 'wanderer') {
-    const side = Math.sin(world.time * 0.7 + hole.id) * 0.55;
+  // All types weave a bit early; wanderers always do.
+  if (type === 'wanderer' || world.time < 45) {
+    const side = Math.sin(world.time * 0.55 + hole.id) * (world.time < 45 ? 0.7 : 0.55);
     tx += -ty * side;
     ty += tx * side * 0.15;
   }
@@ -104,9 +110,9 @@ export function updateBot(hole, world, dt, rng) {
   let ix = tx;
   let iy = ty;
 
-  // Hunters: when prey is in range, almost ignore snacks
-  if (type === 'hunter' && huntW > 0.12) {
-    const blend = Math.min(0.92, 0.55 + huntW * 0.25);
+  // Hunters: when prey is in range, almost ignore snacks (muted early).
+  if (type === 'hunter' && huntW > 0.12 && world.time >= 40) {
+    const blend = Math.min(0.9, 0.5 + huntW * 0.25);
     ix = ix * (1 - blend) + (huntX / huntW) * blend;
     iy = iy * (1 - blend) + (huntY / huntW) * blend;
   }
@@ -129,20 +135,23 @@ export function updateBot(hole, world, dt, rng) {
   const n = normalize(ix, iy);
   let commit =
     type === 'hunter' && huntW > 0.15
-      ? 0.88
+      ? 0.84
       : type === 'farmer'
-        ? 0.74
+        ? 0.68
         : type === 'cautious'
-          ? 0.64
-          : 0.7;
-  // Early: bots are a bit sleepy so a casual human can seize the lead.
-  if (world.time < 40) commit *= type === 'hunter' ? 0.82 : 0.72;
-  else if (world.time < 70) commit *= 0.9;
-  // Only a light ease-off when way ahead — real leads should stick.
+          ? 0.58
+          : 0.64;
+  // Early: sleepy + occasional full pause so a decent human can take top 3.
+  if (world.time < 50) {
+    commit *= type === 'hunter' ? 0.45 : 0.34;
+    if (rng() < 0.18) commit *= 0.15;
+  } else if (world.time < 80) {
+    commit *= 0.78;
+  }
+  // No late rubber-band clawback — only a mild ease if wildly ahead mid-round.
   const player = world.player;
-  if (player && player.score > 0 && hole.score > player.score * 1.4) {
-    const lead = hole.score / Math.max(player.score, 1);
-    commit *= lead > 2 ? 0.75 : 0.88;
+  if (player && player.score > 0 && world.time < 85 && hole.score > player.score * 1.55) {
+    commit *= 0.82;
   }
   hole.setInput(n.x * commit, n.y * commit);
 }
@@ -154,26 +163,28 @@ function pickTarget(hole, world, type, rng) {
   let bestScore = -1e9;
   const reach = hole.radius;
 
-  // Shorter snack reach early so bots don't vacuum the spawn block before the player.
-  const look = world.time < 40 ? 240 + hole.radius * 0.75 : 300 + hole.radius * 0.85;
+  // Short snack reach early; often wander instead of vacuuming the block.
+  const look = world.time < 50 ? 160 + hole.radius * 0.55 : 300 + hole.radius * 0.85;
   const near = world.grid.queryCircle(hole.x, hole.y, look, nearBuf);
   const n = near.length;
   const stride = n > 160 ? Math.ceil(n / 160) : 1;
-  for (let s = (rng() * stride) | 0; s < n; s += stride) {
-    const o = near[s];
-    if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
-    if (o.radius > reach * 0.92) continue;
-    const d2 = dist2(hole.x, hole.y, o.x, o.y);
-    const d = Math.sqrt(d2) || 1;
-    let value = o.score / d;
-    if (type === 'farmer') value *= 1.15 + o.mass * 0.02;
-    if (type === 'cautious') value *= 1.1 - Math.min(0.5, o.radius / 80);
-    // Early on, even hunters lean on snacks so they grow with the player instead of chasing them.
-    if (type === 'hunter') value *= world.time < 45 ? 1.05 : 0.5;
-    value += rng() * 0.02;
-    if (value > bestScore) {
-      bestScore = value;
-      best = o;
+  const preferWander = world.time < 50 && rng() < 0.42;
+  if (!preferWander) {
+    for (let s = (rng() * stride) | 0; s < n; s += stride) {
+      const o = near[s];
+      if (!o.alive || o.state === 'falling' || o.state === 'gone') continue;
+      if (o.radius > reach * 0.92) continue;
+      const d2 = dist2(hole.x, hole.y, o.x, o.y);
+      const d = Math.sqrt(d2) || 1;
+      let value = o.score / d;
+      if (type === 'farmer') value *= 1.1 + o.mass * 0.015;
+      if (type === 'cautious') value *= 1.05 - Math.min(0.5, o.radius / 80);
+      if (type === 'hunter') value *= world.time < 50 ? 0.85 : 0.5;
+      value += rng() * 0.02;
+      if (value > bestScore) {
+        bestScore = value;
+        best = o;
+      }
     }
   }
 

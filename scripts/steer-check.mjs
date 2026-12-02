@@ -31,7 +31,8 @@ await page.goto('http://127.0.0.1:4193/?debug=1');
 await page.waitForFunction(() => window.__crumbltown && window.__crumbltown.renderer.fps > 0);
 await page.fill('#nickname', 'steer');
 await page.click('#btn-play');
-await page.waitForTimeout(800);
+await page.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 8000 });
+await page.waitForTimeout(200);
 
 const before = await page.evaluate(() => {
   const p = window.__crumbltown.world.player;

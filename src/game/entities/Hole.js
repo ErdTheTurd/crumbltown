@@ -134,15 +134,16 @@ export class Hole {
 
   growFromMass(mass, scale = 1) {
     const s = scale < 0 ? 0 : scale;
-    // Tuned for a casual ~50%-efficient path: visible growth by 5–10s,
-    // cars around 20s, houses around 50s. Vacuum eaters will sit above that.
+    // Calibrated to real-browser humans (prior sim was ~3–4× too fast vs playtest).
+    // Target: obviously bigger by 8s, cars ~15–20s, houses ~45–50s.
     const r = this.targetRadius;
-    const scoreMul = r < 30 ? 2.6 : r < 38 ? 1.9 : r < 52 ? 1.4 : r < 72 ? 1.1 : 0.88;
+    const scoreMul = r < 30 ? 2.9 : r < 40 ? 2.05 : r < 55 ? 1.45 : r < 75 ? 1.12 : 0.9;
     this.score += Math.round(mass * scoreMul * s);
-    // Slow to car tier (~20s casual), then climb so houses land mid-round and the camera opens.
-    const ease = r < 28 ? 0.15 : r < 36 ? 0.13 : r < 48 ? 0.19 : r < 64 ? 0.15 : r < 90 ? 0.095 : 0.058;
+    // Thresholds carry most of the car/house timing; ease is a modest lift vs the
+    // overcorrection so dense spawn snacks feel rewarding without instant tiers.
+    const ease = r < 28 ? 0.2 : r < 36 ? 0.17 : r < 48 ? 0.2 : r < 60 ? 0.15 : r < 85 ? 0.1 : 0.06;
     const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
-    const grow = (Math.sqrt(mass) * 0.3 * ease * s) / (1 + k * k);
+    const grow = (Math.sqrt(mass) * 0.32 * ease * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;

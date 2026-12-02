@@ -99,12 +99,12 @@ export class Sprites {
       if (seen.has(o.spriteKey)) continue;
       seen.add(o.spriteKey);
       this.get(o);
-      if (seen.size >= 420) break;
+      if (seen.size >= 520) break;
     }
     this._deferPromote = false;
     this.prev = null;
     // Seed a promote burst so the first view is GPU-resident without a storm.
-    this._flushPromote(28);
+    this._flushPromote(64);
   }
 
   /** Spend leftover build budget re-baking the old level; drop it when done. */

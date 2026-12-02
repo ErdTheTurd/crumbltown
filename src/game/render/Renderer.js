@@ -652,104 +652,118 @@ export class Renderer {
     f.y1 = cam.y + hh;
   }
 
-  /** Power-up pickups: hand-inked tokens on the ground, bobbing gently (still when reduced motion). */
+  /**
+   * Power-up pickups: distinct colored silhouettes that stay readable when zoomed out
+   * (screen size floors as z drops).
+   */
   _drawPickups(ctx, world, z, ox, oy) {
     const list = world.pickups;
     if (!list.length) return;
     const W = this.canvas.width;
     const H = this.canvas.height;
     const bob = world.reducedMotion ? 0 : 1;
-    const rim = { magnet: '#B86B52', speed: '#6FA8B8', grow: '#4F7A62', shield: '#5A8490', gold: '#C9952A' };
+    // Soft floor so late-round zoom doesn't shrink tokens into dots.
+    const r = Math.max(30, 48 * Math.pow(Math.max(z, 0.35), 0.42));
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       const sx = p.x * z + ox;
       const sy = p.y * T * z + oy;
-      const r = 46 * z;
       if (sx < -r * 2 || sx > W + r * 2 || sy < -r * 2 || sy > H + r * 2) continue;
-      const lift = Math.sin(world.time * 2.4 + p.ph) * 3.2 * z * bob;
-      ctx.fillStyle = 'rgba(42,36,31,0.22)';
+      const lift = Math.sin(world.time * 2.4 + p.ph) * 3.5 * Math.max(z, 0.5) * bob;
+      ctx.fillStyle = 'rgba(42,36,31,0.28)';
       ctx.beginPath();
-      ctx.ellipse(sx, sy, r * 1.1, r * T * 1.1, 0, 0, Math.PI * 2);
+      ctx.ellipse(sx, sy + 2, r * 1.05, r * T * 0.95, 0, 0, Math.PI * 2);
       ctx.fill();
-      const cy = sy - 10 * z + lift;
-      ctx.fillStyle = p.type === 'gold' ? '#E8C56A' : '#F7F0E2';
-      irregular(ctx, sx, cy, r, r * 0.92, p.id * 3.1, 0.07);
-      ctx.fill();
-      ctx.strokeStyle = rim[p.type] || INK;
-      ctx.lineWidth = Math.max(2.2, z * 2.4);
-      ctx.stroke();
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = Math.max(1.1, z * 1.2);
-      ctx.stroke();
-      this._drawPickupGlyph(ctx, p.type, sx, cy, r * 0.58);
+      const cy = sy - Math.max(8, 10 * z) + lift;
+      this._drawPickupBody(ctx, p.type, sx, cy, r, p.id);
     }
   }
 
-  _drawPickupGlyph(ctx, type, x, y, s) {
+  _drawPickupBody(ctx, type, x, y, r, id) {
     ctx.save();
     ctx.translate(x, y);
-    ctx.scale(s, s);
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
+    const lw = Math.max(2, r * 0.08);
+    ctx.lineWidth = lw;
     ctx.strokeStyle = INK;
-    ctx.lineWidth = 0.16;
     if (type === 'magnet') {
-      ctx.strokeStyle = PALETTE.brick;
-      ctx.lineWidth = 0.32;
+      // U-shaped horseshoe — terracotta.
+      ctx.fillStyle = PALETTE.brick;
       ctx.beginPath();
-      ctx.moveTo(-0.5, -0.7);
-      ctx.lineTo(-0.5, 0.05);
-      ctx.arc(0, 0.05, 0.5, Math.PI, 0, false);
-      ctx.lineTo(0.5, -0.7);
+      ctx.moveTo(-r * 0.62, -r * 0.72);
+      ctx.lineTo(-r * 0.62, r * 0.05);
+      ctx.arc(0, r * 0.05, r * 0.62, Math.PI, 0, false);
+      ctx.lineTo(r * 0.62, -r * 0.72);
+      ctx.lineTo(r * 0.32, -r * 0.72);
+      ctx.lineTo(r * 0.32, r * 0.05);
+      ctx.arc(0, r * 0.05, r * 0.32, 0, Math.PI, true);
+      ctx.lineTo(-r * 0.32, -r * 0.72);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 0.1;
-      ctx.beginPath();
-      ctx.moveTo(-0.5, -0.5);
-      ctx.lineTo(-0.5, -0.7);
-      ctx.moveTo(0.5, -0.5);
-      ctx.lineTo(0.5, -0.7);
-      ctx.stroke();
+      ctx.fillStyle = PALETTE.inkSoft;
+      ctx.fillRect(-r * 0.62, -r * 0.72, r * 0.3, r * 0.22);
+      ctx.fillRect(r * 0.32, -r * 0.72, r * 0.3, r * 0.22);
     } else if (type === 'speed') {
-      for (let k = -1; k <= 1; k++) {
-        ctx.beginPath();
-        ctx.moveTo(-0.7 + Math.abs(k) * 0.12, k * 0.36);
-        ctx.lineTo(0.55 - Math.abs(k) * 0.1, k * 0.36);
-        ctx.stroke();
-      }
+      // Lightning bolt — sky blue.
+      ctx.fillStyle = PALETTE.window;
+      ctx.beginPath();
+      ctx.moveTo(r * 0.1, -r * 0.78);
+      ctx.lineTo(-r * 0.35, r * 0.05);
+      ctx.lineTo(-r * 0.05, r * 0.05);
+      ctx.lineTo(-r * 0.2, r * 0.78);
+      ctx.lineTo(r * 0.42, -r * 0.08);
+      ctx.lineTo(r * 0.08, -r * 0.08);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
     } else if (type === 'grow') {
+      // Up arrow — moss.
       ctx.fillStyle = PALETTE.moss;
       ctx.beginPath();
-      ctx.moveTo(0, -0.7);
-      ctx.lineTo(0.5, 0.0);
-      ctx.lineTo(0.2, 0.0);
-      ctx.lineTo(0.2, 0.6);
-      ctx.lineTo(-0.2, 0.6);
-      ctx.lineTo(-0.2, 0.0);
-      ctx.lineTo(-0.5, 0.0);
+      ctx.moveTo(0, -r * 0.78);
+      ctx.lineTo(r * 0.72, r * 0.05);
+      ctx.lineTo(r * 0.28, r * 0.05);
+      ctx.lineTo(r * 0.28, r * 0.72);
+      ctx.lineTo(-r * 0.28, r * 0.72);
+      ctx.lineTo(-r * 0.28, r * 0.05);
+      ctx.lineTo(-r * 0.72, r * 0.05);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
     } else if (type === 'shield') {
-      ctx.fillStyle = PALETTE.window;
+      // Shield — slate.
+      ctx.fillStyle = PALETTE.windowDark;
       ctx.beginPath();
-      ctx.moveTo(0, -0.66);
-      ctx.quadraticCurveTo(0.56, -0.52, 0.5, 0.05);
-      ctx.quadraticCurveTo(0.36, 0.46, 0, 0.64);
-      ctx.quadraticCurveTo(-0.36, 0.46, -0.5, 0.05);
-      ctx.quadraticCurveTo(-0.56, -0.52, 0, -0.66);
+      ctx.moveTo(0, -r * 0.78);
+      ctx.quadraticCurveTo(r * 0.72, -r * 0.55, r * 0.62, r * 0.08);
+      ctx.quadraticCurveTo(r * 0.42, r * 0.55, 0, r * 0.78);
+      ctx.quadraticCurveTo(-r * 0.42, r * 0.55, -r * 0.62, r * 0.08);
+      ctx.quadraticCurveTo(-r * 0.72, -r * 0.55, 0, -r * 0.78);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-    } else if (type === 'gold') {
-      ctx.fillStyle = '#8A5F1C';
+      ctx.strokeStyle = PALETTE.window;
+      ctx.lineWidth = Math.max(1.5, lw * 0.7);
       ctx.beginPath();
-      ctx.arc(0, 0, 0.42, 0, Math.PI * 2);
+      ctx.moveTo(0, -r * 0.45);
+      ctx.lineTo(0, r * 0.4);
+      ctx.moveTo(-r * 0.28, -r * 0.05);
+      ctx.lineTo(r * 0.28, -r * 0.05);
+      ctx.stroke();
+    } else {
+      // Gold coin — mustard disc (slightly irregular).
+      ctx.fillStyle = PALETTE.mustard;
+      irregular(ctx, 0, 0, r * 0.92, r * 0.88, id * 2.7, 0.06);
       ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = lw;
+      ctx.stroke();
       ctx.strokeStyle = '#F4D98A';
-      ctx.lineWidth = 0.12;
+      ctx.lineWidth = Math.max(1.4, lw * 0.65);
       ctx.beginPath();
-      ctx.arc(0, 0, 0.22, 0, Math.PI * 2);
+      ctx.arc(0, 0, r * 0.48, 0, Math.PI * 2);
       ctx.stroke();
     }
     ctx.restore();
