@@ -1,0 +1,172 @@
+import { World } from './World.js';
+import { Renderer } from './render/Renderer.js';
+import { Input } from './input/Input.js';
+import { Sfx } from './audio/Sfx.js';
+import { loadNickname, saveNickname, preferReducedMotion } from './util.js';
+
+export class Game {
+  constructor() {
+    this.canvas = document.getElementById('game');
+    this.sfx = new Sfx();
+    this.sfx.reduced = preferReducedMotion();
+    this.world = new World(this.sfx);
+    this.renderer = new Renderer(this.canvas);
+    this.input = new Input(this.canvas);
+    this.state = 'title'; // title | playing | results
+    this.raf = 0;
+    this.last = 0;
+    this.showFps = new URLSearchParams(location.search).has('fps');
+
+    this.el = {
+      title: document.getElementById('title-screen'),
+      results: document.getElementById('results-screen'),
+      hud: document.getElementById('hud'),
+      timer: document.getElementById('timer'),
+      score: document.getElementById('score'),
+      board: document.getElementById('leaderboard'),
+      nick: document.getElementById('nickname'),
+      play: document.getElementById('btn-play'),
+      again: document.getElementById('btn-again'),
+      menu: document.getElementById('btn-menu'),
+      resultsRank: document.getElementById('results-rank'),
+      resultsBoard: document.getElementById('results-board'),
+      touchHint: document.getElementById('touch-hint'),
+      fps: document.getElementById('fps-meter'),
+    };
+
+    this.el.nick.value = loadNickname();
+    this.el.play.addEventListener('click', () => this.startRound());
+    this.el.again.addEventListener('click', () => this.startRound());
+    this.el.menu.addEventListener('click', () => this.toTitle());
+    this.el.nick.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') this.startRound();
+    });
+
+    window.addEventListener('resize', () => this.renderer.resize());
+    this.renderer.resize();
+
+    if (this.showFps) this.el.fps.classList.remove('hidden');
+
+    // idle preview world on title
+    this._bootPreview();
+    this._loop = this._loop.bind(this);
+    this.last = performance.now();
+    this.raf = requestAnimationFrame(this._loop);
+  }
+
+  _bootPreview() {
+    this.world.start('', 99);
+    this.world.running = true;
+    if (this.world.player) this.world.player.name = '';
+  }
+
+  toTitle() {
+    this.sfx.ui();
+    this.state = 'title';
+    this.el.title.classList.remove('hidden');
+    this.el.results.classList.add('hidden');
+    this.el.hud.classList.add('hidden');
+    this._bootPreview();
+  }
+
+  startRound() {
+    this.sfx.resume();
+    this.sfx.ui();
+    const name = (this.el.nick.value || 'Wanderer').trim().slice(0, 14) || 'Wanderer';
+    this.el.nick.value = name;
+    saveNickname(name);
+
+    this.world.start(name);
+    this.state = 'playing';
+    this.el.title.classList.add('hidden');
+    this.el.results.classList.add('hidden');
+    this.el.hud.classList.remove('hidden');
+
+    const touch =
+      matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+    if (touch) {
+      this.el.touchHint.classList.remove('hidden');
+      setTimeout(() => this.el.touchHint.classList.add('hidden'), 2800);
+    }
+  }
+
+  endRound() {
+    this.state = 'results';
+    this.el.hud.classList.add('hidden');
+    this.el.results.classList.remove('hidden');
+    const board = this.world.leaderboard();
+    const you = board.findIndex((e) => e.isPlayer);
+    const place = you < 0 ? board.length : you + 1;
+    const ordinal = place === 1 ? '1st' : place === 2 ? '2nd' : place === 3 ? '3rd' : `${place}th`;
+    this.el.resultsRank.textContent =
+      place === 1
+        ? 'You gulped the town — first place!'
+        : `You finished ${ordinal} this round.`;
+
+    this.el.resultsBoard.innerHTML = board
+      .map((e, i) => {
+        const cls = e.isPlayer ? ' class="you"' : '';
+        return `<li${cls}><span><span class="place">${i + 1}.</span> ${escapeHtml(
+          e.name
+        )}${e.alive ? '' : ' (out)'}</span><span class="pts">${e.score}</span></li>`;
+      })
+      .join('');
+  }
+
+  _loop(now) {
+    const dt = Math.min(0.05, (now - this.last) / 1000);
+    this.last = now;
+
+    if (this.state === 'playing') {
+      this.input.applyToHole(this.world.player, this.renderer.camera);
+      this.world.step(dt);
+      this._updateHud();
+      if (!this.world.running) this.endRound();
+    } else if (this.state === 'title') {
+      // gentle bot-only ambience
+      this.world.step(dt * 0.85);
+      this.world.timeLeft = this.world.roundSeconds;
+      this.world.running = true;
+      if (this.world.player) {
+        this.renderer.camera.follow(this.world.player, dt);
+      }
+    }
+
+    this.renderer.draw(
+      this.world,
+      dt,
+      this.state === 'playing' ? this.input : null
+    );
+
+    if (this.showFps) {
+      this.el.fps.textContent = `${this.renderer.fps} fps`;
+    }
+
+    this.raf = requestAnimationFrame(this._loop);
+  }
+
+  _updateHud() {
+    const t = Math.ceil(this.world.timeLeft);
+    const m = (t / 60) | 0;
+    const s = t % 60;
+    this.el.timer.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+    const p = this.world.player;
+    this.el.score.textContent = p ? String(p.score) : '0';
+
+    const board = this.world.leaderboard().slice(0, 6);
+    this.el.board.innerHTML = board
+      .map((e) => {
+        const cls = e.isPlayer ? ' class="you"' : '';
+        return `<li${cls}><span class="nm">${escapeHtml(e.name)}</span><span class="sc">${e.score}</span></li>`;
+      })
+      .join('');
+  }
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
