@@ -391,6 +391,32 @@ function windowPane(ctx, x, y, w, h, rng, frame = PALETTE.plaster, glass = PALET
 /* ------------------------------------------------------------------ */
 
 const SPECS = {
+  tower: (def, v) => ({
+    x0: -24,
+    y0: -100,
+    x1: 24,
+    y1: 12,
+    draw(ctx, rng) {
+      blobShadow(ctx, 30, 20, rng);
+      const leg = '#4E463F';
+      stroke(ctx, [-13, 0, -8, -62], 2.4, leg, rng, 0.2);
+      stroke(ctx, [13, 0, 8, -62], 2.4, leg, rng, 0.2);
+      stroke(ctx, [-1, 0, -1, -62], 1.6, leg, rng, 0.2);
+      stroke(ctx, [-11, -20, 11, -34], 1.1, leg, rng, 0.1);
+      stroke(ctx, [11, -20, -11, -34], 1.1, leg, rng, 0.1);
+      stroke(ctx, [-16, -62, 16, -62], 1.5, leg, rng, 0.1);
+      const wood = v ? '#9A7150' : '#B08A64';
+      poly(ctx, [-17, -62, 17, -62, 15, -84, -15, -84], rng, 0.4);
+      paint(ctx, wood, 1);
+      stroke(ctx, [-16.2, -70, 16.2, -70], 1.1, INK, rng, 0.1);
+      stroke(ctx, [-15.6, -78, 15.6, -78], 1.1, INK, rng, 0.1);
+      poly(ctx, [-20, -84, 20, -84, 0, -98], rng, 0.3);
+      paint(ctx, v ? '#5A7A8A' : '#7A5548', 0.9);
+      ctx.fillStyle = PALETTE.coneStripe;
+      ctx.fillRect(-4, -72, 8, 4);
+    },
+  }),
+
   crumb: (def, v) => ({
     x0: -6,
     y0: -6,
