@@ -24,6 +24,7 @@ export class WorldObject {
     this.mass = 1;
     this.score = 5;
     this.alive = false;
+    this.initial = false;
     this.state = 'idle';
     this.variant = 0;
     this.orient = 'h';

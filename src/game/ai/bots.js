@@ -173,7 +173,25 @@ function pickTarget(hole, world, type, rng) {
     }
   }
 
-  if (best) {
+  // Power-ups and golden props are worth a detour when they're close.
+  let pick = null;
+  let pickScore = bestScore;
+  for (let i = 0; i < world.pickups.length; i++) {
+    const p = world.pickups[i];
+    const d = Math.hypot(p.x - hole.x, p.y - hole.y);
+    if (d > 420 + hole.radius) continue;
+    let value = (p.type === 'gold' ? 60 : 150) / Math.max(d, 1);
+    if (type === 'hunter' && world.time >= 45) value *= 0.6;
+    if (value > pickScore) {
+      pickScore = value;
+      pick = p;
+    }
+  }
+
+  if (pick) {
+    hole._aiTx = pick.x;
+    hole._aiTy = pick.y;
+  } else if (best) {
     hole._aiTx = best.x + (rng() - 0.5) * 20;
     hole._aiTy = best.y + (rng() - 0.5) * 20;
   } else {

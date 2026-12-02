@@ -8,8 +8,23 @@ import { KINDS } from './entities/kinds.js';
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
 import { fxOf } from './meta/catalog.js';
+import { POWERUPS, BUFF_TYPES, GOLD } from './entities/powerups.js';
 
-const MAX_OBJECTS = 6800;
+const MAX_OBJECTS = 26000;
+const REFILL_CAP = 420;
+const REFILL_EVERY = 0.35;
+const PICKUP_EVERY = 9;
+const PICKUP_MAX = 8;
+const REFILL_KINDS = [
+  ['crumb', 6],
+  ['cone', 2],
+  ['planter', 2],
+  ['bench', 1],
+  ['hydrant', 1],
+  ['mailbox', 1],
+  ['bike', 1],
+];
+const REFILL_WEIGHT = REFILL_KINDS.reduce((s, k) => s + k[1], 0);
 
 /** Cosmetic effect ids live on the hole, so a remote peer can render the same look. */
 function puffFx(h) {
@@ -20,9 +35,9 @@ function trailFx(h) {
   return fxOf(h.cosmetics && h.cosmetics.trail);
 }
 
-/** Town grid: N×N blocks, streets on every cell boundary. */
+/** Town grid: N×N blocks, streets on every cell boundary. Outer ring is farmland. */
 export const LAYOUT = (() => {
-  const N = 8;
+  const N = 15;
   const M = 110;
   const SHW = 34;
   const WALK = 20;
@@ -80,8 +95,21 @@ export class World {
     this.seed = 0;
     this.maxHalfD = 60;
     this.onGulp = null;
+    this.onPickup = null;
     this._playerRate = 0;
     this._prevPlayerScore = 0;
+    /** Pickups scattered in the city: { type, x, y, id }. */
+    this.pickups = [];
+    this._pickupId = 1;
+    this._pickupT = 0;
+    this._refillT = 0;
+    this._refilled = 0;
+    this._refillRnd = mulberry32(1);
+    this._refillBuf = [];
+    /** Camera view rect (world units) set by the renderer; refill avoids it. */
+    this.focus = null;
+    this.initialCount = 0;
+    this.consumedInitial = 0;
   }
 
   start(playerName, seed = (Math.random() * 1e9) | 0) {
@@ -103,6 +131,14 @@ export class World {
     this.reducedMotion = preferReducedMotion();
     this._playerRate = 0;
     this._prevPlayerScore = 0;
+    this.pickups.length = 0;
+    this._pickupId = 1;
+    this._pickupT = 0;
+    this._refillT = REFILL_EVERY;
+    this._refilled = 0;
+    this._refillRnd = mulberry32(this.seed ^ 0x7f11);
+    this.consumedInitial = 0;
+    this.focus = null;
 
     this._generate();
     this._edgeScatter(mulberry32(this.seed ^ 0xe06e));
@@ -112,6 +148,9 @@ export class World {
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
     this.maxHalfD = md;
     this._spawnHoles(playerName);
+    for (let i = 0; i < this.objects.length; i++) this.objects[i].initial = true;
+    this.initialCount = this.objects.length;
+    this._spawnStartPickups(mulberry32(this.seed ^ 0x9e3));
     if (this.player) this._prevPlayerScore = this.player.score;
     for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
   }
@@ -123,6 +162,7 @@ export class World {
   _add(kind, x, y, rng, opts) {
     if (this.objects.length >= MAX_OBJECTS) return null;
     const o = (this.objectPool.pop() || new WorldObject()).spawn(kind, x, y, rng, opts);
+    o.initial = false;
     this.objects.push(o);
     this.grid.insert(o);
     return o;
@@ -151,32 +191,40 @@ export class World {
     return this._add(kind, x, y, rng, opts);
   }
 
+  /** Zone by distance from the town centre: downtown → midtown → suburbs; the rim is farmland. */
+  _zoneType(gx, gy, rng) {
+    const { N } = LAYOUT;
+    if (gx === 0 || gy === 0 || gx === N - 1 || gy === N - 1) return 'outskirts';
+    const c = (N - 1) / 2;
+    const d = Math.max(Math.abs(gx - c), Math.abs(gy - c));
+    const table =
+      d <= 2
+        ? [['main', 4], ['apartments', 3], ['market', 2], ['parking', 1]]
+        : d <= 4
+          ? [['apartments', 2], ['main', 2], ['market', 1], ['park', 2], ['parking', 2], ['houses', 2]]
+          : [['houses', 6], ['park', 2], ['parking', 1], ['apartments', 1]];
+    let total = 0;
+    for (const entry of table) total += entry[1];
+    let roll = rng() * total;
+    for (const [type, w] of table) {
+      roll -= w;
+      if (roll < 0) return type;
+    }
+    return table[0][0];
+  }
+
   _generate() {
     const { N, M, C, INSET } = LAYOUT;
     const rng = this.rng;
-    const deck = [];
-    const counts = { houses: 27, main: 10, apartments: 7, park: 7, market: 5, parking: 6 };
-    for (const k in counts) for (let i = 0; i < counts[k]; i++) deck.push(k);
-    for (let i = deck.length - 1; i > 0; i--) {
-      const j = (rng() * (i + 1)) | 0;
-      const t = deck[i];
-      deck[i] = deck[j];
-      deck[j] = t;
-    }
-    let di = 0;
+    const civic = {
+      '7,7': 'TOWN HALL',
+      '4,10': 'LIBRARY',
+      '10,4': 'PLAZA',
+    };
     for (let gy = 0; gy < N; gy++) {
       for (let gx = 0; gx < N; gx++) {
-        let type;
-        let sign = '';
-        if (gx === 3 && gy === 3) {
-          type = 'civic';
-          sign = 'TOWN HALL';
-        } else if (gx === 5 && gy === 5) {
-          type = 'civic';
-          sign = 'LIBRARY';
-        } else {
-          type = deck[di++];
-        }
+        const sign = civic[`${gx},${gy}`] || '';
+        const type = sign ? 'civic' : this._zoneType(gx, gy, rng);
         this.blocks.push({
           gx,
           gy,
@@ -199,10 +247,46 @@ export class World {
       else if (b.type === 'park') this._park(b, r);
       else if (b.type === 'market') this._market(b, r);
       else if (b.type === 'parking') this._parking(b, r);
+      else if (b.type === 'outskirts') this._outskirts(b, r);
       else this._civic(b, r);
     }
     this._streets(mulberry32(this.seed ^ 0x5eed));
-    for (const b of this.blocks) this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+    for (const b of this.blocks) {
+      if (b.type !== 'outskirts') this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
+    }
+  }
+
+  /**
+   * Farm plots on the rim: two tilled fields split by a dirt lane, an orchard,
+   * a barn and a rail fence. Keeps the wide map from feeling empty at the edge.
+   */
+  _outskirts(b, rng) {
+    const L = b.x1 - b.x0;
+    const H = b.y1 - b.y0;
+    b.decor.push({ t: 'grass', x: b.x0, y: b.y0, w: L, h: H });
+    const lane = b.y0 + H * (0.46 + rng() * 0.08);
+    b.decor.push({ t: 'field', x: b.x0 + 6, y: b.y0 + 6, w: L - 12, h: lane - b.y0 - 12, rows: 9, tone: (rng() * 3) | 0 });
+    b.decor.push({ t: 'field', x: b.x0 + 6, y: lane + 10, w: L - 12, h: b.y1 - lane - 16, rows: 7, tone: (rng() * 3) | 0 });
+    b.decor.push({ t: 'path', x: b.x0, y: lane, w: L, h: 8 });
+    b.decor.push({ t: 'barn', x: b.x0 + L * 0.74, y: b.y0 + H * 0.16 });
+    const rail = (x1, y1, x2, y2) => b.decor.push({ t: 'fence', x1, y1, x2, y2, style: 'rail' });
+    rail(b.x0 + 4, b.y0 + 4, b.x1 - 4, b.y0 + 4);
+    rail(b.x0 + 4, b.y1 - 4, b.x1 - 4, b.y1 - 4);
+    rail(b.x0 + 4, b.y0 + 4, b.x0 + 4, b.y1 - 4);
+    rail(b.x1 - 4, b.y0 + 4, b.x1 - 4, b.y1 - 4);
+    for (const row of [lane - 62, lane + 74]) {
+      for (let c = 0; c < 4; c++) {
+        if (rng() < 0.22) continue;
+        const x = b.x0 + 60 + c * ((L - 120) / 3) + (rng() - 0.5) * 18;
+        this._place('tree', x, row + (rng() - 0.5) * 12, rng, null, -4);
+      }
+    }
+    for (let k = 0; k < 6; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), b.y0 + 20 + rng() * (H - 40), rng, null, 0.5);
+    for (let k = 0; k < 8; k++) this._place('crumb', b.x0 + 20 + rng() * (L - 40), lane + 14 + rng() * (H * 0.4), rng, null, 0.5);
+    for (let k = 0; k < 3; k++) this._place('planter', b.x0 + 30 + rng() * (L - 60), lane + 4, rng, null, 1);
+    if (rng() < 0.7) this._place('car', b.x0 + 40 + rng() * (L - 80), lane + 4, rng, { orient: 'h' }, 2);
+    if (rng() < 0.5) this._place('person', b.x0 + 30 + rng() * (L - 60), lane + 20, rng, null, 1);
+    if (rng() < 0.5) this._place('bench', b.x0 + 40 + rng() * (L - 80), b.y1 - 36, rng, { orient: 'h' }, 1);
   }
 
   /**
@@ -664,7 +748,9 @@ export class World {
             ? 14
             : b.type === 'houses'
               ? 8
-              : 12;
+              : b.type === 'outskirts'
+                ? 5
+                : 12;
       let placed = 0;
       for (let t = 0; t < dens * 3 && placed < dens; t++) {
         const x = b.x0 + 10 + rng() * (L - 20);
@@ -793,6 +879,10 @@ export class World {
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
     this._emitTrails(dt);
+    for (let i = 0; i < this.holes.length; i++) this.holes[i]._now = this.time;
+    this._expireBuffs();
+    this._magnet();
+    this._collectPickups();
 
     // Hold bots to the player's pace before swallows so they can't eat ahead.
     this._paceBots();
@@ -815,6 +905,175 @@ export class World {
     }
     this._paceRates(dt);
     this._paceBots();
+    this._refill(dt);
+    this._pickupTick(dt);
+  }
+
+  _inFocus(x, y) {
+    const f = this.focus;
+    return !!f && x > f.x0 && x < f.x1 && y > f.y0 && y < f.y1;
+  }
+
+  _nearHole(x, y) {
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (!h.alive) continue;
+      const reach = 220 + h.radius * 2;
+      if (dist2(h.x, h.y, x, y) < reach * reach) return true;
+    }
+    return false;
+  }
+
+  /** Sparse, off-camera spot inside a random block; null if none found this tick. */
+  _openSpot(rnd, minHole) {
+    for (let t = 0; t < 14; t++) {
+      const b = this.blocks[(rnd() * this.blocks.length) | 0];
+      const x = b.x0 + 14 + rnd() * (b.x1 - b.x0 - 28);
+      const y = b.y0 + 14 + rnd() * (b.y1 - b.y0 - 28);
+      if (this._inFocus(x, y)) continue;
+      let md = Infinity;
+      for (let i = 0; i < this.holes.length; i++) {
+        const h = this.holes[i];
+        if (h.alive) md = Math.min(md, Math.hypot(h.x - x, h.y - y) - h.radius);
+      }
+      if (md < minHole) continue;
+      if (this._occupied(x, y, 26)) continue;
+      return { x, y };
+    }
+    return null;
+  }
+
+  /** True when a prop's footprint overlaps the circle (grid query is cell-based, so filter by distance). */
+  _occupied(x, y, r) {
+    const near = this.grid.queryCircle(x, y, r + 40, this._refillBuf);
+    for (let i = 0; i < near.length; i++) {
+      const o = near[i];
+      const reach = r + o.radius;
+      if (dist2(o.x, o.y, x, y) < reach * reach) return true;
+    }
+    return false;
+  }
+
+  _spawnPickup(type, rnd, minHole) {
+    const spot = this._openSpot(rnd, minHole);
+    if (!spot) return null;
+    const p = { type, x: spot.x, y: spot.y, id: this._pickupId++, ph: rnd() * Math.PI * 2 };
+    this.pickups.push(p);
+    return p;
+  }
+
+  _spawnStartPickups(rnd) {
+    for (const type of BUFF_TYPES) this._spawnPickup(type, rnd, 220);
+    for (let k = 0; k < 3; k++) this._spawnPickup(GOLD, rnd, 220);
+  }
+
+  _pickupTick(dt) {
+    this._pickupT -= dt;
+    if (this._pickupT > 0) return;
+    this._pickupT = PICKUP_EVERY;
+    if (this.pickups.length >= PICKUP_MAX) return;
+    const rnd = this._refillRnd;
+    const type = rnd() < 0.7 ? BUFF_TYPES[(rnd() * BUFF_TYPES.length) | 0] : GOLD;
+    this._spawnPickup(type, rnd, 260);
+  }
+
+  _collectPickups() {
+    const list = this.pickups;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const p = list[i];
+      for (let j = 0; j < this.holes.length; j++) {
+        const h = this.holes[j];
+        if (!h.alive) continue;
+        const reach = h.radius * 0.8 + 8;
+        if (dist2(h.x, h.y, p.x, p.y) > reach * reach) continue;
+        this._applyPickup(h, p.type);
+        list[i] = list[list.length - 1];
+        list.pop();
+        break;
+      }
+    }
+  }
+
+  _applyPickup(h, type) {
+    const t = this.time;
+    if (type === GOLD) {
+      h.goldCoins++;
+    } else if (type === 'speed') {
+      h._speedUntil = t + POWERUPS.speed.dur;
+    } else if (type === 'magnet') {
+      h._magnetUntil = t + POWERUPS.magnet.dur;
+    } else if (type === 'shield') {
+      h._shieldUntil = t + POWERUPS.shield.dur;
+      h._protectUntil = Math.max(h._protectUntil, t + POWERUPS.shield.dur);
+    } else if (type === 'grow') {
+      if (h._growUntil <= t) h.targetRadius *= POWERUPS.grow.mult;
+      h._growUntil = t + POWERUPS.grow.dur;
+    }
+    if (h.isPlayer && this.onPickup) this.onPickup(type);
+  }
+
+  _expireBuffs() {
+    const t = this.time;
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h._growUntil <= 0) continue;
+      if (t < h._growUntil && h.alive) continue;
+      h._growUntil = 0;
+      if (h.alive) h.targetRadius = Math.max(h.radius * 0.5, h.targetRadius / POWERUPS.grow.mult);
+    }
+  }
+
+  /** Magnet: small props inside the pull radius slide into the hole, a few per frame. */
+  _magnet() {
+    const reach = POWERUPS.magnet.pull;
+    for (let hi = 0; hi < this.holes.length; hi++) {
+      const h = this.holes[hi];
+      if (!h.alive || h._magnetUntil <= this.time) continue;
+      const near = this.grid.queryCircle(h.x, h.y, reach, this._nearBuf);
+      let pulled = 0;
+      for (let i = 0; i < near.length && pulled < 6; i++) {
+        const o = near[i];
+        if (!o.alive || o.state !== 'idle' || o.radius > h.radius * 0.92) continue;
+        if (dist2(o.x, o.y, h.x, h.y) > reach * reach) continue;
+        o.beginFall(h, this.rng);
+        this.falling.push(o);
+        pulled++;
+      }
+    }
+  }
+
+  /** Gentle, capped prop refill, placed in the sparsest spot away from holes and the camera. */
+  _refill(dt) {
+    this._refillT -= dt;
+    if (this._refillT > 0) return;
+    this._refillT = REFILL_EVERY;
+    if (this._refilled >= REFILL_CAP || this.objects.length >= MAX_OBJECTS - 64) return;
+    const rnd = this._refillRnd;
+    let best = null;
+    let bestN = Infinity;
+    for (let t = 0; t < 6; t++) {
+      const b = this.blocks[(rnd() * this.blocks.length) | 0];
+      const x = b.x0 + 8 + rnd() * (b.x1 - b.x0 - 16);
+      const y = b.y0 + 8 + rnd() * (b.y1 - b.y0 - 16);
+      if (this._inFocus(x, y) || this._nearHole(x, y)) continue;
+      const n = this.grid.queryCircle(x, y, 90, this._refillBuf).length;
+      if (n < bestN) {
+        bestN = n;
+        best = { x, y };
+      }
+    }
+    if (!best) return;
+    let roll = rnd() * REFILL_WEIGHT;
+    let kind = REFILL_KINDS[0][0];
+    for (let i = 0; i < REFILL_KINDS.length; i++) {
+      roll -= REFILL_KINDS[i][1];
+      if (roll < 0) {
+        kind = REFILL_KINDS[i][0];
+        break;
+      }
+    }
+    const opts = kind === 'bike' || kind === 'bench' ? { orient: rnd() < 0.5 ? 'h' : 'v' } : null;
+    if (this._place(kind, best.x, best.y, rnd, opts, 1)) this._refilled++;
   }
 
   /**
@@ -1040,6 +1299,7 @@ export class World {
           if (big) this.particles.rimCrumbs(h.x, h.y, h.radius, this.reducedMotion);
         }
         this.particles.scorePop(h.x, h.y, h.radius, `+${pts}`);
+        h.eaten++;
         if (h.isPlayer) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(h, o.kind, o);
         this._removeObject(o);
@@ -1088,6 +1348,10 @@ export class World {
   }
 
   _removeObject(o) {
+    if (o.initial) {
+      this.consumedInitial++;
+      o.initial = false;
+    }
     o.alive = false;
     o.state = 'gone';
     this.grid.remove(o);

@@ -1,8 +1,12 @@
 import { clamp, normalize } from '../util.js';
 import { WORLD } from '../palette.js';
 import { DEFAULT_COSMETICS } from '../meta/catalog.js';
+import { POWERUPS } from './powerups.js';
 
 let holeIds = 1;
+
+const GROW_KNEE = 100;
+const GROW_SPAN = 120;
 
 export function resetHoleIds() {
   holeIds = 1;
@@ -44,6 +48,14 @@ export class Hole {
     this._respawnRadius = 24;
     this._protectUntil = 0;
     this._scoreAtPace = 0;
+    this.eaten = 0;
+    this.goldCoins = 0;
+    /** Round clock mirror (set by World each step) so buffs can read it without a back-reference. */
+    this._now = 0;
+    this._speedUntil = 0;
+    this._magnetUntil = 0;
+    this._shieldUntil = 0;
+    this._growUntil = 0;
     /** Cosmetic item ids only (skin, puff, trail, tag). Never read by the sim. */
     this.cosmetics = DEFAULT_COSMETICS;
   }
@@ -79,6 +91,13 @@ export class Hole {
     this._respawnRadius = this.radius;
     this._protectUntil = 0;
     this._scoreAtPace = 0;
+    this.eaten = 0;
+    this.goldCoins = 0;
+    this._now = 0;
+    this._speedUntil = 0;
+    this._magnetUntil = 0;
+    this._shieldUntil = 0;
+    this._growUntil = 0;
     this.cosmetics = DEFAULT_COSMETICS;
     return this;
   }
@@ -105,8 +124,9 @@ export class Hole {
   }
 
   maxSpeed() {
-    // Responsive chase — slightly faster so pointer tracking feels glued
-    return clamp(230 - this.radius * 0.45, 110, 230);
+    let s = clamp(250 - this.radius * 0.45, 115, 250);
+    if (this._speedUntil > this._now) s *= POWERUPS.speed.mult;
+    return s;
   }
 
   growFromMass(mass, scale = 1) {
@@ -114,7 +134,9 @@ export class Hole {
     this.score += Math.round(mass * 6 * s);
     const r = this.targetRadius;
     const ease = r < 36 ? 0.72 : r < 55 ? 0.55 : r < 75 ? 0.42 : 0.32;
-    const grow = Math.sqrt(mass) * 0.62 * ease * s;
+    // Soft knee: big holes still grow, but a city can't be cleared by one hole in a round.
+    const k = Math.max(0, r - GROW_KNEE) / GROW_SPAN;
+    const grow = (Math.sqrt(mass) * 0.62 * ease * s) / (1 + k * k);
     this.targetRadius += grow;
     this.squash = Math.min(this.squash, 0.9);
     this.squashT = 0.12;
@@ -131,7 +153,7 @@ export class Hole {
 
     let tvx = 0;
     let tvy = 0;
-    let blend = 14;
+    let blend = 24;
 
     if (this.hasTarget) {
       // Use the raw cursor so inland intent isn't crushed by clamping the target
@@ -142,7 +164,7 @@ export class Hole {
       if (dist < 3) {
         tvx = 0;
         tvy = 0;
-        blend = 18;
+        blend = 26;
       } else {
         const arrive = Math.max(28, this.radius * 0.9);
         const desired = dist < arrive ? spd * (dist / arrive) : spd;
@@ -152,7 +174,7 @@ export class Hole {
     } else {
       tvx = this.inputX * spd;
       tvy = this.inputY * spd;
-      blend = 10;
+      blend = 20;
     }
 
     const eps = 0.75;
@@ -169,7 +191,7 @@ export class Hole {
         if (Math.abs(tvy) > 1) tvy = Math.sign(tvy) * spd;
       } else if ((atL && tvx > 0) || (atR && tvx < 0)) {
         // Leaving: snap to desired so the hole doesn't "stick".
-        blend = 40;
+        blend = 60;
         const len = Math.hypot(tvx, tvy) || 1;
         tvx = (tvx / len) * spd;
         tvy = (tvy / len) * spd;
@@ -180,7 +202,7 @@ export class Hole {
         tvy = 0;
         if (Math.abs(tvx) > 1) tvx = Math.sign(tvx) * spd;
       } else if ((atT && tvy > 0) || (atB && tvy < 0)) {
-        blend = 40;
+        blend = 60;
         const len = Math.hypot(tvx, tvy) || 1;
         tvx = (tvx / len) * spd;
         tvy = (tvy / len) * spd;
@@ -190,7 +212,7 @@ export class Hole {
     const a = Math.min(1, blend * dt);
     this.vx = this.vx * (1 - a) + tvx * a;
     this.vy = this.vy * (1 - a) + tvy * a;
-    if (onWall && blend >= 40) {
+    if (onWall && blend >= 60) {
       // Instant leave — don't carry residual wall-parallel lag.
       this.vx = tvx;
       this.vy = tvy;
