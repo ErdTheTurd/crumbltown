@@ -7,6 +7,7 @@ export const PALETTE = {
   roadLine: '#C9BFAE',
   grass: '#6E9A72',
   grassDark: '#557A5A',
+  moss: '#4F7A62',
   sidewalk: '#C9BDAA',
   ink: '#2A241F',
   inkSoft: '#5A4E44',
@@ -17,6 +18,7 @@ export const PALETTE = {
   awning: '#3F7A6A',
   awningAlt: '#C45A4A',
   awningGold: '#C9952A',
+  mustard: '#C9952A',
   window: '#8EB8C4',
   windowDark: '#5A8490',
   roof: '#7A5548',
@@ -41,6 +43,7 @@ export const PALETTE = {
   scorePop: '#C9952A',
   wobble: 'rgba(201, 149, 42, 0.55)',
   botFill: ['#6B8FA3', '#C4785A', '#7A8B5C', '#B89A4A', '#8A6B7A', '#5A8490'],
+  sideShade: 'rgba(42,36,31,0.18)',
 };
 
 export const WORLD = {
@@ -48,4 +51,10 @@ export const WORLD = {
   height: 4200,
   roundSeconds: 120,
   cellSize: 96,
+};
+
+/** Canvas 2.5D view — foreshortened Y, not full 3D. */
+export const VIEW = {
+  /** Compress world Y when projecting to screen (clear 3/4 tilt). */
+  tilt: 0.52,
 };

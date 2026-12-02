@@ -27,6 +27,10 @@ export class Hole {
     this.squashT = 0;
     this.inputX = 0;
     this.inputY = 0;
+    /** Pointer-follow target (player). Null when no pointer. */
+    this.hasTarget = false;
+    this.targetX = 0;
+    this.targetY = 0;
     this._cells = null;
     this._qStamp = 0;
     this._aiTimer = 0;
@@ -54,6 +58,9 @@ export class Hole {
     this.squashT = 0;
     this.inputX = 0;
     this.inputY = 0;
+    this.hasTarget = false;
+    this.targetX = this.x;
+    this.targetY = this.y;
     this._aiTimer = 0;
     this._aiTx = this.x;
     this._aiTy = this.y;
@@ -62,19 +69,33 @@ export class Hole {
     return this;
   }
 
+  /** Directional input for bots (and legacy). Mag 0..1. */
   setInput(dx, dy) {
+    this.hasTarget = false;
     const n = normalize(dx, dy);
     this.inputX = n.x;
     this.inputY = n.y;
   }
 
+  /** Player: go to this world point. */
+  setTarget(x, y) {
+    this.hasTarget = true;
+    this.targetX = x;
+    this.targetY = y;
+  }
+
+  clearTarget() {
+    this.hasTarget = false;
+    this.inputX = 0;
+    this.inputY = 0;
+  }
+
   maxSpeed() {
-    // Slightly slower overall so farming doesn't clear streets in 20s
-    return clamp(185 - this.radius * 0.4, 85, 185);
+    // Responsive chase — slightly faster so pointer tracking feels glued
+    return clamp(230 - this.radius * 0.45, 110, 230);
   }
 
   growFromMass(mass) {
-    // Score still rewards gulps; radius grows slowly so buildings arrive mid/late round.
     this.score += Math.round(mass * 6);
     const r = this.targetRadius;
     const ease = r < 36 ? 0.72 : r < 55 ? 0.55 : r < 75 ? 0.42 : 0.32;
@@ -87,13 +108,41 @@ export class Hole {
   updateMotion(dt) {
     if (!this.alive) return;
     const spd = this.maxSpeed();
-    const ax = this.inputX * spd;
-    const ay = this.inputY * spd;
-    this.vx = this.vx * 0.82 + ax * 0.18;
-    this.vy = this.vy * 0.82 + ay * 0.18;
-    this.x += this.vx * dt;
-    this.y += this.vy * dt;
-    // Keep holes inside the town fence, not parked in the outer void
+
+    if (this.hasTarget) {
+      // Direct pointer follow — light smoothing, hard cap on speed
+      const dx = this.targetX - this.x;
+      const dy = this.targetY - this.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 3) {
+        this.vx *= 0.35;
+        this.vy *= 0.35;
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+      } else {
+        // Arrive: full speed until close, then ease in
+        const arrive = Math.max(28, this.radius * 0.9);
+        const desired = dist < arrive ? spd * (dist / arrive) : spd;
+        const tvx = (dx / dist) * desired;
+        const tvy = (dy / dist) * desired;
+        // Snappy blend (~14/s) — not the old heavy inertia
+        const a = Math.min(1, 14 * dt);
+        this.vx = this.vx * (1 - a) + tvx * a;
+        this.vy = this.vy * (1 - a) + tvy * a;
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+      }
+    } else {
+      // Bot / directional path — still lighter than v1 inertia
+      const ax = this.inputX * spd;
+      const ay = this.inputY * spd;
+      const a = Math.min(1, 10 * dt);
+      this.vx = this.vx * (1 - a) + ax * a;
+      this.vy = this.vy * (1 - a) + ay * a;
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+    }
+
     const margin = Math.max(this.radius * 0.65, 48);
     this.x = clamp(this.x, margin, WORLD.width - margin);
     this.y = clamp(this.y, margin, WORLD.height - margin);

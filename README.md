@@ -9,13 +9,20 @@ An **original** browser game: you are a hole moving through a charming little ci
 
 ## Controls
 
-- **Mouse:** move toward the pointer
-- **Touch:** drag anywhere (virtual stick)
+- **Mouse:** the hole tracks the pointer directly (light smoothing, capped speed)
+- **Touch:** drag — the hole follows your finger the same way
 - Portrait and landscape supported
 
 ## Stack
 
-Static Vite + Canvas 2D. No servers, analytics, or personal data (nickname stays in `localStorage` only). Simulation is structured so peer-to-peer WebRTC multiplayer could plug into input commands later.
+Static Vite + Canvas 2D with a foreshortened **2.5D** camera (Y tilt, extruded building sprites, depth-sorted draw, hole as a clipped opening). No servers, analytics, or personal data (nickname stays in `localStorage` only). Simulation stays command-driven so peer-to-peer multiplayer / teams can plug in later.
+
+## Preview
+
+```bash
+npm run build:preview
+# then open preview/index.html, or rawcdn against the commit SHA
+```
 
 ## License
 

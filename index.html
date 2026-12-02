@@ -26,7 +26,7 @@
           <div id="score" class="hud-score">0</div>
         </div>
         <ol id="leaderboard" class="leaderboard"></ol>
-        <div id="touch-hint" class="touch-hint hidden">Drag to steer</div>
+        <div id="touch-hint" class="touch-hint hidden">Drag — hole follows your finger</div>
       </div>
 
       <div id="title-screen" class="screen">
@@ -40,25 +40,30 @@
                 </linearGradient>
               </defs>
               <rect x="0" y="0" width="320" height="110" fill="url(#skywash)" rx="12" />
-              <!-- tiny town row -->
-              <path d="M18 78 L18 52 L32 40 L46 52 L46 78 Z" fill="#E8DCC8" stroke="#2A241F" stroke-width="1.8" stroke-linejoin="round"/>
-              <path d="M52 78 L52 48 L70 48 L70 78 Z" fill="#B86B52" stroke="#2A241F" stroke-width="1.8"/>
-              <path d="M52 48 L61 34 L70 48" fill="#7A5548" stroke="#2A241F" stroke-width="1.6"/>
-              <rect x="78" y="44" width="36" height="34" fill="#3F7A6A" stroke="#2A241F" stroke-width="1.8" rx="2"/>
-              <path d="M74 48 H118" stroke="#C9952A" stroke-width="6" stroke-linecap="round"/>
-              <rect x="122" y="38" width="28" height="40" fill="#9AA7AE" stroke="#2A241F" stroke-width="1.8"/>
-              <circle cx="168" cy="58" r="16" fill="#4F8A5A" stroke="#2A241F" stroke-width="1.7"/>
-              <rect x="165" y="58" width="6" height="20" fill="#6B4E38" stroke="#2A241F" stroke-width="1.3"/>
-              <rect x="188" y="50" width="42" height="28" fill="#D9CDB8" stroke="#2A241F" stroke-width="1.8" rx="3"/>
-              <path d="M186 54 H232" stroke="#C45A4A" stroke-width="5" stroke-linecap="round"/>
-              <!-- hole hero -->
-              <ellipse cx="260" cy="66" rx="34" ry="30" fill="#6B5340" stroke="#2A241F" stroke-width="2.2"/>
-              <ellipse cx="260" cy="66" rx="26" ry="22" fill="#1E1814"/>
-              <ellipse cx="254" cy="60" rx="8" ry="5" fill="#3A3028" opacity="0.7"/>
-              <path d="M232 58 Q240 48 250 52" fill="none" stroke="#8B6B4A" stroke-width="2" stroke-linecap="round"/>
-              <circle cx="238" cy="70" r="2.2" fill="#8B7355"/>
-              <circle cx="278" cy="74" r="1.8" fill="#8B7355"/>
-              <path d="M8 86 H312" stroke="#2A241F" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
+              <!-- 2.5D tiny town: facades + sides + roofs -->
+              <path d="M18 82 L18 54 L34 40 L50 54 L50 82 Z" fill="#E8DCC8" stroke="#2A241F" stroke-width="1.7" stroke-linejoin="round"/>
+              <path d="M50 54 L62 48 L62 76 L50 82 Z" fill="#C8BCA8" stroke="#2A241F" stroke-width="1.4"/>
+              <path d="M52 82 L52 50 L72 50 L72 82 Z" fill="#B86B52" stroke="#2A241F" stroke-width="1.7"/>
+              <path d="M72 50 L84 44 L84 76 L72 82 Z" fill="#8F4F3C" stroke="#2A241F" stroke-width="1.3"/>
+              <path d="M52 50 L62 34 L72 50" fill="#7A5548" stroke="#2A241F" stroke-width="1.5"/>
+              <path d="M78 82 L78 48 L108 48 L108 82 Z" fill="#3F7A6A" stroke="#2A241F" stroke-width="1.7"/>
+              <path d="M108 48 L118 42 L118 76 L108 82 Z" fill="#2F5A4E" stroke="#2A241F" stroke-width="1.3"/>
+              <path d="M74 52 H112" stroke="#C9952A" stroke-width="5" stroke-linecap="round"/>
+              <path d="M124 82 L124 42 L148 42 L148 82 Z" fill="#9AA7AE" stroke="#2A241F" stroke-width="1.7"/>
+              <path d="M148 42 L160 34 L160 74 L148 82 Z" fill="#7E8E9A" stroke="#2A241F" stroke-width="1.3"/>
+              <ellipse cx="178" cy="62" rx="14" ry="12" fill="#4F8A5A" stroke="#2A241F" stroke-width="1.6"/>
+              <rect x="175" y="62" width="6" height="20" fill="#6B4E38" stroke="#2A241F" stroke-width="1.2"/>
+              <path d="M196 82 L196 54 L232 54 L232 82 Z" fill="#D9CDB8" stroke="#2A241F" stroke-width="1.7"/>
+              <path d="M232 54 L244 48 L244 76 L232 82 Z" fill="#C4B8A4" stroke="#2A241F" stroke-width="1.3"/>
+              <path d="M194 58 H236" stroke="#C45A4A" stroke-width="5" stroke-linecap="round"/>
+              <!-- hole hero — elliptical opening -->
+              <ellipse cx="278" cy="70" rx="36" ry="22" fill="#6B5340" stroke="#2A241F" stroke-width="2.2"/>
+              <ellipse cx="278" cy="70" rx="26" ry="15" fill="#1E1814"/>
+              <ellipse cx="272" cy="66" rx="8" ry="4" fill="#3A3028" opacity="0.7"/>
+              <path d="M248 64 Q256 54 266 58" fill="none" stroke="#8B6B4A" stroke-width="2" stroke-linecap="round"/>
+              <circle cx="254" cy="74" r="2.2" fill="#8B7355"/>
+              <circle cx="296" cy="78" r="1.8" fill="#8B7355"/>
+              <path d="M8 90 H312" stroke="#2A241F" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
             </svg>
           </div>
           <h1 class="brand-title">Crumbltown</h1>
@@ -76,7 +81,7 @@
             placeholder="Wanderer"
           />
           <button id="btn-play" class="btn primary" type="button">Play</button>
-          <p class="hint">Mouse to steer · Touch: drag anywhere · ~2 min rounds</p>
+          <p class="hint">Mouse follows your cursor · Touch: drag to steer · ~2 min rounds</p>
         </div>
       </div>
 

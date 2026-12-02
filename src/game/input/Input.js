@@ -1,6 +1,6 @@
 /**
- * Mouse: hole aims toward pointer in world space.
- * Touch: drag-anywhere virtual stick — origin at touch start.
+ * Mouse + touch: hole tracks the pointer in world space.
+ * Dragging a finger is equally direct — no virtual-stick inertia.
  *
  * Coordinates are always CSS pixels (matching camera.viewW/H and the
  * ctx transform after setTransform(dpr)). Never use canvas.width/height here.
@@ -83,6 +83,8 @@ export class Input {
     this.stickOY = p.y;
     this.stickX = p.x;
     this.stickY = p.y;
+    this.pointerX = p.x;
+    this.pointerY = p.y;
     this.hasPointer = true;
   }
 
@@ -93,6 +95,8 @@ export class Input {
     const p = this._clientToCanvas(t.clientX, t.clientY);
     this.stickX = p.x;
     this.stickY = p.y;
+    this.pointerX = p.x;
+    this.pointerY = p.y;
   }
 
   _onTouchEnd(e) {
@@ -109,56 +113,35 @@ export class Input {
   applyToHole(hole, camera) {
     if (!hole || !hole.alive) return;
 
-    if (this.mode === 'touch' && this.touchActive) {
-      let dx = this.stickX - this.stickOX;
-      let dy = this.stickY - this.stickOY;
-      const len = Math.hypot(dx, dy);
-      const dead = 12; // CSS px
-      if (len < dead) {
-        hole.setInput(0, 0);
-        return;
-      }
-      const max = 70; // CSS px → full throw
-      const mag = Math.min(1, (len - dead) / max);
-      dx = (dx / len) * mag;
-      dy = (dy / len) * mag;
-      hole.setInput(dx, dy);
+    const active =
+      (this.mode === 'touch' && this.touchActive) ||
+      (this.mode === 'mouse' && this.hasPointer);
+
+    if (!active) {
+      hole.clearTarget();
       return;
     }
 
-    if (this.mode === 'mouse' && this.hasPointer) {
-      const world = camera.screenToWorld(this.pointerX, this.pointerY);
-      const dx = world.x - hole.x;
-      const dy = world.y - hole.y;
-      const len = Math.hypot(dx, dy);
-      if (len < 8) {
-        hole.setInput(0, 0);
-        return;
-      }
-      const mag = Math.min(1, len / (hole.radius * 2.5 + 40));
-      hole.setInput((dx / len) * mag, (dy / len) * mag);
-      return;
-    }
-
-    hole.setInput(0, 0);
+    const world = camera.screenToWorld(this.pointerX, this.pointerY);
+    hole.setTarget(world.x, world.y);
   }
 
+  /** Soft fingertip marker — not a virtual stick (steering is absolute). */
   drawStick(ctx) {
     if (this.mode !== 'touch' || !this.touchActive) return;
     ctx.save();
-    ctx.globalAlpha = 0.35;
-    ctx.strokeStyle = '#2A241F';
+    ctx.globalAlpha = 0.28;
     ctx.fillStyle = '#F2EBE0';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#2A241F';
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.arc(this.stickOX, this.stickOY, 46, 0, Math.PI * 2);
+    ctx.arc(this.pointerX, this.pointerY, 22, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.5;
     ctx.beginPath();
-    ctx.arc(this.stickX, this.stickY, 18, 0, Math.PI * 2);
+    ctx.arc(this.pointerX, this.pointerY, 6, 0, Math.PI * 2);
     ctx.fill();
-    ctx.stroke();
     ctx.restore();
   }
 }

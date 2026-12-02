@@ -12,7 +12,7 @@ function kindRadius(kind) {
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
 
-const MAX_OBJECTS = 520;
+const MAX_OBJECTS = 980;
 
 export class World {
   constructor(sfx) {
@@ -33,7 +33,7 @@ export class World {
     this.reducedMotion = preferReducedMotion();
     this.player = null;
     this._nearBuf = [];
-    this.blocks = []; // decorative road blocks for painting
+    this.blocks = [];
     this.onGulp = null;
   }
 
@@ -68,20 +68,21 @@ export class World {
 
   _generateCityLayout() {
     const rng = this.rng;
-    const cols = 7;
-    const rows = 7;
-    const margin = 160;
+    const cols = 8;
+    const rows = 8;
+    const margin = 140;
     const bw = (this.width - margin * 2) / cols;
     const bh = (this.height - margin * 2) / rows;
     const styles = ['yard', 'plaza', 'garden', 'market', 'mews'];
     for (let gy = 0; gy < rows; gy++) {
       for (let gx = 0; gx < cols; gx++) {
-        const jitter = 18;
+        const jitter = 10;
         const x = margin + gx * bw + (rng() - 0.5) * jitter;
         const y = margin + gy * bh + (rng() - 0.5) * jitter;
-        const w = bw - 70 - rng() * 20;
-        const h = bh - 70 - rng() * 20;
-        const park = rng() < 0.16;
+        // Tight parcels — thin streets so land fills up
+        const w = bw - 36 - rng() * 10;
+        const h = bh - 36 - rng() * 10;
+        const park = rng() < 0.07;
         this.blocks.push({
           x,
           y,
@@ -90,8 +91,8 @@ export class World {
           park,
           style: park ? 'park' : styles[(rng() * styles.length) | 0],
           seed: (rng() * 1e6) | 0,
-          fence: rng() < 0.55,
-          patio: rng() < 0.4,
+          fence: rng() < 0.65,
+          patio: rng() < 0.5,
         });
       }
     }
@@ -100,55 +101,89 @@ export class World {
   _spawnObjects() {
     const rng = this.rng;
 
-    // Anchor each parcel with real buildings so lots aren't empty canvases
     for (let i = 0; i < this.blocks.length; i++) {
       const b = this.blocks[i];
       if (b.park || b.style === 'park') {
-        // park props
-        for (let t = 0; t < 3; t++) {
-          const x = b.x + 40 + rng() * (b.w - 80);
-          const y = b.y + 40 + rng() * (b.h - 80);
-          this.objects.push(this._allocObject().spawn(rng() < 0.7 ? 'tree' : 'bench', x, y, rng));
+        for (let t = 0; t < 7; t++) {
+          const x = b.x + 28 + rng() * (b.w - 56);
+          const y = b.y + 28 + rng() * (b.h - 56);
+          const kind = rng() < 0.55 ? 'tree' : rng() < 0.8 ? 'bench' : 'person';
+          if (!this._tooCrowded(x, y, 18)) {
+            this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+          }
         }
         continue;
       }
+
       const bigKinds =
         b.style === 'market'
-          ? ['shop', 'kiosk', 'shop']
+          ? ['shop', 'shop', 'kiosk', 'van']
           : b.style === 'mews'
-            ? ['house', 'house', 'shop']
+            ? ['house', 'house', 'house', 'shop']
             : b.style === 'plaza'
-              ? ['building', 'shop', 'kiosk']
-              : ['house', 'house', 'tree'];
-      const n = 1 + ((rng() * 2) | 0);
+              ? ['building', 'shop', 'kiosk', 'building']
+              : b.style === 'garden'
+                ? ['house', 'tree', 'house', 'tree']
+                : ['house', 'house', 'shop', 'tree'];
+
+      // Pack 5–7 buildings/props onto each parcel footprint
+      const n = 5 + ((rng() * 3) | 0);
       for (let k = 0; k < n; k++) {
         const kind = bigKinds[(rng() * bigKinds.length) | 0];
-        const x = b.x + 36 + k * (b.w * 0.32) + rng() * 20;
-        const y = b.y + 40 + rng() * 30;
-        this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+        const col = k % 3;
+        const row = (k / 3) | 0;
+        const x = b.x + 24 + col * (b.w * 0.3) + rng() * 14;
+        const y = b.y + 28 + row * (b.h * 0.26) + rng() * 12;
+        if (!this._tooCrowded(x, y, kindRadius(kind) * 1.05)) {
+          this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+        }
       }
-      // yard clutter
-      for (let c = 0; c < 3; c++) {
-        const kind = rng() < 0.4 ? 'tree' : rng() < 0.7 ? 'bench' : 'hydrant';
-        const x = b.x + 20 + rng() * (b.w - 40);
-        const y = b.y + b.h * 0.55 + rng() * (b.h * 0.35);
-        if (!this._tooCrowded(x, y, 22)) {
+
+      // Yard / sidewalk clutter fills leftover land — grid + jitter
+      const clutterN = 10 + ((rng() * 6) | 0);
+      for (let c = 0; c < clutterN; c++) {
+        if (this.objects.length >= MAX_OBJECTS) break;
+        const roll = rng();
+        const kind =
+          roll < 0.22
+            ? 'tree'
+            : roll < 0.35
+              ? 'bench'
+              : roll < 0.48
+                ? 'hydrant'
+                : roll < 0.62
+                  ? 'cone'
+                  : roll < 0.8
+                    ? 'person'
+                    : roll < 0.9
+                      ? 'bike'
+                      : 'crumb';
+        const cols = 4;
+        const rows = 3;
+        const gx = c % cols;
+        const gy = ((c / cols) | 0) % rows;
+        const x = b.x + 14 + (gx + 0.3 + rng() * 0.5) * ((b.w - 28) / cols);
+        const y = b.y + 14 + (gy + 0.3 + rng() * 0.5) * ((b.h - 28) / rows);
+        if (!this._tooCrowded(x, y, 12)) {
           this.objects.push(this._allocObject().spawn(kind, x, y, rng));
         }
       }
     }
 
-    // Clustered snacks so mid-round streets still hold uneaten pockets
-    const clusterCount = 28;
+    // Street lanes packed with cars, people, cones
+    this._spawnStreetFurniture(rng);
+
+    // Snack clusters in remaining gaps
+    const clusterCount = 36;
     for (let c = 0; c < clusterCount; c++) {
-      const cx = 120 + rng() * (this.width - 240);
-      const cy = 120 + rng() * (this.height - 240);
-      const n = 4 + ((rng() * 5) | 0);
+      const cx = 100 + rng() * (this.width - 200);
+      const cy = 100 + rng() * (this.height - 200);
+      const n = 5 + ((rng() * 6) | 0);
       for (let k = 0; k < n; k++) {
-        const kind = rng() < 0.55 ? 'crumb' : rng() < 0.75 ? 'cone' : 'person';
-        const x = cx + (rng() - 0.5) * 70;
-        const y = cy + (rng() - 0.5) * 70;
-        if (this._tooCrowded(x, y, 14)) continue;
+        const kind = rng() < 0.5 ? 'crumb' : rng() < 0.75 ? 'cone' : 'person';
+        const x = cx + (rng() - 0.5) * 60;
+        const y = cy + (rng() - 0.5) * 60;
+        if (this._tooCrowded(x, y, 12)) continue;
         this.objects.push(this._allocObject().spawn(kind, x, y, rng));
       }
     }
@@ -160,24 +195,76 @@ export class World {
       let y;
       let tries = 0;
       do {
-        if (this.blocks.length && rng() < 0.65) {
+        if (this.blocks.length && rng() < 0.7) {
           const b = this.blocks[(rng() * this.blocks.length) | 0];
-          x = b.x + 28 + rng() * Math.max(16, b.w - 56);
-          y = b.y + 28 + rng() * Math.max(16, b.h - 56);
+          x = b.x + 16 + rng() * Math.max(12, b.w - 32);
+          y = b.y + 16 + rng() * Math.max(12, b.h - 32);
         } else {
-          x = 80 + rng() * (this.width - 160);
-          y = 80 + rng() * (this.height - 160);
+          x = 70 + rng() * (this.width - 140);
+          y = 70 + rng() * (this.height - 140);
         }
         tries++;
-      } while (tries < 10 && this._tooCrowded(x, y, kindRadius(kind) * 1.7));
+      } while (tries < 8 && this._tooCrowded(x, y, kindRadius(kind) * 1.25));
+      if (this.objects.length >= MAX_OBJECTS) break;
       this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+    }
+    // Hard cap — street packing can overshoot before fill loop
+    while (this.objects.length > MAX_OBJECTS) this.objects.pop();
+  }
+
+  _spawnStreetFurniture(rng) {
+    // Cars parked along parcel edges / avenues
+    for (let i = 0; i < this.blocks.length; i++) {
+      if (this.objects.length >= MAX_OBJECTS - 40) break;
+      const b = this.blocks[i];
+      const parked = 1 + ((rng() * 3) | 0);
+      for (let p = 0; p < parked; p++) {
+        const side = p % 4;
+        let x;
+        let y;
+        if (side === 0) {
+          x = b.x + 20 + rng() * (b.w - 40);
+          y = b.y - 22;
+        } else if (side === 1) {
+          x = b.x + b.w + 22;
+          y = b.y + 20 + rng() * (b.h - 40);
+        } else if (side === 2) {
+          x = b.x + 20 + rng() * (b.w - 40);
+          y = b.y + b.h + 22;
+        } else {
+          x = b.x - 22;
+          y = b.y + 20 + rng() * (b.h - 40);
+        }
+        if (x < 80 || y < 80 || x > this.width - 80 || y > this.height - 80) continue;
+        const kind = rng() < 0.7 ? 'car' : rng() < 0.85 ? 'van' : 'bike';
+        if (!this._tooCrowded(x, y, kindRadius(kind) * 1.1)) {
+          this.objects.push(this._allocObject().spawn(kind, x, y, rng));
+        }
+      }
+      // People on sidewalks
+      for (let p = 0; p < 3; p++) {
+        const x = b.x - 10 + rng() * (b.w + 20);
+        const y = b.y - 10 + rng() * (b.h + 20);
+        if (!this._tooCrowded(x, y, 14)) {
+          this.objects.push(this._allocObject().spawn('person', x, y, rng));
+        }
+      }
     }
   }
 
   _tooCrowded(x, y, minD) {
-    for (let i = 0; i < this.objects.length; i++) {
+    // Sample recent objects only for spawn-time density — O(k) not O(n²)
+    const n = this.objects.length;
+    const start = Math.max(0, n - 140);
+    const min2 = minD * minD;
+    for (let i = start; i < n; i++) {
       const o = this.objects[i];
-      if (dist2(o.x, o.y, x, y) < minD * minD) return true;
+      if (dist2(o.x, o.y, x, y) < min2) return true;
+    }
+    // Also check a few random earlier ones
+    for (let t = 0; t < 12 && n > 0; t++) {
+      const o = this.objects[(Math.random() * n) | 0];
+      if (dist2(o.x, o.y, x, y) < min2) return true;
     }
     return false;
   }
@@ -199,11 +286,9 @@ export class World {
     const usedNames = new Set();
     for (let p = 0; p < BOT_PROFILES.length; p++) {
       const profile = BOT_PROFILES[p];
-      // two of some types for variety
       const copies = p < 2 ? 2 : 1;
       for (let c = 0; c < copies; c++) {
         let name = profile.names[(rng() * profile.names.length) | 0];
-        // Ensure unique nicknames on the board
         for (let n = 0; n < profile.names.length; n++) {
           const candidate = profile.names[(n + c + p) % profile.names.length];
           if (!usedNames.has(candidate)) {
@@ -262,7 +347,6 @@ export class World {
 
   step(dt) {
     if (!this.running) return;
-    // clamp huge frames
     if (dt > 0.05) dt = 0.05;
     this.time += dt;
     this.timeLeft -= dt;
@@ -273,13 +357,11 @@ export class World {
 
     const rng = this.rng;
 
-    // Bots think
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
       if (!h.isPlayer) updateBot(h, this, dt, rng);
     }
 
-    // Optional command pass-through for future net sync
     const cmds = this.session.collectLocalCommands(this.holes);
     this.session.applyCommands(this, cmds);
 
@@ -319,7 +401,6 @@ export class World {
       for (let i = 0; i < near.length; i++) {
         const e = near[i];
         if (e === hole) continue;
-
         if (!e.alive) continue;
 
         if (e.isHole) {
@@ -348,18 +429,20 @@ export class World {
 
     const canEat = obj.radius <= reach;
     if (!canEat) {
-      // wobble at rim
       if (d2 < (hole.radius + obj.radius * 0.2) * (hole.radius + obj.radius * 0.2)) {
         if (obj.state !== 'wobbling') obj.beginWobble(hole);
         obj.wobbleT += dt;
         obj.wobbleAmp = 0.1 + Math.sin(obj.wobbleT * 18) * 0.08;
-        obj.angle = Math.sin(obj.wobbleT * 16) * obj.wobbleAmp;
+        // Tip toward hole while too big
+        const ang = Math.atan2(hole.y - obj.y, hole.x - obj.x);
+        obj.angle = ang * 0.15 + Math.sin(obj.wobbleT * 16) * obj.wobbleAmp;
+        obj.fallTip = ang * 0.2;
       }
       return;
     }
 
-    // close enough to tip in
-    if (d2 < (hole.radius * 0.75) * (hole.radius * 0.75) || obj.state === 'wobbling') {
+    // Start tipping at the outer rim so the lean is readable before the sink
+    if (d2 < (hole.radius * 0.95) * (hole.radius * 0.95) || obj.state === 'wobbling') {
       if (obj.state !== 'falling') {
         obj.beginFall(hole, rng);
       }
@@ -367,8 +450,10 @@ export class World {
       obj.beginWobble(hole);
     } else {
       obj.wobbleT += dt;
-      obj.angle = Math.sin(obj.wobbleT * 20) * 0.2;
-      if (obj.wobbleT > 0.18) obj.beginFall(hole, rng);
+      const ang = Math.atan2(hole.y - obj.y, hole.x - obj.x);
+      obj.angle = ang * 0.35 + Math.sin(obj.wobbleT * 20) * 0.25;
+      obj.fallTip = 0.5 + Math.sin(obj.wobbleT * 14) * 0.2;
+      if (obj.wobbleT > 0.1) obj.beginFall(hole, rng);
     }
   }
 
@@ -378,13 +463,11 @@ export class World {
     const d2 = dist2(a.x, a.y, b.x, b.y);
     const need = (a.radius * 0.7) * (a.radius * 0.7);
     if (d2 > need) return;
-    // swallow rival
     const mass = b.radius * 0.45;
     a.growFromMass(mass);
     a.score += Math.round(b.score * 0.35) + 50;
     b.alive = false;
     this.particles.gulp(b.x, b.y, b.radius, this.reducedMotion);
-    // Offset away from name chip (chip sits above the hole)
     this.particles.scorePop(
       a.x + a.radius * 0.65,
       a.y + a.radius * 0.15,
@@ -395,22 +478,41 @@ export class World {
   }
 
   _updateFalling(dt) {
+    const slow = this.reducedMotion ? 0.55 : 1;
     for (let i = 0; i < this.objects.length; i++) {
       const o = this.objects[i];
       if (!o.alive || o.state !== 'falling') continue;
       const hole = o.wobbleHole;
       if (!hole || !hole.alive) {
         o.state = 'idle';
+        o.fallDepth = 0;
         continue;
       }
+
+      // Tip phase is slower so lean reads; sink accelerates later
+      const rate = o.fallDepth < 0.5 ? 0.55 : 1.25;
+      o.fallDepth += dt * rate * slow;
       o.x += o.fallVx * dt;
       o.y += o.fallVy * dt;
       o.angle += o.angularVel * dt;
-      o.fallScale -= dt * 1.8;
-      // pull inward
-      o.fallVx += (hole.x - o.x) * 3 * dt;
-      o.fallVy += (hole.y - o.y) * 3 * dt;
-      if (o.fallScale <= 0.15 || dist2(o.x, o.y, hole.x, hole.y) < (hole.radius * 0.2) ** 2) {
+      o.angularVel *= 1 + 0.45 * dt;
+      o.fallTip += dt * 2.2 * slow;
+
+      // Stronger pull once tipped past the rim
+      const pull = (o.fallDepth < 0.35 ? 2.2 : 6) + o.fallDepth * 9;
+      o.fallVx += (hole.x - o.x) * pull * dt;
+      o.fallVy += (hole.y - o.y) * pull * dt;
+      o.fallVx *= 1 - Math.min(0.85, 1.6 * dt);
+      o.fallVy *= 1 - Math.min(0.85, 1.6 * dt);
+
+      // Full size while tipping; shrink only after crossing into the void
+      o.fallScale =
+        o.fallDepth < 0.5
+          ? 1
+          : Math.max(0.3, 1.15 - (o.fallDepth - 0.5) * 1.4);
+
+      // Must visibly tip and sink — never pop out on first frames
+      if (o.fallDepth >= 1) {
         hole.growFromMass(o.mass);
         hole.score += o.score;
         this.particles.gulp(hole.x, hole.y, Math.min(hole.radius, 40), this.reducedMotion);
