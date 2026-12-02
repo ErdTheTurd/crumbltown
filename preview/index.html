@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#6FA8B8" />
+    <meta
+      name="description"
+      content="Crumbltown — swallow a charming little city as a hungry hole. An original browser game."
+    />
+    <title>Crumbltown</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <script type="module" crossorigin src="./assets/index-B11_4zXj.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-HSV4NI5Q.css">
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game" aria-label="Crumbltown game canvas"></canvas>
+
+      <div id="hud" class="panel hidden" aria-live="polite">
+        <div class="hud-top">
+          <div class="hud-brand">Crumbltown</div>
+          <div id="timer" class="hud-timer">2:00</div>
+          <div id="score" class="hud-score">0</div>
+        </div>
+        <ol id="leaderboard" class="leaderboard"></ol>
+        <div id="touch-hint" class="touch-hint hidden">Drag to steer</div>
+      </div>
+
+      <div id="title-screen" class="screen">
+        <div class="screen-card title-card">
+          <div class="title-illu" aria-hidden="true">
+            <svg viewBox="0 0 320 110" width="100%" height="110">
+              <defs>
+                <linearGradient id="skywash" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#7EB4C4" stop-opacity="0.35" />
+                  <stop offset="100%" stop-color="#A8C9B0" stop-opacity="0.15" />
+                </linearGradient>
+              </defs>
+              <rect x="0" y="0" width="320" height="110" fill="url(#skywash)" rx="12" />
+              <!-- tiny town row -->
+              <path d="M18 78 L18 52 L32 40 L46 52 L46 78 Z" fill="#E8DCC8" stroke="#2A241F" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M52 78 L52 48 L70 48 L70 78 Z" fill="#B86B52" stroke="#2A241F" stroke-width="1.8"/>
+              <path d="M52 48 L61 34 L70 48" fill="#7A5548" stroke="#2A241F" stroke-width="1.6"/>
+              <rect x="78" y="44" width="36" height="34" fill="#3F7A6A" stroke="#2A241F" stroke-width="1.8" rx="2"/>
+              <path d="M74 48 H118" stroke="#C9952A" stroke-width="6" stroke-linecap="round"/>
+              <rect x="122" y="38" width="28" height="40" fill="#9AA7AE" stroke="#2A241F" stroke-width="1.8"/>
+              <circle cx="168" cy="58" r="16" fill="#4F8A5A" stroke="#2A241F" stroke-width="1.7"/>
+              <rect x="165" y="58" width="6" height="20" fill="#6B4E38" stroke="#2A241F" stroke-width="1.3"/>
+              <rect x="188" y="50" width="42" height="28" fill="#D9CDB8" stroke="#2A241F" stroke-width="1.8" rx="3"/>
+              <path d="M186 54 H232" stroke="#C45A4A" stroke-width="5" stroke-linecap="round"/>
+              <!-- hole hero -->
+              <ellipse cx="260" cy="66" rx="34" ry="30" fill="#6B5340" stroke="#2A241F" stroke-width="2.2"/>
+              <ellipse cx="260" cy="66" rx="26" ry="22" fill="#1E1814"/>
+              <ellipse cx="254" cy="60" rx="8" ry="5" fill="#3A3028" opacity="0.7"/>
+              <path d="M232 58 Q240 48 250 52" fill="none" stroke="#8B6B4A" stroke-width="2" stroke-linecap="round"/>
+              <circle cx="238" cy="70" r="2.2" fill="#8B7355"/>
+              <circle cx="278" cy="74" r="1.8" fill="#8B7355"/>
+              <path d="M8 86 H312" stroke="#2A241F" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
+            </svg>
+          </div>
+          <h1 class="brand-title">Crumbltown</h1>
+          <p class="tagline">
+            Tip the city into your hole. Grow. Out-gulp the rivals.
+          </p>
+          <label class="nick-label" for="nickname">Your nickname</label>
+          <input
+            id="nickname"
+            class="nick-input"
+            type="text"
+            maxlength="14"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Wanderer"
+          />
+          <button id="btn-play" class="btn primary" type="button">Play</button>
+          <p class="hint">Mouse to steer · Touch: drag anywhere · ~2 min rounds</p>
+        </div>
+      </div>
+
+      <div id="results-screen" class="screen hidden">
+        <div class="screen-card results-card">
+          <h2 class="results-title">Round over</h2>
+          <p id="results-rank" class="results-rank"></p>
+          <ol id="results-board" class="results-board"></ol>
+          <button id="btn-again" class="btn primary" type="button">Play again</button>
+          <button id="btn-menu" class="btn ghost" type="button">Title</button>
+        </div>
+      </div>
+
+      <div id="fps-meter" class="fps-meter hidden" aria-hidden="true"></div>
+    </div>
+  </body>
+</html>

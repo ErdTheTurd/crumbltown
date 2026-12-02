@@ -31,19 +31,34 @@
 
       <div id="title-screen" class="screen">
         <div class="screen-card title-card">
-          <div class="title-mark" aria-hidden="true">
-            <svg viewBox="0 0 120 120" width="88" height="88">
-              <ellipse cx="60" cy="62" rx="48" ry="44" fill="#1E1814" />
-              <ellipse cx="60" cy="58" rx="40" ry="36" fill="#2A221C" />
-              <path
-                d="M22 54 Q30 40 48 46 Q60 38 74 48 Q90 42 98 56"
-                fill="none"
-                stroke="#5C4A3A"
-                stroke-width="3.5"
-                stroke-linecap="round"
-              />
-              <circle cx="44" cy="52" r="3" fill="#8B6B4A" opacity="0.5" />
-              <circle cx="72" cy="50" r="2.5" fill="#8B6B4A" opacity="0.4" />
+          <div class="title-illu" aria-hidden="true">
+            <svg viewBox="0 0 320 110" width="100%" height="110">
+              <defs>
+                <linearGradient id="skywash" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#7EB4C4" stop-opacity="0.35" />
+                  <stop offset="100%" stop-color="#A8C9B0" stop-opacity="0.15" />
+                </linearGradient>
+              </defs>
+              <rect x="0" y="0" width="320" height="110" fill="url(#skywash)" rx="12" />
+              <!-- tiny town row -->
+              <path d="M18 78 L18 52 L32 40 L46 52 L46 78 Z" fill="#E8DCC8" stroke="#2A241F" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M52 78 L52 48 L70 48 L70 78 Z" fill="#B86B52" stroke="#2A241F" stroke-width="1.8"/>
+              <path d="M52 48 L61 34 L70 48" fill="#7A5548" stroke="#2A241F" stroke-width="1.6"/>
+              <rect x="78" y="44" width="36" height="34" fill="#3F7A6A" stroke="#2A241F" stroke-width="1.8" rx="2"/>
+              <path d="M74 48 H118" stroke="#C9952A" stroke-width="6" stroke-linecap="round"/>
+              <rect x="122" y="38" width="28" height="40" fill="#9AA7AE" stroke="#2A241F" stroke-width="1.8"/>
+              <circle cx="168" cy="58" r="16" fill="#4F8A5A" stroke="#2A241F" stroke-width="1.7"/>
+              <rect x="165" y="58" width="6" height="20" fill="#6B4E38" stroke="#2A241F" stroke-width="1.3"/>
+              <rect x="188" y="50" width="42" height="28" fill="#D9CDB8" stroke="#2A241F" stroke-width="1.8" rx="3"/>
+              <path d="M186 54 H232" stroke="#C45A4A" stroke-width="5" stroke-linecap="round"/>
+              <!-- hole hero -->
+              <ellipse cx="260" cy="66" rx="34" ry="30" fill="#6B5340" stroke="#2A241F" stroke-width="2.2"/>
+              <ellipse cx="260" cy="66" rx="26" ry="22" fill="#1E1814"/>
+              <ellipse cx="254" cy="60" rx="8" ry="5" fill="#3A3028" opacity="0.7"/>
+              <path d="M232 58 Q240 48 250 52" fill="none" stroke="#8B6B4A" stroke-width="2" stroke-linecap="round"/>
+              <circle cx="238" cy="70" r="2.2" fill="#8B7355"/>
+              <circle cx="278" cy="74" r="1.8" fill="#8B7355"/>
+              <path d="M8 86 H312" stroke="#2A241F" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
             </svg>
           </div>
           <h1 class="brand-title">Crumbltown</h1>

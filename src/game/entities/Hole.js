@@ -29,11 +29,11 @@ export class Hole {
     this.inputY = 0;
     this._cells = null;
     this._qStamp = 0;
-    // bot scratch
     this._aiTimer = 0;
     this._aiTx = 0;
     this._aiTy = 0;
     this._fear = 0;
+    this._hunt = 0;
   }
 
   spawn(opts) {
@@ -58,6 +58,7 @@ export class Hole {
     this._aiTx = this.x;
     this._aiTy = this.y;
     this._fear = 0;
+    this._hunt = 0;
     return this;
   }
 
@@ -67,20 +68,20 @@ export class Hole {
     this.inputY = n.y;
   }
 
-  /** Speed slows slightly as hole grows — keeps late game readable. */
   maxSpeed() {
-    return clamp(210 - this.radius * 0.35, 95, 210);
+    // Slightly slower overall so farming doesn't clear streets in 20s
+    return clamp(185 - this.radius * 0.4, 85, 185);
   }
 
   growFromMass(mass) {
-    this.score += Math.round(mass * 8);
-    // Early gulps feel chunky; taper so late game doesn't explode.
-    const ease = this.targetRadius < 40 ? 1.35 : this.targetRadius < 80 ? 1.1 : 0.85;
-    const grow = Math.sqrt(mass) * 1.25 * ease;
+    // Score still rewards gulps; radius grows slowly so buildings arrive mid/late round.
+    this.score += Math.round(mass * 6);
+    const r = this.targetRadius;
+    const ease = r < 36 ? 0.72 : r < 55 ? 0.55 : r < 75 ? 0.42 : 0.32;
+    const grow = Math.sqrt(mass) * 0.62 * ease;
     this.targetRadius += grow;
-    // Mild pulse only — avoid lingering oval squash while chain-gulping.
-    this.squash = Math.min(this.squash, 0.88);
-    this.squashT = 0.14;
+    this.squash = Math.min(this.squash, 0.9);
+    this.squashT = 0.12;
   }
 
   updateMotion(dt) {
@@ -88,7 +89,6 @@ export class Hole {
     const spd = this.maxSpeed();
     const ax = this.inputX * spd;
     const ay = this.inputY * spd;
-    // light inertia
     this.vx = this.vx * 0.82 + ax * 0.18;
     this.vy = this.vy * 0.82 + ay * 0.18;
     this.x += this.vx * dt;
@@ -97,9 +97,8 @@ export class Hole {
     this.x = clamp(this.x, margin, WORLD.width - margin);
     this.y = clamp(this.y, margin, WORLD.height - margin);
 
-    // smooth radius toward target
     const dr = this.targetRadius - this.radius;
-    this.radius += dr * Math.min(1, 4.5 * dt);
+    this.radius += dr * Math.min(1, 3.8 * dt);
 
     if (this.squashT > 0) {
       this.squashT -= dt;

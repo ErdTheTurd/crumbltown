@@ -23,9 +23,13 @@ export class Camera {
     const smooth = this.reduced ? 8 : 4.5;
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
-    // zoom out as hole grows — stay readable late-game
-    const z = clampZoom(1.12 - (hole.radius - 22) * 0.003);
-    this.targetZoom = z;
+    // Stay close early so hand-inked detail reads; still clamp hole screen size.
+    let z = 1.55 - (hole.radius - 22) * 0.004;
+    const viewMin = Math.min(this.viewW, this.viewH);
+    const maxHolePx = viewMin * 0.4;
+    const cap = maxHolePx / Math.max(hole.radius * 2.2, 1);
+    z = Math.min(z, cap);
+    this.targetZoom = clampZoom(z);
     const zSmooth = this.reduced ? 3 : 1.8;
     this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, zSmooth * dt));
   }
@@ -46,7 +50,7 @@ export class Camera {
 }
 
 function clampZoom(z) {
-  return z < 0.42 ? 0.42 : z > 1.15 ? 1.15 : z;
+  return z < 0.36 ? 0.36 : z > 1.65 ? 1.65 : z;
 }
 
 export class Renderer {
@@ -65,23 +69,27 @@ export class Renderer {
   }
 
   _buildGround() {
-    // Cached city ground texture tile
     const g = document.createElement('canvas');
     g.width = 512;
     g.height = 512;
     const c = g.getContext('2d');
     const rng = mulberry32(42);
-    c.fillStyle = PALETTE.grass;
+    // Soft mottled lawn — not flat fill
+    const grad = c.createLinearGradient(0, 0, 512, 512);
+    grad.addColorStop(0, '#6E9A72');
+    grad.addColorStop(0.5, '#7AAB7E');
+    grad.addColorStop(1, '#628F6A');
+    c.fillStyle = grad;
     c.fillRect(0, 0, 512, 512);
-    // grass flecks
-    for (let i = 0; i < 400; i++) {
-      c.fillStyle = rng() > 0.5 ? PALETTE.grassDark : '#7AAB7E';
-      c.fillRect(rng() * 512, rng() * 512, 2 + rng() * 3, 1 + rng());
+    for (let i = 0; i < 900; i++) {
+      c.fillStyle = rng() > 0.5 ? 'rgba(85,122,90,0.35)' : 'rgba(140,180,130,0.3)';
+      c.beginPath();
+      c.ellipse(rng() * 512, rng() * 512, 2 + rng() * 6, 1 + rng() * 3, rng(), 0, Math.PI * 2);
+      c.fill();
     }
-    // paper grain
-    c.globalAlpha = 0.06;
-    for (let i = 0; i < 800; i++) {
-      c.fillStyle = '#2A241F';
+    c.globalAlpha = 0.07;
+    for (let i = 0; i < 1000; i++) {
+      c.fillStyle = rng() > 0.5 ? '#2A241F' : '#F2EBE0';
       c.fillRect(rng() * 512, rng() * 512, 1, 1);
     }
     c.globalAlpha = 1;
@@ -137,6 +145,20 @@ export class Renderer {
 
     ctx.restore();
 
+    // Paper tooth + soft vignette — sells illustrated print, not flat UI chrome
+    ctx.save();
+    ctx.globalAlpha = 0.045;
+    ctx.fillStyle = '#2A241F';
+    const grain = this._grain || (this._grain = makeGrain());
+    ctx.drawImage(grain, 0, 0, w, h);
+    ctx.globalAlpha = 1;
+    const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.max(w, h) * 0.72);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(42,36,31,0.16)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+
     if (input) input.drawStick(ctx);
   }
 
@@ -171,100 +193,30 @@ export class Renderer {
   }
 
   _drawBlocks(ctx, world) {
+    const cam = this.camera;
+    const hw = cam.viewW / cam.zoom / 2 + 80;
+    const hh = cam.viewH / cam.zoom / 2 + 80;
     for (let i = 0; i < world.blocks.length; i++) {
       const b = world.blocks[i];
-      const rng = mulberry32(b.seed);
-      // sidewalk ring
-      ctx.fillStyle = PALETTE.sidewalk;
-      roundish(ctx, b.x - 14, b.y - 14, b.w + 28, b.h + 28, 14, rng);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(42,36,31,0.2)';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      if (b.park) {
-        ctx.fillStyle = '#5F8F68';
-        roundish(ctx, b.x, b.y, b.w, b.h, 18, rng);
-        ctx.fill();
-        ctx.strokeStyle = PALETTE.ink;
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        ctx.strokeStyle = '#C9BDAA';
-        ctx.lineWidth = 7;
-        ctx.beginPath();
-        ctx.moveTo(b.x + 20, b.y + b.h / 2);
-        ctx.quadraticCurveTo(b.x + b.w / 2, b.y + 30, b.x + b.w - 20, b.y + b.h / 2);
-        ctx.stroke();
-        // tiny pond
-        ctx.fillStyle = '#7EA8B4';
-        ctx.beginPath();
-        ctx.ellipse(b.x + b.w * 0.55, b.y + b.h * 0.55, 22, 14, -0.2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = PALETTE.ink;
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-      } else {
-        const fill = b.seed % 3 === 0 ? '#D8CCB6' : b.seed % 3 === 1 ? '#CFC3AD' : '#D2C8B4';
-        ctx.fillStyle = fill;
-        roundish(ctx, b.x, b.y, b.w, b.h, 12, rng);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(42,36,31,0.28)';
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        // courtyard hatch
-        ctx.save();
-        ctx.strokeStyle = 'rgba(42,36,31,0.06)';
-        ctx.lineWidth = 1;
-        for (let hx = b.x + 8; hx < b.x + b.w - 8; hx += 14) {
-          ctx.beginPath();
-          ctx.moveTo(hx, b.y + 6);
-          ctx.lineTo(hx + 8, b.y + b.h - 6);
-          ctx.stroke();
-        }
-        ctx.restore();
-        // planter boxes / lamp posts — static décor, not gameplay props
-        const decor = 2 + (b.seed % 3);
-        for (let d = 0; d < decor; d++) {
-          const dx = b.x + 18 + ((b.seed + d * 97) % Math.max(1, (b.w - 36) | 0));
-          const dy = b.y + 16 + ((b.seed + d * 53) % Math.max(1, (b.h - 32) | 0));
-          if (d % 2 === 0) {
-            ctx.fillStyle = '#5A7A4A';
-            ctx.fillRect(dx - 6, dy - 4, 12, 8);
-            ctx.strokeStyle = PALETTE.ink;
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(dx - 6, dy - 4, 12, 8);
-            ctx.fillStyle = '#6B8F5A';
-            ctx.beginPath();
-            ctx.arc(dx - 2, dy - 6, 3, 0, Math.PI * 2);
-            ctx.arc(dx + 3, dy - 7, 2.5, 0, Math.PI * 2);
-            ctx.fill();
-          } else {
-            ctx.strokeStyle = PALETTE.ink;
-            ctx.lineWidth = 1.8;
-            ctx.beginPath();
-            ctx.moveTo(dx, dy + 10);
-            ctx.lineTo(dx, dy - 8);
-            ctx.stroke();
-            ctx.fillStyle = PALETTE.awningGold;
-            ctx.beginPath();
-            ctx.arc(dx, dy - 10, 3.5, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-          }
-        }
-      }
+      if (b.x > cam.x + hw || b.x + b.w < cam.x - hw) continue;
+      if (b.y > cam.y + hh || b.y + b.h < cam.y - hh) continue;
+      drawLivedInBlock(ctx, b, this.atlas);
     }
 
-    // dashed road centerlines across main avenues
+    // Only draw avenue dashes when the axes are on-screen
     ctx.save();
     ctx.strokeStyle = PALETTE.roadLine;
     ctx.lineWidth = 2;
     ctx.setLineDash([12, 14]);
     ctx.beginPath();
-    ctx.moveTo(100, world.height / 2);
-    ctx.lineTo(world.width - 100, world.height / 2);
-    ctx.moveTo(world.width / 2, 100);
-    ctx.lineTo(world.width / 2, world.height - 100);
+    if (Math.abs(cam.y - world.height / 2) < hh + 40) {
+      ctx.moveTo(cam.x - hw, world.height / 2);
+      ctx.lineTo(cam.x + hw, world.height / 2);
+    }
+    if (Math.abs(cam.x - world.width / 2) < hw + 40) {
+      ctx.moveTo(world.width / 2, cam.y - hh);
+      ctx.lineTo(world.width / 2, cam.y + hh);
+    }
     ctx.stroke();
     ctx.restore();
   }
@@ -316,9 +268,31 @@ export class Renderer {
 
       atlas.draw(ctx, key, o.x, o.y - dh * 0.15, dw, dh, o.angle);
 
-      if (o.sign && o.radius > 40 && cam.zoom > 0.45) {
+      // Facade / awning text matches the world name for this building
+      if (o.signShort && cam.zoom > 0.38) {
+        const label = o.signShort;
+        let fontPx = Math.max(8, Math.min(14, dh * 0.14));
+        if (o.kind === 'shop' || o.kind === 'kiosk') fontPx = Math.max(9, dh * 0.13);
+        if (o.kind === 'van') fontPx = Math.max(8, dw * 0.12);
+        ctx.save();
+        ctx.translate(o.x, o.y - dh * 0.15);
+        if (o.angle) ctx.rotate(o.angle);
         ctx.fillStyle = PALETTE.ink;
-        ctx.font = `${Math.max(9, 11 * scale)}px "Shantell Sans", sans-serif`;
+        ctx.font = `700 ${fontPx}px "Shantell Sans", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        let ty = 0;
+        if (o.kind === 'shop') ty = dh * 0.08;
+        else if (o.kind === 'kiosk') ty = dh * 0.12;
+        else if (o.kind === 'van') ty = -dh * 0.05;
+        else if (o.kind === 'building') ty = dh * 0.38;
+        else if (o.kind === 'house') ty = -dh * 0.42;
+        else ty = -dh * 0.4;
+        ctx.fillText(label, 0, ty);
+        ctx.restore();
+      } else if (o.sign && o.kind === 'house' && cam.zoom > 0.5) {
+        ctx.fillStyle = PALETTE.inkSoft;
+        ctx.font = `${Math.max(8, 9 * scale)}px "Shantell Sans", sans-serif`;
         ctx.textAlign = 'center';
         ctx.fillText(o.sign, o.x, o.y - dh * 0.55);
       }
@@ -340,53 +314,70 @@ export class Renderer {
       const rx = h.radius * pulse;
       const ry = h.radius * (2 - pulse);
 
+      // Soft contact shadow under rim
+      ctx.fillStyle = 'rgba(42,36,31,0.18)';
+      ctx.beginPath();
+      ctx.ellipse(h.x + 2, h.y + ry * 0.15, rx * 1.2, ry * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+
       // crumbly outer dirt apron
       ctx.fillStyle = '#6B5340';
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.16, ry * 1.16, h.id, 0.07);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.18, ry * 1.18, h.id, 0.09);
       ctx.fill();
 
-      // rim lip
+      // mid dirt lip
       ctx.fillStyle = PALETTE.holeRim;
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.06, ry * 1.06, h.id + 1, 0.05);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.08, ry * 1.08, h.id + 1, 0.06);
       ctx.fill();
 
-      // void with depth rings
-      const g = ctx.createRadialGradient(h.x - rx * 0.1, h.y - ry * 0.15, ry * 0.05, h.x, h.y, rx);
-      g.addColorStop(0, '#2E2420');
-      g.addColorStop(0.45, PALETTE.holeInner);
+      // lighter cracked lip ring
+      ctx.fillStyle = '#7A6250';
+      ctx.beginPath();
+      irregularEllipse(ctx, h.x, h.y, rx * 1.02, ry * 1.02, h.id + 4, 0.05);
+      ctx.fill();
+
+      // void with depth
+      const g = ctx.createRadialGradient(h.x - rx * 0.12, h.y - ry * 0.18, ry * 0.05, h.x, h.y, rx);
+      g.addColorStop(0, '#3A3028');
+      g.addColorStop(0.35, PALETTE.holeInner);
       g.addColorStop(1, PALETTE.holeVoid);
       ctx.fillStyle = g;
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 0.9, ry * 0.9, h.id + 2, 0.035);
+      irregularEllipse(ctx, h.x, h.y, rx * 0.9, ry * 0.9, h.id + 2, 0.04);
       ctx.fill();
 
-      ctx.strokeStyle = 'rgba(139,107,74,0.35)';
-      ctx.lineWidth = Math.max(1.2, rx * 0.04);
+      ctx.strokeStyle = 'rgba(139,107,74,0.4)';
+      ctx.lineWidth = Math.max(1.2, rx * 0.045);
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 0.62, ry * 0.62, h.id + 3, 0.03);
+      irregularEllipse(ctx, h.x, h.y, rx * 0.58, ry * 0.58, h.id + 3, 0.03);
       ctx.stroke();
 
-      // ink outline + crumb highlights
+      // ink outline
       ctx.strokeStyle = PALETTE.ink;
-      ctx.lineWidth = 2.4;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
-      irregularEllipse(ctx, h.x, h.y, rx * 1.16, ry * 1.16, h.id, 0.07);
+      irregularEllipse(ctx, h.x, h.y, rx * 1.18, ry * 1.18, h.id, 0.09);
       ctx.stroke();
 
-      ctx.fillStyle = PALETTE.holeRimLight;
-      for (let c = 0; c < 5; c++) {
-        const a = h.id * 1.7 + c * 1.3;
+      // pebbles + grass tufts on rim
+      for (let c = 0; c < 7; c++) {
+        const a = h.id * 1.7 + c * 0.95;
+        const px = h.x + Math.cos(a) * rx * 1.08;
+        const py = h.y + Math.sin(a) * ry * 1.08;
+        ctx.fillStyle = c % 2 === 0 ? PALETTE.holeRimLight : '#8B7355';
         ctx.beginPath();
-        ctx.arc(
-          h.x + Math.cos(a) * rx * 1.05,
-          h.y + Math.sin(a) * ry * 1.05,
-          2 + (c % 3),
-          0,
-          Math.PI * 2
-        );
+        ctx.ellipse(px, py, 2 + (c % 3), 1.5 + (c % 2), a, 0, Math.PI * 2);
         ctx.fill();
+        if (c % 3 === 0) {
+          ctx.strokeStyle = PALETTE.grassDark;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.quadraticCurveTo(px + 2, py - 5, px - 1, py - 8);
+          ctx.stroke();
+        }
       }
 
       // name tag — paper chip, always readable
@@ -397,8 +388,13 @@ export class Renderer {
         const lx = h.x - tw / 2 - 7;
         const ly = h.y - ry - 20;
         ctx.fillStyle = '#F2EBE0';
-        ctx.strokeStyle = h.isPlayer ? PALETTE.mustard : PALETTE.ink;
-        ctx.lineWidth = h.isPlayer ? 2.6 : 1.8;
+        let stroke = PALETTE.ink;
+        if (h.isPlayer) stroke = PALETTE.mustard;
+        else if (h.botType === 'hunter') stroke = PALETTE.brick;
+        else if (h.botType === 'cautious') stroke = PALETTE.awning;
+        else if (h.botType === 'farmer') stroke = PALETTE.moss;
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = h.isPlayer || h._hunt > 0.4 || h._fear > 0.5 ? 2.8 : 1.8;
         roundRectPath(ctx, lx, ly - 12, tw + 14, 18, 7);
         ctx.fill();
         ctx.stroke();
@@ -442,6 +438,19 @@ export class Renderer {
       }
     }
   }
+}
+
+function makeGrain() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const g = c.getContext('2d');
+  const rng = mulberry32(99);
+  for (let i = 0; i < 1800; i++) {
+    g.fillStyle = rng() > 0.5 ? '#2A241F' : '#F2EBE0';
+    g.fillRect(rng() * 256, rng() * 256, 1, 1);
+  }
+  return c;
 }
 
 function irregularEllipse(ctx, cx, cy, rx, ry, seed, wobble) {
@@ -507,35 +516,332 @@ function baseRadius(kind) {
 function spriteSize(kind) {
   const map = {
     crumb: { w: 14, h: 12 },
-    cone: { w: 28, h: 34 },
-    hydrant: { w: 26, h: 34 },
-    person: { w: 22, h: 32 },
-    bike: { w: 40, h: 26 },
-    bench: { w: 44, h: 22 },
-    kiosk: { w: 48, h: 48 },
-    tree: { w: 52, h: 62 },
-    car: { w: 64, h: 34 },
-    van: { w: 72, h: 38 },
-    house: { w: 78, h: 72 },
-    shop: { w: 90, h: 80 },
-    building: { w: 100, h: 118 },
+    cone: { w: 34, h: 42 },
+    hydrant: { w: 32, h: 42 },
+    person: { w: 30, h: 44 },
+    bike: { w: 50, h: 32 },
+    bench: { w: 52, h: 26 },
+    kiosk: { w: 58, h: 58 },
+    tree: { w: 72, h: 86 },
+    car: { w: 78, h: 42 },
+    van: { w: 88, h: 46 },
+    house: { w: 110, h: 100 },
+    shop: { w: 128, h: 112 },
+    building: { w: 140, h: 158 },
   };
   return map[kind] || { w: 32, h: 32 };
 }
 
 function spriteKey(o) {
   switch (o.kind) {
+    case 'cone':
+      return `cone${o.variant % 4}`;
+    case 'hydrant':
+      return `hydrant${o.variant % 3}`;
+    case 'bench':
+      return `bench${o.variant % 4}`;
+    case 'bike':
+      return `bike${o.variant % 4}`;
     case 'person':
-      return `person${o.variant % 4}`;
+      return `person${o.variant % 8}`;
     case 'tree':
-      return `tree${o.variant % 3}`;
+      return `tree${o.variant % 6}`;
     case 'car':
-      return `car${o.huePick % 4}`;
+      return `car${o.huePick % 8}`;
+    case 'van':
+      return `van${o.variant % 4}`;
+    case 'kiosk':
+      return `kiosk${o.variant % 5}`;
     case 'house':
-      return `house${o.variant % 3}`;
+      return `house${o.variant % 6}`;
     case 'shop':
-      return `shop${o.variant % 2}`;
+      return `shop${o.variant % 6}`;
+    case 'building':
+      return `building${o.variant % 4}`;
+    case 'crumb':
+      return `crumb${o.variant % 4}`;
     default:
       return o.kind;
   }
+}
+
+/** Composed illustrated parcel — yards, fences, beds, paths, not empty hatch. */
+function drawLivedInBlock(ctx, b, atlas) {
+  const rng = mulberry32(b.seed);
+
+  // Sidewalk ring with broken curb line
+  ctx.fillStyle = '#C9BDAA';
+  roundish(ctx, b.x - 16, b.y - 16, b.w + 32, b.h + 32, 16, rng);
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.ink;
+  ctx.lineWidth = 1.8;
+  ctx.globalAlpha = 0.35;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  if (b.park || b.style === 'park') {
+    drawParkBlock(ctx, b, rng, atlas);
+    return;
+  }
+
+  // Main lot fill by style
+  const fills = {
+    yard: '#B9C8A6',
+    plaza: '#D2C6B2',
+    garden: '#A8BC98',
+    market: '#D6C8B4',
+    mews: '#C8BCAA',
+  };
+  ctx.fillStyle = fills[b.style] || '#C8BCAA';
+  roundish(ctx, b.x, b.y, b.w, b.h, 12, rng);
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.ink;
+  ctx.lineWidth = 2;
+  ctx.globalAlpha = 0.45;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Building pad(s) — painted footprints so lots feel occupied even before props
+  const pads = 1 + ((b.seed >> 3) % 2);
+  for (let p = 0; p < pads; p++) {
+    const pw = 48 + rng() * Math.min(80, b.w * 0.35);
+    const ph = 40 + rng() * Math.min(60, b.h * 0.3);
+    const px = b.x + 18 + p * (b.w * 0.35) + rng() * 10;
+    const py = b.y + 20 + rng() * 16;
+    ctx.fillStyle = p % 2 === 0 ? '#E0D4C0' : '#D8CCB8';
+    roundish(ctx, px, py, pw, ph, 6, rng);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(42,36,31,0.25)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    // tiny foundation shadow
+    ctx.fillStyle = 'rgba(42,36,31,0.08)';
+    ctx.fillRect(px + 4, py + ph - 4, pw - 8, 4);
+  }
+
+  if (b.style === 'yard' || b.style === 'garden') {
+    // Lawn patches + flower beds
+    for (let g = 0; g < 6; g++) {
+      ctx.fillStyle = g % 2 === 0 ? 'rgba(79,122,98,0.35)' : 'rgba(110,154,114,0.3)';
+      ctx.beginPath();
+      ctx.ellipse(
+        b.x + 24 + rng() * (b.w - 48),
+        b.y + b.h * 0.55 + rng() * (b.h * 0.3),
+        12 + rng() * 18,
+        7 + rng() * 10,
+        rng() * 0.5,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    }
+    // flower bed
+    const bx = b.x + 20 + rng() * 30;
+    const by = b.y + b.h - 50;
+    ctx.fillStyle = '#6B4E38';
+    roundish(ctx, bx, by, 40, 14, 4, rng);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    const blooms = [PALETTE.brick, PALETTE.mustard, '#7A5A8A', PALETTE.awningAlt];
+    for (let f = 0; f < 5; f++) {
+      ctx.fillStyle = blooms[f % blooms.length];
+      ctx.beginPath();
+      ctx.arc(bx + 6 + f * 7, by + 5 + (f % 2), 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (b.style === 'plaza') {
+    for (let i = 0; i < 14; i++) {
+      const cx = b.x + 12 + rng() * (b.w - 24);
+      const cy = b.y + 12 + rng() * (b.h - 24);
+      ctx.fillStyle = rng() > 0.5 ? '#C4B8A4' : '#B8AC98';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 5 + rng() * 5, 3 + rng() * 3, rng(), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(42,36,31,0.2)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+  } else if (b.style === 'market') {
+    for (let s = 0; s < 3; s++) {
+      const sx = b.x + 14 + s * ((b.w - 36) / 3);
+      const sy = b.y + b.h * 0.55 + (s % 2) * 18;
+      ctx.fillStyle = s % 2 === 0 ? PALETTE.awningAlt : PALETTE.awningGold;
+      roundish(ctx, sx, sy, 34, 14, 3, rng);
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = '#F2EBE0';
+      ctx.globalAlpha = 0.35;
+      for (let t = 0; t < 3; t++) ctx.fillRect(sx + 4 + t * 10, sy + 2, 5, 10);
+      ctx.globalAlpha = 1;
+    }
+  } else {
+    // mews: brick path
+    ctx.strokeStyle = 'rgba(42,36,31,0.12)';
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(b.x + 16, b.y + b.h - 20);
+    ctx.quadraticCurveTo(b.x + b.w * 0.4, b.y + b.h * 0.5, b.x + b.w - 20, b.y + 30);
+    ctx.stroke();
+  }
+
+  // Fence with posts
+  if (b.fence) {
+    const fy = b.y + 8;
+    ctx.strokeStyle = PALETTE.wood;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(b.x + 6, fy);
+    for (let fx = b.x + 6; fx < b.x + b.w - 6; fx += 12) {
+      ctx.lineTo(fx + 3, fy - 6 - rng() * 3);
+      ctx.lineTo(fx + 9, fy);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+    for (let fx = b.x + 10; fx < b.x + b.w - 10; fx += 24) {
+      ctx.fillStyle = PALETTE.wood;
+      ctx.fillRect(fx - 2, fy - 2, 4, 10);
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.strokeRect(fx - 2, fy - 2, 4, 10);
+    }
+  }
+
+  if (b.patio) {
+    const px = b.x + b.w * 0.52;
+    const py = b.y + b.h * 0.58;
+    ctx.fillStyle = '#C2B6A2';
+    roundish(ctx, px, py, 42, 32, 5, rng);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(42,36,31,0.15)';
+    ctx.beginPath();
+    ctx.moveTo(px + 6, py + 10);
+    ctx.lineTo(px + 36, py + 10);
+    ctx.moveTo(px + 6, py + 20);
+    ctx.lineTo(px + 36, py + 20);
+    ctx.stroke();
+  }
+
+  // Edge clutter — lamps, planters, crates, barrels
+  const clutter = 4 + (b.seed % 4);
+  for (let d = 0; d < clutter; d++) {
+    const edge = d % 4;
+    let dx;
+    let dy;
+    if (edge === 0) {
+      dx = b.x + 10 + rng() * (b.w - 20);
+      dy = b.y + 8;
+    } else if (edge === 1) {
+      dx = b.x + b.w - 10;
+      dy = b.y + 14 + rng() * (b.h - 28);
+    } else if (edge === 2) {
+      dx = b.x + 10 + rng() * (b.w - 20);
+      dy = b.y + b.h - 10;
+    } else {
+      dx = b.x + 10;
+      dy = b.y + 14 + rng() * (b.h - 28);
+    }
+    const roll = (b.seed + d * 31) % 5;
+    if (roll === 0 && atlas.frames[`lamp${d % 4}`]) {
+      atlas.draw(ctx, `lamp${d % 4}`, dx, dy, 16, 30, (rng() - 0.5) * 0.1);
+    } else if (roll === 1) {
+      ctx.fillStyle = '#5A7A4A';
+      roundish(ctx, dx - 8, dy - 4, 16, 10, 3, rng);
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = '#6B8F5A';
+      ctx.beginPath();
+      ctx.arc(dx - 3, dy - 7, 3.2, 0, Math.PI * 2);
+      ctx.arc(dx + 4, dy - 8, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (roll === 2) {
+      ctx.fillStyle = PALETTE.wood;
+      roundish(ctx, dx - 7, dy - 5, 14, 12, 2, rng);
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.stroke();
+    } else if (roll === 3) {
+      ctx.fillStyle = PALETTE.brick;
+      ctx.beginPath();
+      ctx.ellipse(dx, dy, 6, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(42,36,31,0.35)';
+      ctx.beginPath();
+      ctx.ellipse(dx, dy - 1, 5, 2, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = PALETTE.inkSoft;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(dx - 5, dy - 9, 10, 16);
+      ctx.beginPath();
+      ctx.moveTo(dx - 5, dy - 2);
+      ctx.lineTo(dx + 5, dy - 2);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawParkBlock(ctx, b, rng, atlas) {
+  ctx.fillStyle = '#5A8A62';
+  roundish(ctx, b.x, b.y, b.w, b.h, 18, rng);
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.ink;
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+  // soft grass mottling
+  for (let i = 0; i < 20; i++) {
+    ctx.fillStyle = i % 2 ? 'rgba(70,120,80,0.25)' : 'rgba(130,180,120,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(b.x + rng() * b.w, b.y + rng() * b.h, 10 + rng() * 20, 6 + rng() * 12, rng(), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // winding path
+  ctx.strokeStyle = '#C9BDAA';
+  ctx.lineWidth = 10;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(b.x + 16, b.y + b.h * 0.7);
+  ctx.bezierCurveTo(
+    b.x + b.w * 0.3,
+    b.y + 20,
+    b.x + b.w * 0.6,
+    b.y + b.h - 30,
+    b.x + b.w - 18,
+    b.y + b.h * 0.35
+  );
+  ctx.stroke();
+  ctx.strokeStyle = PALETTE.ink;
+  ctx.lineWidth = 1.2;
+  ctx.globalAlpha = 0.35;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  // pond with shore
+  ctx.fillStyle = '#6A9AAA';
+  ctx.beginPath();
+  ctx.ellipse(b.x + b.w * 0.55, b.y + b.h * 0.55, 24 + rng() * 10, 14 + rng() * 6, -0.25, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.ink;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(242,235,224,0.35)';
+  ctx.beginPath();
+  ctx.ellipse(b.x + b.w * 0.52, b.y + b.h * 0.52, 10, 4, -0.3, 0, Math.PI);
+  ctx.stroke();
+  // benches + lamp
+  if (atlas.frames.bench0) atlas.draw(ctx, 'bench0', b.x + 40, b.y + 36, 28, 14, -0.05);
+  if (atlas.frames.bench1) atlas.draw(ctx, 'bench1', b.x + b.w - 50, b.y + b.h - 40, 28, 14, 0.08);
+  if (atlas.frames.lamp0) atlas.draw(ctx, 'lamp0', b.x + b.w * 0.3, b.y + b.h * 0.4, 14, 28, 0);
 }
