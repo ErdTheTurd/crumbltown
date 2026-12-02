@@ -652,6 +652,8 @@ export class World {
     if (this.timeLeft <= 0) {
       this.timeLeft = 0;
       this.running = false;
+      // Solo never ends on '(out)' — finish any pending soft respawn.
+      if (this.player && !this.player.alive) this._respawnPlayer();
     }
 
     const p = this.player;
@@ -670,22 +672,59 @@ export class World {
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
 
-    // Early game: no bot may outgrow the player by more than ~1.5×.
-    if (this.time < 45 && p && p.alive) {
-      const cap = p.targetRadius * 1.5;
-      for (let i = 0; i < this.holes.length; i++) {
-        const h = this.holes[i];
-        if (h.isPlayer || !h.alive) continue;
-        if (h.targetRadius > cap) h.targetRadius = cap;
-        if (h.radius > cap) h.radius = cap;
-      }
-    }
+    // Hold bots to the player's pace before swallows so they can't eat ahead.
+    this._paceBots();
 
     this._resolveSwallows(dt, rng);
     this._resolveHoles();
     this._updateWobbling(dt);
     this._updateFalling(dt);
     this.particles.update(dt);
+
+    // Clamp again after growth so score/radius can't spike past the cap mid-tick.
+    this._paceBots();
+  }
+
+  /**
+   * Keep bots near a decent human's pace.
+   * First 45s: hard 1.3× score & radius cap (uses a small ref while the player
+   * is dead/respawning so the cap never turns off).
+   * Whole round: soft 1.45× radius / 1.5× score ceiling.
+   */
+  _paceBots() {
+    const p = this.player;
+    if (!p) return;
+    const early = this.time < 45;
+    const refR = p.alive ? p.targetRadius : 24;
+    const refS = Math.max(p.score, 1);
+    const rMult = early ? 1.3 : 1.45;
+    const sMult = early ? 1.3 : 1.5;
+    const rCap = refR * rMult;
+    const sCap = refS * sMult;
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h.isPlayer || !h.alive) continue;
+      if (h.targetRadius > rCap) h.targetRadius = rCap;
+      if (h.radius > rCap) h.radius = rCap;
+      if (h.score > sCap) h.score = Math.round(sCap);
+    }
+  }
+
+  /** Scale bot gains so leaders don't snowball past the player. */
+  _botGainScale(h) {
+    if (!h || h.isPlayer) return 1;
+    const p = this.player;
+    if (!p) return 1;
+    const ref = Math.max(p.score, 1);
+    const ratio = h.score / ref;
+    if (this.time < 45) {
+      if (ratio > 1.15) return 0.28;
+      if (ratio > 1.0) return 0.55;
+      return 0.82;
+    }
+    if (ratio > 1.35) return 0.35;
+    if (ratio > 1.1) return 0.65;
+    return 1;
   }
 
   _resolveSwallows(dt, rng) {
@@ -764,15 +803,29 @@ export class World {
     const d2 = dist2(a.x, a.y, b.x, b.y);
     const need = a.radius * 0.7;
     if (d2 > need * need) return;
+    const scale = this._botGainScale(a);
     const mass = b.radius * 0.45;
-    const bonus = Math.round(b.score * 0.35) + 50;
-    a.growFromMass(mass);
+    let bonus = Math.round(b.score * 0.35) + 50;
+    if (!a.isPlayer) {
+      // Hole-on-hole transfers are the main snowball — keep them modest for bots.
+      bonus = Math.round(bonus * (this.time < 45 ? 0.22 : 0.45) * scale);
+    }
+    a.growFromMass(mass, scale);
     a.score += bonus;
+    const victimR = b.radius;
     b.alive = false;
-    if (b.isPlayer) b._respawnAt = this.time + 2;
-    this.particles.puff(b.x, b.y, b.radius, 1, this.reducedMotion);
+    if (b.isPlayer) {
+      // Soft respawn: keep score, schedule revival; shrink now so pacing stays honest.
+      b._respawnAt = this.time + 2;
+      b.radius = 24;
+      b.targetRadius = 24;
+      b.vx = 0;
+      b.vy = 0;
+      b.clearTarget();
+    }
+    this.particles.puff(b.x, b.y, victimR, 1, this.reducedMotion);
     this.particles.scorePop(a.x, a.y, a.radius, `+${bonus}`);
-    if (a.isPlayer) this.sfx.gulp(b.radius);
+    if (a.isPlayer) this.sfx.gulp(victimR);
     if (this.onGulp) this.onGulp(a, 'hole', b);
   }
 
@@ -799,15 +852,17 @@ export class World {
       o.y = o.fy0 + (h.y - o.fy0) * e;
 
       if (o.fallDepth >= 1) {
-        h.growFromMass(o.mass);
-        h.score += o.score;
+        const scale = this._botGainScale(h);
+        h.growFromMass(o.mass, scale);
+        const pts = Math.round(o.score * scale);
+        h.score += pts;
         h.squash = Math.min(h.squash, 0.68 - Math.min(0.1, (o.radius / h.radius) * 0.1));
         h.squashT = 0.28;
         if (this.time - (h.puffAt || -1) > 0.18 || o.radius > h.radius * 0.45) {
           h.puffAt = this.time;
           this.particles.puff(h.x, h.y, h.radius, Math.min(1, 0.5 + o.radius / h.radius), this.reducedMotion);
         }
-        this.particles.scorePop(h.x, h.y, h.radius, `+${o.score}`);
+        this.particles.scorePop(h.x, h.y, h.radius, `+${pts}`);
         if (h.isPlayer) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(h, o.kind, o);
         this._removeObject(o);

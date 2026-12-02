@@ -55,7 +55,13 @@ export class Game {
       for (const face of ['700 24px "Shantell Sans"', '600 13px "Shantell Sans"', '700 36px Fredoka']) {
         document.fonts
           .load(face)
-          .then(() => this.renderer.relabel())
+          .then(() => {
+            this.renderer.relabel();
+            // Re-bake while deferred so a mid-round font load doesn't hitch for seconds.
+            if (this.world && this.world.objects && this.world.objects.length) {
+              this.renderer.sprites.prewarm(this.world.objects);
+            }
+          })
           .catch(() => {});
       }
     }
@@ -119,9 +125,11 @@ export class Game {
     this.el.resultsBoard.innerHTML = board
       .map((e, i) => {
         const cls = e.isPlayer ? ' class="you"' : '';
+        // Solo soft-respawn: the local player is never shown as '(out)'.
+        const out = !e.alive && !e.isPlayer ? ' (out)' : '';
         return `<li${cls}><span><span class="place">${i + 1}.</span> ${escapeHtml(
           e.name
-        )}${e.alive ? '' : ' (out)'}</span><span class="pts">${e.score}</span></li>`;
+        )}${out}</span><span class="pts">${e.score}</span></li>`;
       })
       .join('');
   }

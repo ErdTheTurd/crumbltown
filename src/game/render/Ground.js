@@ -47,7 +47,8 @@ export class Ground {
   /** Bake every chunk in view at the renderer's level (right after a world starts). */
   warm(cam, level) {
     this.level = level;
-    const r = this._range(cam, 1);
+    // Two rings so the first ~20s of wandering rarely forces a cold bake.
+    const r = this._range(cam, 2);
     for (let j = r.j0; j <= r.j1; j++) for (let i = r.i0; i <= r.i1; i++) this._ensure(i, j, true);
   }
 
@@ -102,12 +103,14 @@ export class Ground {
   /**
    * `level` is the bake scale (device px per world unit), `z` the zoom actually
    * drawn; when they match chunks are blitted 1:1 at whole-pixel offsets.
+   * `earlyBoost` raises the per-frame bake budget while the player is still
+   * exploring cold chunks (first ~20s).
    */
-  draw(ctx, cam, z, level, ox, oy) {
+  draw(ctx, cam, z, level, ox, oy, earlyBoost = false) {
     this.frame++;
     this.bakedThisFrame = 0;
     this.level = level;
-    this.bakeBudget = z === level ? 2 : 1;
+    this.bakeBudget = earlyBoost ? (z === level ? 5 : 3) : z === level ? 2 : 1;
     const r = this._range(cam, 0);
     const exact = z === level;
     for (let j = r.j0; j <= r.j1; j++) {

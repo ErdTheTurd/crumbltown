@@ -55,8 +55,14 @@ export class Camera {
       this.snap(hole);
       return;
     }
-    // Keep the player centred — snappy enough to feel glued, smooth enough not to jitter.
-    const smooth = this.reduced ? 12 : 10;
+    // Keep the player centred — including near map edges (no camera soft-clamp).
+    // Extra snappy when the hole is fleeing a wall so steering never looks stalled.
+    const nearEdge =
+      hole.x < 220 ||
+      hole.y < 220 ||
+      hole.x > WORLD.width - 220 ||
+      hole.y > WORLD.height - 220;
+    const smooth = this.reduced ? 14 : nearEdge ? 16 : 10;
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
     this.targetZoom = this._zoomFor(hole);
@@ -179,11 +185,12 @@ export class Renderer {
     const ox = Math.round((cam.viewW / 2) * dpr - cam.x * z);
     const oy = Math.round((cam.viewH / 2) * dpr - cam.y * T * z);
     const sprites = this.sprites;
-    sprites.beginFrame(exact ? 6 : 2);
+    const early = world.time < 22;
+    sprites.beginFrame(exact ? (early ? 10 : 6) : early ? 4 : 2);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    this.ground.draw(ctx, cam, z, this.level, ox, oy);
+    this.ground.draw(ctx, cam, z, this.level, ox, oy, early);
 
     // hole draw slots in the depth order (their far rim)
     const holes = this._holeOrder;

@@ -27,12 +27,16 @@ export class Sprites {
     this.prev = null;
     this.darkCache = new Map();
     this.budget = Infinity;
+    /** Defer GPU uploads so round-start prewarm doesn't GC-hitch for ~20s. */
+    this._deferPromote = false;
+    this._promoteQ = [];
   }
 
   clear() {
     this.cache.clear();
     this.prev = null;
     this.darkCache.clear();
+    this._promoteQ.length = 0;
   }
 
   setLevel(level) {
@@ -40,12 +44,15 @@ export class Sprites {
     this.prev = this.cache;
     this.cache = new Map();
     this.darkCache.clear();
+    this._promoteQ.length = 0;
     this.level = level;
   }
 
   /** Builds allowed this frame; anything over budget falls back to the old level. */
   beginFrame(budget) {
     this.budget = budget;
+    // A few ImageBitmap promotions per frame — spreads GPU upload / GC cost.
+    this._flushPromote(4);
   }
 
   get(o) {
@@ -56,7 +63,7 @@ export class Sprites {
       this.budget--;
       s = buildSprite(o.kind, o.variant, o.orient, o.sign, this.level);
       this.cache.set(o.spriteKey, s);
-      promote(s);
+      this._enqueuePromote(s);
     }
     return s;
   }
@@ -77,19 +84,24 @@ export class Sprites {
       s = { canvas: c, ax: base.ax, ay: base.ay, cw: base.cw, ch: base.ch, top: base.top, scale: base.scale };
       if (this.darkCache.size >= 40) this.darkCache.delete(this.darkCache.keys().next().value);
       this.darkCache.set(o.spriteKey, s);
-      promote(s);
+      this._enqueuePromote(s);
     }
     return s;
   }
 
   prewarm(objects) {
     this.budget = Infinity;
+    this._deferPromote = true;
     for (let i = 0; i < objects.length; i++) this.get(objects[i]);
+    this._deferPromote = false;
     this.prev = null;
+    // Seed a small promote burst so the first view is GPU-resident without a storm.
+    this._flushPromote(12);
   }
 
   /** Spend leftover build budget re-baking the old level; drop it when done. */
   idle() {
+    this._flushPromote(6);
     if (!this.prev) return;
     for (const [key, old] of this.prev) {
       if (this.cache.has(key)) continue;
@@ -97,21 +109,43 @@ export class Sprites {
       this.budget--;
       const s = buildSprite(old.id[0], old.id[1], old.id[2], old.id[3], this.level);
       this.cache.set(key, s);
-      promote(s);
+      this._enqueuePromote(s);
     }
     this.prev = null;
+  }
+
+  _enqueuePromote(s) {
+    if (this._deferPromote) {
+      this._promoteQ.push(s);
+      return;
+    }
+    promote(s);
+  }
+
+  _flushPromote(n) {
+    let left = n;
+    while (left > 0 && this._promoteQ.length) {
+      promote(this._promoteQ.shift());
+      left--;
+    }
   }
 }
 
 /** Small canvases are re-uploaded on every draw; an ImageBitmap stays resident. */
 function promote(s) {
   if (typeof createImageBitmap !== 'function') return;
+  if (s._promoting || (typeof ImageBitmap !== 'undefined' && s.canvas instanceof ImageBitmap)) return;
+  s._promoting = true;
   const src = s.canvas;
   createImageBitmap(src).then(
     (bm) => {
+      s._promoting = false;
       if (s.canvas === src) s.canvas = bm;
+      else bm.close();
     },
-    () => {}
+    () => {
+      s._promoting = false;
+    }
   );
 }
 
