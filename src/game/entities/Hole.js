@@ -93,7 +93,8 @@ export class Hole {
     this.vy = this.vy * 0.82 + ay * 0.18;
     this.x += this.vx * dt;
     this.y += this.vy * dt;
-    const margin = this.radius * 0.5;
+    // Keep holes inside the town fence, not parked in the outer void
+    const margin = Math.max(this.radius * 0.65, 48);
     this.x = clamp(this.x, margin, WORLD.width - margin);
     this.y = clamp(this.y, margin, WORLD.height - margin);
 

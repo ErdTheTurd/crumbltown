@@ -97,10 +97,17 @@ export class Renderer {
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.dpr = dpr;
     const w = window.innerWidth;
     const h = window.innerHeight;
+    // Cap backing-store pixels — Retina 1440×900 at DPR 2 is 2880×1800 and
+    // was ~30fps in software; prefer sharpness under ~2.2M CSS*dpr².
+    const raw = window.devicePixelRatio || 1;
+    let dpr = Math.min(raw, 2);
+    const budget = 2.2e6;
+    if (w * h * dpr * dpr > budget) {
+      dpr = Math.max(1, Math.sqrt(budget / (w * h)));
+    }
+    this.dpr = dpr;
     this.canvas.width = Math.floor(w * dpr);
     this.canvas.height = Math.floor(h * dpr);
     this.canvas.style.width = `${w}px`;
@@ -163,7 +170,6 @@ export class Renderer {
   }
 
   _drawTerrain(ctx, world, cam) {
-    // Visible world AABB in world space
     const hw = cam.viewW / cam.zoom / 2 + 64;
     const hh = cam.viewH / cam.zoom / 2 + 64;
     const x0 = cam.x - hw;
@@ -171,14 +177,45 @@ export class Renderer {
     const x1 = cam.x + hw;
     const y1 = cam.y + hh;
 
+    // Beyond-town fields (not endless identical lawn)
+    ctx.fillStyle = '#5A7A58';
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.fillStyle = 'rgba(42,36,31,0.06)';
+    for (let fx = Math.floor(x0 / 80) * 80; fx < x1; fx += 80) {
+      ctx.fillRect(fx, y0, 2, y1 - y0);
+    }
+
+    // Town lawn only inside the map
     const tile = 512;
-    const sx = Math.floor(x0 / tile) * tile;
-    const sy = Math.floor(y0 / tile) * tile;
-    for (let y = sy; y < y1; y += tile) {
-      for (let x = sx; x < x1; x += tile) {
+    const ix0 = Math.max(0, x0);
+    const iy0 = Math.max(0, y0);
+    const ix1 = Math.min(world.width, x1);
+    const iy1 = Math.min(world.height, y1);
+    const sx = Math.floor(ix0 / tile) * tile;
+    const sy = Math.floor(iy0 / tile) * tile;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, world.width, world.height);
+    ctx.clip();
+    for (let y = sy; y < iy1; y += tile) {
+      for (let x = sx; x < ix1; x += tile) {
         ctx.drawImage(this._ground, x, y);
       }
     }
+    ctx.restore();
+
+    // Town boundary — dirt track + fence so the edge reads finished
+    ctx.strokeStyle = '#8B7355';
+    ctx.lineWidth = 28;
+    ctx.strokeRect(30, 30, world.width - 60, world.height - 60);
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 2.2;
+    ctx.strokeRect(18, 18, world.width - 36, world.height - 36);
+    ctx.strokeStyle = PALETTE.wood;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 8]);
+    ctx.strokeRect(22, 22, world.width - 44, world.height - 44);
+    ctx.setLineDash([]);
 
     // Full road bed first (streets between parcels)
     ctx.fillStyle = PALETTE.road;
