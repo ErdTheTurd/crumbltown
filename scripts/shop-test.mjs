@@ -140,10 +140,10 @@ async function runProfile(name, viewport, touch) {
   let rounds = 0;
   let coins = 0;
   let totalEarned = 0;
-  while (coins < target && rounds < 8) {
+  while (coins < target && rounds < 14) {
     rounds++;
     const before = (await profile(page))?.coins ?? 0;
-    await playRound(page, 22, touch);
+    await playRound(page, 40, touch);
     if (rounds === 1) {
       await sleep(1500);
       await shot('3-results-countup');
@@ -161,7 +161,8 @@ async function runProfile(name, viewport, touch) {
     if (rounds === 1) {
       const lines = await page.$$eval('#coin-lines li', (els) => els.map((e) => e.textContent));
       const hasDaily = lines.some((l) => /Daily first win/.test(l));
-      const expected = hasDaily ? 4 : 3;
+      const hasGold = lines.some((l) => /Golden props/.test(l));
+      const expected = 3 + (hasDaily ? 1 : 0) + (hasGold ? 1 : 0);
       check(`${name}: results breakdown has ${expected} lines`, lines.length === expected, lines.join(' | '));
       await shot('4-results-final');
     }

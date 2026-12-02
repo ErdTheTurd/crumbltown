@@ -5,7 +5,7 @@
  */
 export const REWARD = {
   place: [40, 24, 14],
-  placeFloor: 4,
+  placeFloor: 12,
   swallowEach: 5,
   swallowCap: 25,
   goldEach: 5,
