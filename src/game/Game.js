@@ -24,7 +24,8 @@ export class Game {
     this.state = 'title'; // title | playing | results | shop
     this.raf = 0;
     this.last = 0;
-    this.showFps = new URLSearchParams(location.search).has('fps');
+    const params = new URLSearchParams(location.search);
+    this.showFps = params.has('fps') || params.get('debug') === '1';
 
     this.el = {
       title: document.getElementById('title-screen'),
@@ -33,6 +34,7 @@ export class Game {
       timer: document.getElementById('timer'),
       score: document.getElementById('score'),
       board: document.getElementById('leaderboard'),
+      callout: document.getElementById('finish-callout'),
       nick: document.getElementById('nickname'),
       play: document.getElementById('btn-play'),
       again: document.getElementById('btn-again'),
@@ -41,6 +43,7 @@ export class Game {
       titleWallet: document.getElementById('title-wallet'),
       menu: document.getElementById('btn-menu'),
       resultsRank: document.getElementById('results-rank'),
+      resultsPodium: document.getElementById('results-podium'),
       resultsBoard: document.getElementById('results-board'),
       touchHint: document.getElementById('touch-hint'),
       fps: document.getElementById('fps-meter'),
@@ -77,7 +80,13 @@ export class Game {
       for (const face of ['700 24px "Shantell Sans"', '600 13px "Shantell Sans"', '700 36px Fredoka']) {
         document.fonts
           .load(face)
-          .then(() => this.renderer.relabel())
+          .then(() => {
+            this.renderer.relabel();
+            // Re-bake while deferred so a mid-round font load doesn't hitch for seconds.
+            if (this.world && this.world.objects && this.world.objects.length) {
+              this.renderer.sprites.prewarm(this.world.objects);
+            }
+          })
           .catch(() => {});
       }
     }
@@ -91,8 +100,12 @@ export class Game {
 
   _bootPreview() {
     this.world.start('', 99);
-    this.world.running = true;
+    // Freeze the preview world — redraw + gentle camera sway only (60 fps idle).
+    this.world.running = false;
     if (this.world.player) this.world.player.name = '';
+    this.renderer._titleMode = true;
+    this.renderer._titleCam = null;
+    this.renderer._titleT = 0;
   }
 
   toTitle() {
@@ -101,6 +114,7 @@ export class Game {
     this.el.title.classList.remove('hidden');
     this.el.results.classList.add('hidden');
     this.el.hud.classList.add('hidden');
+    if (this.el.callout) this.el.callout.classList.add('hidden');
     this._renderWallet();
     this._bootPreview();
   }
@@ -138,6 +152,8 @@ export class Game {
     this.el.nick.value = name;
     saveNickname(name);
 
+    this.renderer._titleMode = false;
+    this.renderer._titleCam = null;
     this.coinReport.cancel();
     this.world.start(name);
     if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
@@ -146,6 +162,11 @@ export class Game {
     this.el.title.classList.add('hidden');
     this.el.results.classList.add('hidden');
     this.el.hud.classList.remove('hidden');
+    if (this.el.callout) {
+      this.el.callout.classList.add('hidden');
+      this.el.callout.textContent = '';
+    }
+    this._calloutHtml = '';
 
     const touch =
       matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -158,6 +179,7 @@ export class Game {
   endRound() {
     this.state = 'results';
     this.el.hud.classList.add('hidden');
+    if (this.el.callout) this.el.callout.classList.add('hidden');
     this.el.results.classList.remove('hidden');
     const board = this.world.leaderboard();
     const you = board.findIndex((e) => e.isPlayer);
@@ -173,13 +195,31 @@ export class Game {
     const before = this.profile.coins;
     this.profile.earn(reward.total);
     this.coinReport.show(reward, before, this.profile.coins);
+    const top = board.slice(0, 3);
+    const podiumSlots = [
+      { e: top[1], label: '2nd', cls: 'p2' },
+      { e: top[0], label: '1st', cls: 'p1' },
+      { e: top[2], label: '3rd', cls: 'p3' },
+    ].filter((s) => s.e);
+    if (this.el.resultsPodium) {
+      this.el.resultsPodium.innerHTML = podiumSlots
+        .map((s) => {
+          const cls = ['podium-slot', s.cls, s.e.isPlayer ? 'you' : ''].filter(Boolean).join(' ');
+          return `<div class="${cls}"><div class="podium-medal">${s.label}</div><div class="podium-name">${escapeHtml(
+            s.e.name
+          )}</div><div class="podium-score">${s.e.score}</div></div>`;
+        })
+        .join('');
+    }
 
     this.el.resultsBoard.innerHTML = board
       .map((e, i) => {
         const cls = e.isPlayer ? ' class="you"' : '';
+        // Solo soft-respawn: the local player is never shown as '(out)'.
+        const out = !e.alive && !e.isPlayer ? ' (out)' : '';
         return `<li${cls}><span><span class="place">${i + 1}.</span> ${escapeHtml(
           e.name
-        )}${e.alive ? '' : ' (out)'}</span><span class="pts">${e.score}</span></li>`;
+        )}${out}</span><span class="pts">${e.score}</span></li>`;
       })
       .join('');
   }
@@ -198,10 +238,10 @@ export class Game {
       }
       if (!this.world.running) this.endRound();
     } else if (this.state === 'title' || this.state === 'shop') {
-      // gentle bot-only ambience
-      this.world.step(dt * 0.85);
+      // Frozen preview + camera sway only — keeps idle redraw at ~60 fps.
       this.world.timeLeft = this.world.roundSeconds;
-      this.world.running = true;
+      this.world.running = false;
+      this.renderer._titleMode = true;
     }
 
     this.renderer.draw(
@@ -213,7 +253,7 @@ export class Game {
     if (this.showFps) {
       this._fpsT -= dt;
       if (this._fpsT <= 0) {
-        this._fpsT = 0.5;
+        this._fpsT = 0.25;
         const r = this.renderer;
         this.el.fps.textContent = `${r.fps} fps · ${r.frameMs.toFixed(1)}ms · ${r.stats.sprites}/${r.stats.objects}`;
       }
@@ -227,6 +267,8 @@ export class Game {
     const m = (t / 60) | 0;
     const s = t % 60;
     this.el.timer.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+    if (t <= 10) this.el.timer.classList.add('urgent');
+    else this.el.timer.classList.remove('urgent');
     const p = this.world.player;
     this.el.score.textContent = p ? String(p.score) : '0';
 
@@ -244,7 +286,35 @@ export class Game {
       this._boardHtml = html;
       this.el.board.innerHTML = html;
     }
+
+    if (this.el.callout) {
+      if (this.world.timeLeft <= 10 && this.world.running) {
+        const leader = ranked[0];
+        const youIdx = ranked.findIndex((e) => e.isPlayer);
+        const yourPlace = youIdx < 0 ? ranked.length : youIdx + 1;
+        let text;
+        if (leader && leader.isPlayer) text = "You're leading — hold on!";
+        else if (leader)
+          text = `${leader.name} leads · you're ${ordinal(yourPlace)}`;
+        else text = 'Final stretch!';
+        if (text !== this._calloutHtml) {
+          this._calloutHtml = text;
+          this.el.callout.textContent = text;
+        }
+        this.el.callout.classList.remove('hidden');
+      } else if (!this.el.callout.classList.contains('hidden')) {
+        this.el.callout.classList.add('hidden');
+        this._calloutHtml = '';
+      }
+    }
   }
+}
+
+function ordinal(n) {
+  if (n === 1) return '1st';
+  if (n === 2) return '2nd';
+  if (n === 3) return '3rd';
+  return `${n}th`;
 }
 
 function escapeHtml(s) {

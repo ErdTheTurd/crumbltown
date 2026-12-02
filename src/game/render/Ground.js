@@ -47,7 +47,8 @@ export class Ground {
   /** Bake every chunk in view at the renderer's level (right after a world starts). */
   warm(cam, level) {
     this.level = level;
-    const r = this._range(cam, 1);
+    // Two rings so the first ~20s of wandering rarely forces a cold bake.
+    const r = this._range(cam, 2);
     for (let j = r.j0; j <= r.j1; j++) for (let i = r.i0; i <= r.i1; i++) this._ensure(i, j, true);
   }
 
@@ -102,12 +103,14 @@ export class Ground {
   /**
    * `level` is the bake scale (device px per world unit), `z` the zoom actually
    * drawn; when they match chunks are blitted 1:1 at whole-pixel offsets.
+   * `earlyBoost` raises the per-frame bake budget while the player is still
+   * exploring cold chunks (first ~20s).
    */
-  draw(ctx, cam, z, level, ox, oy) {
+  draw(ctx, cam, z, level, ox, oy, earlyBoost = false) {
     this.frame++;
     this.bakedThisFrame = 0;
     this.level = level;
-    this.bakeBudget = z === level ? 2 : 1;
+    this.bakeBudget = earlyBoost ? (z === level ? 5 : 3) : z === level ? 2 : 1;
     const r = this._range(cam, 0);
     const exact = z === level;
     for (let j = r.j0; j <= r.j1; j++) {
@@ -411,62 +414,163 @@ function paintGround(g, world, x0, y0, x1, y1) {
   }
 }
 
+/** Narrow hand-drawn outskirts — no big farm grid beyond a thin countryside band. */
 function paintFields(g, x0, y0, x1, y1, tx0, tx1) {
   const { ctx } = g;
+  const BAND = 118;
   g.flat();
-  ctx.fillStyle = '#93A56E';
+  // Soft meadow fill (no ploughed grid) so far-out chunks stay calm.
+  ctx.fillStyle = '#8FA876';
   ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
-  const S = 300;
-  const tones = ['#9BAA72', '#A9AC76', '#88A06C', '#B8AE7C', '#93A56E'];
-  const O = 12;
-  for (let cy = Math.floor((y0 - O) / S); cy * S < y1 + O; cy++) {
-    for (let cx = Math.floor((x0 - O) / S); cx * S < x1 + O; cx++) {
+
+  const bandHit = (wx, wy) => {
+    const outL = wx < tx0;
+    const outR = wx > tx1;
+    const outT = wy < tx0;
+    const outB = wy > tx1;
+    if (!(outL || outR || outT || outB)) return false;
+    const dx = outL ? tx0 - wx : outR ? wx - tx1 : 0;
+    const dy = outT ? tx0 - wy : outB ? wy - tx1 : 0;
+    return Math.max(dx, dy) <= BAND + 24;
+  };
+
+  // Meadow mottling only inside the outskirts band.
+  const S = 96;
+  for (let cy = Math.floor(y0 / S) - 1; cy * S < y1 + S; cy++) {
+    for (let cx = Math.floor(x0 / S) - 1; cx * S < x1 + S; cx++) {
       const fx = cx * S;
       const fy = cy * S;
-      if (fx >= tx0 - 30 && fx + S <= tx1 + 30 && fy >= tx0 - 30 && fy + S <= tx1 + 30) continue;
-      const rng = mulberry32(hash2(cx + 99, cy + 77));
+      if (!bandHit(fx + S / 2, fy + S / 2)) continue;
+      const rng = mulberry32(hash2(cx + 41, cy + 19));
       g.flat();
-      ctx.fillStyle = tones[(rng() * tones.length) | 0];
-      ctx.fillRect(fx + 3, fy + 3, S - 6, S - 6);
-      ctx.strokeStyle = 'rgba(79,96,58,0.22)';
-      ctx.lineWidth = 1.2;
+      ctx.fillStyle = ['#96AE7A', '#87A070', '#A3B584', '#8B9E6C'][(rng() * 4) | 0];
       ctx.beginPath();
-      const vert = rng() < 0.5;
-      for (let k = 8; k < S - 6; k += 9) {
-        if (vert) {
-          ctx.moveTo(fx + k, fy + 6);
-          ctx.lineTo(fx + k + (rng() - 0.5) * 2, fy + S - 6);
-        } else {
-          ctx.moveTo(fx + 6, fy + k);
-          ctx.lineTo(fx + S - 6, fy + k + (rng() - 0.5) * 2);
-        }
-      }
-      ctx.stroke();
-      // hedgerow along the field edge
-      g.upright();
-      ctx.strokeStyle = '#557A52';
-      ctx.lineWidth = 6;
-      ctx.beginPath();
-      ctx.moveTo(fx, fy * T - 2);
-      ctx.lineTo(fx + S, fy * T - 2);
-      ctx.moveTo(fx, fy * T - 2);
-      ctx.lineTo(fx, (fy + S) * T - 2);
-      ctx.stroke();
-      ctx.fillStyle = '#4A6E4A';
-      for (let k = 0; k < 6; k++) {
-        const bx = fx + rng() * S;
-        ctx.beginPath();
-        ctx.ellipse(bx, fy * T - 4, 6 + rng() * 6, 4 + rng() * 2, 0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.strokeStyle = 'rgba(42,36,31,0.35)';
-      ctx.lineWidth = 0.6;
-      ctx.beginPath();
-      ctx.moveTo(fx, fy * T + 1);
-      ctx.lineTo(fx + S, fy * T + 1);
-      ctx.stroke();
+      ctx.ellipse(fx + 12 + rng() * (S - 24), fy + 12 + rng() * (S - 24), 18 + rng() * 22, 12 + rng() * 14, rng(), 0, Math.PI * 2);
+      ctx.fill();
     }
   }
+
+  // Soft dirt verge just outside the wall, then a rail fence.
+  g.flat();
+  const verge = 36;
+  if (overlaps(x0, y0, x1, y1, tx0 - verge, tx0 - verge, tx1 + verge, tx1 + verge)) {
+    ctx.fillStyle = '#A8AE7C';
+    ctx.fillRect(tx0 - verge, tx0 - verge, tx1 - tx0 + verge * 2, verge);
+    ctx.fillRect(tx0 - verge, tx1, tx1 - tx0 + verge * 2, verge);
+    ctx.fillRect(tx0 - verge, tx0, verge, tx1 - tx0);
+    ctx.fillRect(tx1, tx0, verge, tx1 - tx0);
+  }
+
+  g.upright();
+  const fence = (xA, yA, xB, yB, seed) => {
+    const rng = mulberry32(seed);
+    const dx = xB - xA;
+    const dy = yB - yA;
+    const len = Math.hypot(dx, dy) || 1;
+    const steps = Math.max(2, (len / 18) | 0);
+    ctx.strokeStyle = '#6B5340';
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.moveTo(xA, yA * T - 5);
+    ctx.lineTo(xB, yB * T - 5);
+    ctx.moveTo(xA, yA * T - 10.5);
+    ctx.lineTo(xB, yB * T - 10.5);
+    ctx.stroke();
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const px = xA + dx * t + (rng() - 0.5) * 0.6;
+      const py = yA + dy * t;
+      ctx.strokeStyle = '#5A4636';
+      ctx.lineWidth = 1.9;
+      ctx.beginPath();
+      ctx.moveTo(px, py * T);
+      ctx.lineTo(px + (rng() - 0.5) * 0.7, py * T - 14);
+      ctx.stroke();
+    }
+  };
+  const pad = 22;
+  if (overlaps(x0, y0, x1, y1, tx0 - pad - 4, tx0 - pad - 4, tx1 + pad + 4, tx1 + pad + 4)) {
+    fence(tx0 - pad, tx0 - pad, tx1 + pad, tx0 - pad, 901);
+    fence(tx0 - pad, tx1 + pad, tx1 + pad, tx1 + pad, 902);
+    fence(tx0 - pad, tx0 - pad, tx0 - pad, tx1 + pad, 903);
+    fence(tx1 + pad, tx0 - pad, tx1 + pad, tx1 + pad, 904);
+  }
+
+  // Barns + hay bales along the narrow band (hand-drawn, not a farm grid).
+  const mid = (tx0 + tx1) * 0.5;
+  const places = [];
+  for (let i = 0; i < 8; i++) {
+    const t = 0.08 + i * 0.12;
+    const along = tx0 + (tx1 - tx0) * t;
+    places.push([tx0 - 48, along], [tx1 + 48, along], [along, tx0 - 48], [along, tx1 + 48]);
+  }
+  places.push([tx0 - 55, mid], [tx1 + 55, mid], [mid, tx0 - 55], [mid, tx1 + 55]);
+  for (let i = 0; i < places.length; i++) {
+    const [bx, by] = places[i];
+    if (!overlaps(x0, y0, x1, y1, bx - 40, by - 30, bx + 40, by + 30)) continue;
+    if (i % 3 === 0) paintBarn(g, bx, by, mulberry32(hash2(i * 17 + 3, 55)));
+    paintHay(g, bx + 22, by + 6, mulberry32(hash2(i * 13 + 9, 71)));
+    if (i % 2 === 0) paintHay(g, bx - 18, by + 12, mulberry32(hash2(i * 11 + 5, 83)));
+  }
+}
+
+function paintBarn(g, x, y, rng) {
+  const { ctx } = g;
+  g.flat();
+  ctx.fillStyle = 'rgba(42,36,31,0.14)';
+  ctx.beginPath();
+  ctx.ellipse(x + 4, y + 6, 28, 10, 0, 0, Math.PI * 2);
+  ctx.fill();
+  g.upright();
+  const w = 36;
+  const d = 22;
+  const h = 18;
+  // roof
+  ctx.fillStyle = '#8A5A48';
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2 - 2, y * T - h * 0.55);
+  ctx.lineTo(x, y * T - h - 4);
+  ctx.lineTo(x + w / 2 + 2, y * T - h * 0.55);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  // body
+  ctx.fillStyle = '#C9B08A';
+  ctx.fillRect(x - w / 2, y * T - h * 0.55, w, h * 0.55 + d * T * 0.15);
+  ctx.strokeRect(x - w / 2, y * T - h * 0.55, w, h * 0.55 + d * T * 0.15);
+  ctx.fillStyle = '#6E5340';
+  ctx.fillRect(x - 5, y * T - 8, 10, 10);
+  ctx.strokeRect(x - 5, y * T - 8, 10, 10);
+  // loft window
+  ctx.fillStyle = '#8EB8C4';
+  ctx.fillRect(x - 3, y * T - h * 0.45, 6, 5);
+  ctx.strokeRect(x - 3, y * T - h * 0.45, 6, 5);
+  void rng;
+}
+
+function paintHay(g, x, y, rng) {
+  const { ctx } = g;
+  g.flat();
+  ctx.fillStyle = 'rgba(42,36,31,0.12)';
+  ctx.beginPath();
+  ctx.ellipse(x, y + 2, 10, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  g.upright();
+  ctx.fillStyle = '#C9A84A';
+  ctx.beginPath();
+  ctx.ellipse(x, y * T - 4, 9 + rng() * 2, 5.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(120,90,30,0.55)';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(x - 6, y * T - 4);
+  ctx.lineTo(x + 6, y * T - 5);
+  ctx.stroke();
 }
 
 function paintRoadMarks(g, x0, y0, x1, y1) {

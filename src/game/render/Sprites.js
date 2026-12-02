@@ -27,12 +27,16 @@ export class Sprites {
     this.prev = null;
     this.darkCache = new Map();
     this.budget = Infinity;
+    /** Defer GPU uploads so round-start prewarm doesn't GC-hitch for ~20s. */
+    this._deferPromote = false;
+    this._promoteQ = [];
   }
 
   clear() {
     this.cache.clear();
     this.prev = null;
     this.darkCache.clear();
+    this._promoteQ.length = 0;
   }
 
   setLevel(level) {
@@ -40,12 +44,15 @@ export class Sprites {
     this.prev = this.cache;
     this.cache = new Map();
     this.darkCache.clear();
+    this._promoteQ.length = 0;
     this.level = level;
   }
 
   /** Builds allowed this frame; anything over budget falls back to the old level. */
   beginFrame(budget) {
     this.budget = budget;
+    // A few ImageBitmap promotions per frame — spreads GPU upload / GC cost.
+    this._flushPromote(4);
   }
 
   get(o) {
@@ -56,7 +63,7 @@ export class Sprites {
       this.budget--;
       s = buildSprite(o.kind, o.variant, o.orient, o.sign, this.level);
       this.cache.set(o.spriteKey, s);
-      promote(s);
+      this._enqueuePromote(s);
     }
     return s;
   }
@@ -77,19 +84,24 @@ export class Sprites {
       s = { canvas: c, ax: base.ax, ay: base.ay, cw: base.cw, ch: base.ch, top: base.top, scale: base.scale };
       if (this.darkCache.size >= 40) this.darkCache.delete(this.darkCache.keys().next().value);
       this.darkCache.set(o.spriteKey, s);
-      promote(s);
+      this._enqueuePromote(s);
     }
     return s;
   }
 
   prewarm(objects) {
     this.budget = Infinity;
+    this._deferPromote = true;
     for (let i = 0; i < objects.length; i++) this.get(objects[i]);
+    this._deferPromote = false;
     this.prev = null;
+    // Seed a small promote burst so the first view is GPU-resident without a storm.
+    this._flushPromote(12);
   }
 
   /** Spend leftover build budget re-baking the old level; drop it when done. */
   idle() {
+    this._flushPromote(6);
     if (!this.prev) return;
     for (const [key, old] of this.prev) {
       if (this.cache.has(key)) continue;
@@ -97,21 +109,43 @@ export class Sprites {
       this.budget--;
       const s = buildSprite(old.id[0], old.id[1], old.id[2], old.id[3], this.level);
       this.cache.set(key, s);
-      promote(s);
+      this._enqueuePromote(s);
     }
     this.prev = null;
+  }
+
+  _enqueuePromote(s) {
+    if (this._deferPromote) {
+      this._promoteQ.push(s);
+      return;
+    }
+    promote(s);
+  }
+
+  _flushPromote(n) {
+    let left = n;
+    while (left > 0 && this._promoteQ.length) {
+      promote(this._promoteQ.shift());
+      left--;
+    }
   }
 }
 
 /** Small canvases are re-uploaded on every draw; an ImageBitmap stays resident. */
 function promote(s) {
   if (typeof createImageBitmap !== 'function') return;
+  if (s._promoting || (typeof ImageBitmap !== 'undefined' && s.canvas instanceof ImageBitmap)) return;
+  s._promoting = true;
   const src = s.canvas;
   createImageBitmap(src).then(
     (bm) => {
+      s._promoting = false;
       if (s.canvas === src) s.canvas = bm;
+      else bm.close();
     },
-    () => {}
+    () => {
+      s._promoting = false;
+    }
   );
 }
 
@@ -438,6 +472,58 @@ const SPECS = {
       ctx.fillStyle = PALETTE.mustard;
       ellipse(ctx, 0, -6, 1.1, 1.1);
       ctx.fill();
+    },
+  }),
+
+  mailbox: (def, v) => ({
+    x0: -7,
+    y0: -18,
+    x1: 12,
+    y1: 6,
+    draw(ctx, rng) {
+      blobShadow(ctx, 12, 4, rng);
+      const blue = v ? '#2F5A72' : PALETTE.mailbox;
+      stroke(ctx, [0, -1, 0, -8], 1.6, '#5A4E44', rng, 0.1);
+      rect(ctx, -4.5, -16, 9, 8, rng, 0.25);
+      paint(ctx, blue, 0.85);
+      rect(ctx, -3.2, -14.5, 6.4, 3.2, rng, 0.15);
+      paint(ctx, shade(blue, 0.75), 0.6);
+      ctx.fillStyle = PALETTE.mustard;
+      ellipse(ctx, 3.2, -12.2, 1.2, 1.2);
+      ctx.fill();
+      stroke(ctx, [4.5, -12, 7, -14], 1.1, '#C0453A', rng, 0.1);
+    },
+  }),
+
+  cafe: (def, v) => ({
+    x0: -11,
+    y0: -12,
+    x1: 14,
+    y1: 7,
+    draw(ctx, rng) {
+      boxShadow(ctx, 14, 14, 6, rng);
+      const cloth = [PALETTE.cafe, '#F2E8D8', '#D9CDB8'][v];
+      const topY = -5.2;
+      ellipse(ctx, 0, topY, 7.2, 3.6);
+      paint(ctx, cloth, 0.85);
+      stroke(ctx, [0, topY, 0, -0.6], 1.2, '#5A4E44', rng, 0.1);
+      const seat = '#6E533E';
+      rect(ctx, -9.2, topY + 1.2, 3.8, 2.4, rng, 0.2);
+      paint(ctx, seat, 0.7);
+      rect(ctx, 5.4, topY + 1.2, 3.8, 2.4, rng, 0.2);
+      paint(ctx, seat, 0.7);
+      stroke(ctx, [-7.4, topY + 3.4, -7.4, -0.4], 1, '#3E3833', rng, 0.1);
+      stroke(ctx, [7.2, topY + 3.4, 7.2, -0.4], 1, '#3E3833', rng, 0.1);
+      if (v === 0) {
+        ellipse(ctx, 0, topY - 1.4, 1.3, 1);
+        paint(ctx, '#8B6548', 0.6);
+      } else if (v === 1) {
+        ctx.fillStyle = PALETTE.awning;
+        ellipse(ctx, -1.5, topY - 0.8, 1, 0.8);
+        ctx.fill();
+        ellipse(ctx, 1.6, topY - 0.8, 1, 0.8);
+        ctx.fill();
+      }
     },
   }),
 

@@ -97,6 +97,29 @@ export class ParticlePool {
     }
   }
 
+  /** Hand-drawn crumb flecks on the rim when something big goes in. */
+  rimCrumbs(x, y, r, reduced) {
+    const count = reduced ? 4 : 9;
+    for (let i = 0; i < count; i++) {
+      const p = this._next();
+      const a = Math.random() * Math.PI * 2;
+      const sp = 8 + Math.random() * 22;
+      p.alive = true;
+      p.kind = 'crumb';
+      p.x = x + Math.cos(a) * r * (0.88 + Math.random() * 0.18);
+      p.y = y + Math.sin(a) * r * (0.88 + Math.random() * 0.18);
+      p.z = 2 + Math.random() * 6;
+      p.vx = Math.cos(a) * sp;
+      p.vy = Math.sin(a) * sp * 0.7;
+      p.vz = 22 + Math.random() * 28;
+      p.life = 0;
+      p.maxLife = 0.5 + Math.random() * 0.4;
+      p.g = 75;
+      p.size = 2.4 + Math.random() * 3.2 + Math.min(r, 90) * 0.03;
+      p.tone = (Math.random() * 5) | 0;
+    }
+  }
+
   /** One drifting speck left behind a moving hole. */
   trail(x, y, r, fx) {
     const def = PUFF_FX[fx] || PUFF_FX.dust;
@@ -125,14 +148,14 @@ export class ParticlePool {
     p.kind = 'score';
     this._popSide = (this._popSide || 0) + 1;
     const side = this._popSide % 3;
-    p.x = x + r * (0.35 + side * 0.25);
+    p.x = x + r * (0.2 + side * 0.2);
     p.y = y - side * 4;
-    p.z = r * 0.55 + 10 + side * 9;
-    p.vx = 10 + side * 8;
+    p.z = r * 0.7 + 14 + side * 10;
+    p.vx = 8 + side * 6;
     p.vy = 0;
-    p.vz = 46;
+    p.vz = 58;
     p.life = 0;
-    p.maxLife = 0.8;
+    p.maxLife = 1.05;
     p.size = 1;
     p.text = text;
   }
@@ -149,7 +172,7 @@ export class ParticlePool {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.z += p.vz * dt;
-      if (p.kind === 'dust') {
+      if (p.kind === 'dust' || p.kind === 'crumb') {
         const drag = 1 - Math.min(0.9, 3 * dt);
         p.vx *= drag;
         p.vy *= drag;

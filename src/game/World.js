@@ -9,7 +9,7 @@ import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
 import { fxOf } from './meta/catalog.js';
 
-const MAX_OBJECTS = 5200;
+const MAX_OBJECTS = 6800;
 
 /** Cosmetic effect ids live on the hole, so a remote peer can render the same look. */
 function puffFx(h) {
@@ -80,6 +80,8 @@ export class World {
     this.seed = 0;
     this.maxHalfD = 60;
     this.onGulp = null;
+    this._playerRate = 0;
+    this._prevPlayerScore = 0;
   }
 
   start(playerName, seed = (Math.random() * 1e9) | 0) {
@@ -99,13 +101,19 @@ export class World {
     this.blocks.length = 0;
     this.grid.clear();
     this.reducedMotion = preferReducedMotion();
+    this._playerRate = 0;
+    this._prevPlayerScore = 0;
 
     this._generate();
+    this._edgeScatter(mulberry32(this.seed ^ 0xe06e));
+    this._fillStreetFurniture(mulberry32(this.seed ^ 0xf1a7));
     this.objects.sort((a, b) => a.key - b.key);
     let md = 0;
     for (let i = 0; i < this.objects.length; i++) md = Math.max(md, this.objects[i].halfD);
     this.maxHalfD = md;
     this._spawnHoles(playerName);
+    if (this.player) this._prevPlayerScore = this.player.score;
+    for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
   }
 
   /* ---------------------------------------------------------------- */
@@ -197,6 +205,46 @@ export class World {
     for (const b of this.blocks) this._sidewalk(b, mulberry32(b.seed ^ 0xa11));
   }
 
+  /**
+   * Pack the outer ring with snacks so map edges aren't empty dead-ends.
+   * Stays inside the playable margin (~80–320 from the border).
+   */
+  _edgeScatter(rng) {
+    const band0 = 70;
+    const band1 = 320;
+    const kinds = ['crumb', 'crumb', 'cone', 'planter', 'bench', 'bike', 'hydrant', 'lamp', 'person', 'tree'];
+    const placeRing = (axis) => {
+      for (let i = 0; i < 64; i++) {
+        const t = i / 64;
+        const along = 80 + t * (this.width - 160);
+        const depth = band0 + rng() * (band1 - band0);
+        let x;
+        let y;
+        if (axis === 'x') {
+          x = along + (rng() - 0.5) * 24;
+          y = rng() < 0.5 ? depth : this.height - depth;
+        } else {
+          y = along + (rng() - 0.5) * 24;
+          x = rng() < 0.5 ? depth : this.width - depth;
+        }
+        const kind = kinds[(rng() * kinds.length) | 0];
+        const gap = kind === 'tree' ? -4 : kind === 'crumb' ? 0.5 : 1;
+        this._place(kind, x, y, rng, kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null, gap);
+      }
+    };
+    placeRing('x');
+    placeRing('y');
+    // Extra crumb clusters so sliding the wall always finds something to gulp.
+    for (let i = 0; i < 90; i++) {
+      const side = (rng() * 4) | 0;
+      const along = 60 + rng() * (this.width - 120);
+      const depth = 55 + rng() * 200;
+      const x = side === 0 ? depth : side === 1 ? this.width - depth : along;
+      const y = side === 2 ? depth : side === 3 ? this.height - depth : along;
+      this._place('crumb', x + (rng() - 0.5) * 18, y + (rng() - 0.5) * 18, rng, null, 0.5);
+    }
+  }
+
   _houses(b, rng) {
     const L = b.x1 - b.x0;
     const lotW = L / 3;
@@ -247,8 +295,10 @@ export class World {
         this._place('tree', driveRight ? fx0 + 14 : fx1 - 14, yardEnd - 14, rng, null, -6);
         if (rng() < 0.6) this._place('planter', doorX + (driveRight ? 13 : -13), front + 8, rng, null, 1);
         if (rng() < 0.55) this._place('person', fx0 + rng() * fw, front + 14 + rng() * 40, rng, null, 1);
-        if (rng() < 0.3) this._place('bike', dx + 14, front + 14, rng, null, 1);
-        if (rng() < 0.25) this._place('bench', (fx0 + fx1) / 2, front + 22, rng, null, 1);
+        if (rng() < 0.35) this._place('bike', dx + 14, front + 14, rng, null, 1);
+        if (rng() < 0.3) this._place('bench', (fx0 + fx1) / 2, front + 22, rng, null, 1);
+        if (rng() < 0.55) this._place('mailbox', doorX + (driveRight ? -16 : 16), front + 4, rng, null, 1);
+        if (fw > 36 && rng() < 0.35) this._place('cafe', fx0 + fw * 0.45, front + 28, rng, null, 1);
         for (let k = 0; k < 2; k++) this._place('crumb', fx0 + rng() * fw, front + 10 + rng() * 60, rng, null, 1);
       }
     }
@@ -275,14 +325,17 @@ export class World {
     shopRow(b.y0 + 42, 0);
     shopRow(b.y1 - 44, 3);
 
-    // shopfront strip: crowds, planters, benches
+    // shopfront strip: crowds, planters, benches, cafe tables
     const sy0 = b.y0 + 86;
     for (let c = 0; c < 3; c++) {
       const cx = b.x0 + lotW * (c + 0.5);
       for (let k = 0; k < 4; k++) this._place('person', cx - 50 + rng() * 100, sy0 + 4 + rng() * 26, rng, null, 1);
       this._place('planter', cx - 44, sy0 + 6, rng, null, 1);
+      this._place('cafe', cx - 18, sy0 + 22, rng, null, 1);
+      if (rng() < 0.55) this._place('cafe', cx + 12, sy0 + 30, rng, null, 1);
       if (rng() < 0.5) this._place('bench', cx + 30, sy0 + 26, rng, null, 1);
       else this._place('bike', cx + 34, sy0 + 26, rng, null, 1);
+      if (rng() < 0.5) this._place('mailbox', cx + 48, sy0 + 4, rng, null, 1);
     }
     for (let c = 1; c < 3; c++) this._place('lamp', b.x0 + lotW * c, sy0 + 8, rng, null, 0);
 
@@ -557,9 +610,13 @@ export class World {
         const p = s.h ? [b.x0 + t * L, s.curb] : [s.curb, b.y0 + t * L];
         this._place('lamp', p[0], p[1], rng, null, 0);
       }
-      if (rng() < 0.5) {
+      if (rng() < 0.55) {
         const p = at(0.3 + rng() * 0.4, (rng() - 0.5) * 6);
         this._place('hydrant', p[0], p[1], rng, null, 1);
+      }
+      if (rng() < 0.45) {
+        const p = at(0.12 + rng() * 0.2, (rng() - 0.5) * 5);
+        this._place('mailbox', p[0], p[1], rng, null, 1);
       }
       const clusters = busy ? 5 : 2;
       for (let c = 0; c < clusters; c++) {
@@ -570,12 +627,66 @@ export class World {
           this._place('person', p[0], p[1], rng, null, 0.5);
         }
       }
-      const extras = busy ? 3 : 1 + ((rng() * 2) | 0);
+      const extras = busy ? 5 : 2 + ((rng() * 2) | 0);
       for (let k = 0; k < extras; k++) {
         const roll = rng();
-        const kind = s.h ? (roll < 0.35 ? 'bench' : roll < 0.6 ? 'bike' : 'planter') : roll < 0.5 ? 'planter' : 'bike';
+        const kind =
+          roll < 0.22
+            ? 'bench'
+            : roll < 0.4
+              ? 'bike'
+              : roll < 0.58
+                ? 'planter'
+                : roll < 0.72
+                  ? 'mailbox'
+                  : roll < 0.86
+                    ? 'cafe'
+                    : 'hydrant';
         const p = at(0.08 + rng() * 0.84, 0);
-        this._place(kind, p[0], p[1], rng, null, 1);
+        this._place(kind, p[0], p[1], rng, kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null, 1);
+      }
+    }
+  }
+
+  /**
+   * Pack dead lots / plazas / parks with small street furniture so zoomed-out
+   * city blocks still read busy.
+   */
+  _fillStreetFurniture(rng) {
+    const small = ['bench', 'hydrant', 'mailbox', 'planter', 'bike', 'cafe', 'cafe', 'planter', 'crumb'];
+    for (const b of this.blocks) {
+      const L = b.x1 - b.x0;
+      const H = b.y1 - b.y0;
+      const dens =
+        b.type === 'park' || b.type === 'civic' || b.type === 'market'
+          ? 22
+          : b.type === 'parking' || b.type === 'main'
+            ? 14
+            : b.type === 'houses'
+              ? 8
+              : 12;
+      let placed = 0;
+      for (let t = 0; t < dens * 3 && placed < dens; t++) {
+        const x = b.x0 + 10 + rng() * (L - 20);
+        const y = b.y0 + 10 + rng() * (H - 20);
+        const kind = small[(rng() * small.length) | 0];
+        const opts = kind === 'bike' || kind === 'bench' ? { orient: rng() < 0.5 ? 'h' : 'v' } : null;
+        const gap = kind === 'crumb' ? 0.5 : 1.2;
+        if (this._place(kind, x, y, rng, opts, gap)) placed++;
+      }
+    }
+    // Intersection pocket props — fill the open asphalt corners.
+    const { N, M, C, SHW } = LAYOUT;
+    for (let j = 0; j <= N; j++) {
+      for (let i = 0; i <= N; i++) {
+        const ix = M + i * C;
+        const iy = M + j * C;
+        for (let k = 0; k < 3; k++) {
+          const a = rng() * Math.PI * 2;
+          const d = SHW + 8 + rng() * 26;
+          const kind = small[(rng() * (small.length - 1)) | 0];
+          this._place(kind, ix + Math.cos(a) * d, iy + Math.sin(a) * d, rng, null, 1);
+        }
       }
     }
   }
@@ -662,6 +773,13 @@ export class World {
     if (this.timeLeft <= 0) {
       this.timeLeft = 0;
       this.running = false;
+      // Solo never ends on '(out)' — finish any pending soft respawn.
+      if (this.player && !this.player.alive) this._respawnPlayer();
+    }
+
+    const p = this.player;
+    if (p && !p.alive && p._respawnAt > 0 && this.time >= p._respawnAt) {
+      this._respawnPlayer();
     }
 
     const rng = this.rng;
@@ -676,11 +794,93 @@ export class World {
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
     this._emitTrails(dt);
 
+    // Hold bots to the player's pace before swallows so they can't eat ahead.
+    this._paceBots();
+    for (let i = 0; i < this.holes.length; i++) this.holes[i]._scoreAtPace = this.holes[i].score;
+    const scoreBefore = p ? p.score : 0;
+
     this._resolveSwallows(dt, rng);
     this._resolveHoles();
     this._updateWobbling(dt);
     this._updateFalling(dt);
     this.particles.update(dt);
+
+    // Track the player's recent score rate, then claw back runaway bot gains.
+    if (p) {
+      const gained = Math.max(0, p.score - scoreBefore);
+      const inst = gained / Math.max(dt, 1e-3);
+      const a = 1 - Math.exp(-dt / 5);
+      this._playerRate = this._playerRate * (1 - a) + inst * a;
+      this._prevPlayerScore = p.score;
+    }
+    this._paceRates(dt);
+    this._paceBots();
+  }
+
+  /**
+   * Keep bots near a decent human's pace.
+   * First 45s: hard 1.3× score & radius cap (uses respawn-size ref while dead).
+   * Whole round: soft 1.35× radius / 1.4× score ceiling.
+   */
+  _paceBots() {
+    const p = this.player;
+    if (!p) return;
+    const early = this.time < 45;
+    const refR = p.alive ? p.targetRadius : Math.max(24, p._respawnRadius || 24);
+    const refS = Math.max(p.score, 1);
+    const rMult = early ? 1.3 : 1.35;
+    const sMult = early ? 1.3 : 1.4;
+    const rCap = refR * rMult;
+    const sCap = refS * sMult;
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h.isPlayer || !h.alive) continue;
+      if (h.targetRadius > rCap) h.targetRadius = rCap;
+      if (h.radius > rCap) h.radius = rCap;
+      if (h.score > sCap) h.score = Math.round(sCap);
+    }
+  }
+
+  /**
+   * When a bot is ahead, it may gain at most ~1.15× the player's recent rate.
+   */
+  _paceRates(dt) {
+    const p = this.player;
+    if (!p) return;
+    const maxRate = Math.max(40, this._playerRate) * 1.15;
+    const maxGain = maxRate * dt + 8;
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      if (h.isPlayer || !h.alive) continue;
+      const gained = h.score - (h._scoreAtPace || 0);
+      if (h.score > p.score && gained > maxGain) {
+        h.score = Math.round(h._scoreAtPace + maxGain);
+        // Match radius drift to the clawed score so leaders can't soft-snowball size.
+        const over = gained - maxGain;
+        if (over > 0 && h.targetRadius > p.targetRadius) {
+          h.targetRadius = Math.max(p.targetRadius * 0.95, h.targetRadius - over * 0.0025);
+          if (h.radius > h.targetRadius) h.radius = h.targetRadius;
+        }
+      }
+      h._scoreAtPace = h.score;
+    }
+  }
+
+  /** Scale bot gains so leaders don't snowball past the player. */
+  _botGainScale(h) {
+    if (!h || h.isPlayer) return 1;
+    const p = this.player;
+    if (!p) return 1;
+    const ref = Math.max(p.score, 1);
+    const ratio = h.score / ref;
+    if (this.time < 45) {
+      if (ratio > 1.15) return 0.28;
+      if (ratio > 1.0) return 0.55;
+      return 0.82;
+    }
+    if (ratio > 1.2) return 0.3;
+    if (ratio > 1.05) return 0.55;
+    return 0.85;
   }
 
   _emitTrails(dt) {
@@ -712,10 +912,12 @@ export class World {
   }
 
   _trySwallowObject(hole, obj, rng) {
+    if (obj.state === 'falling' || obj.state === 'gone') return;
     const d2 = dist2(hole.x, hole.y, obj.x, obj.y);
     const r = hole.radius;
-    const rim = r + obj.radius * 0.45;
+    const rim = r + obj.radius * 0.4;
     if (d2 > rim * rim) return;
+    // Too big: tip on the lip so the player sees the refusal.
     if (obj.radius > r * 0.92) {
       if (obj.state === 'idle') {
         obj.beginWobble(hole);
@@ -723,11 +925,12 @@ export class World {
       }
       return;
     }
-    const inner = r * 0.86;
-    if (d2 < inner * inner) {
+    // Swallowable: start the tip/fall as soon as the object overlaps the opening
+    // so the tip, tilt and drop are visible outside the rim (~250–400 ms).
+    if (d2 < (r * 1.06) * (r * 1.06)) {
       obj.beginFall(hole, rng);
       this.falling.push(obj);
-      this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 40), this.reducedMotion ? 2 : 4);
+      this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 40), this.reducedMotion ? 2 : 5);
     } else if (obj.state === 'idle') {
       obj.beginWobble(hole);
       this.wobbling.push(obj);
@@ -768,23 +971,41 @@ export class World {
 
   _trySwallowHole(a, b) {
     if (!a.alive || !b.alive) return;
+    if (b._protectUntil > this.time) return;
     if (a.radius < b.radius * 1.05) return;
     const d2 = dist2(a.x, a.y, b.x, b.y);
     const need = a.radius * 0.7;
     if (d2 > need * need) return;
+    const scale = this._botGainScale(a);
     const mass = b.radius * 0.45;
-    const bonus = Math.round(b.score * 0.35) + 50;
-    a.growFromMass(mass);
+    let bonus = Math.round(b.score * 0.35) + 50;
+    if (!a.isPlayer) {
+      // Hole-on-hole transfers are the main snowball — keep them modest for bots.
+      bonus = Math.round(bonus * (this.time < 45 ? 0.22 : 0.4) * scale);
+    }
+    a.growFromMass(mass, scale);
     a.score += bonus;
+    const victimR = b.radius;
     b.alive = false;
-    this.particles.puff(b.x, b.y, b.radius, 1, this.reducedMotion, puffFx(a));
+    if (b.isPlayer) {
+      // Soft respawn: keep score, come back at ~60% prior size with protection.
+      b._deathRadius = victimR;
+      b._respawnRadius = Math.max(24, victimR * 0.6);
+      b._respawnAt = this.time + 2;
+      b.radius = b._respawnRadius;
+      b.targetRadius = b._respawnRadius;
+      b.vx = 0;
+      b.vy = 0;
+      b.clearTarget();
+    }
+    this.particles.puff(b.x, b.y, victimR, 1, this.reducedMotion, puffFx(a));
     this.particles.scorePop(a.x, a.y, a.radius, `+${bonus}`);
-    if (a.isPlayer) this.sfx.gulp(b.radius);
+    if (a.isPlayer) this.sfx.gulp(victimR);
     if (this.onGulp) this.onGulp(a, 'hole', b);
   }
 
   _updateFalling(dt) {
-    const slow = this.reducedMotion ? 0.6 : 1;
+    const slow = this.reducedMotion ? 0.7 : 1;
     const list = this.falling;
     for (let i = list.length - 1; i >= 0; i--) {
       const o = list[i];
@@ -795,25 +1016,30 @@ export class World {
         list.pop();
         continue;
       }
-      const sizeK = 1 / (1 + o.radius / 140);
-      const rate = (o.fallDepth < 0.5 ? 1.55 : 1.3) * sizeK * slow;
+      // ~350–450 ms: lean in, slide to center, then drop.
+      const sizeK = 1 / (1 + o.radius / 220);
+      const rate = (2.35 + 0.45 * sizeK) * slow;
       o.fallDepth += dt * rate;
       // base slides from where it stood toward the (moving) hole center
-      const k = Math.min(1, o.fallDepth / 0.85);
-      const e = k * k * (3 - 2 * k) * 0.92;
+      const k = Math.min(1, o.fallDepth / 0.78);
+      const e = k * k * (3 - 2 * k) * 0.98;
       o.x = o.fx0 + (h.x - o.fx0) * e;
       o.y = o.fy0 + (h.y - o.fy0) * e;
 
       if (o.fallDepth >= 1) {
-        h.growFromMass(o.mass);
-        h.score += o.score;
-        h.squash = Math.min(h.squash, 0.8 - Math.min(0.12, o.radius / h.radius * 0.12));
-        h.squashT = 0.16;
-        if (this.time - (h.puffAt || -1) > 0.22 || o.radius > h.radius * 0.5) {
+        const scale = this._botGainScale(h);
+        h.growFromMass(o.mass, scale);
+        const pts = Math.round(o.score * scale);
+        h.score += pts;
+        h.squash = Math.min(h.squash, 0.68 - Math.min(0.1, (o.radius / h.radius) * 0.1));
+        h.squashT = 0.28;
+        const big = o.radius > h.radius * 0.32 || o.radius > 22;
+        if (this.time - (h.puffAt || -1) > 0.14 || big) {
           h.puffAt = this.time;
-          this.particles.puff(h.x, h.y, h.radius, Math.min(1, 0.4 + o.radius / h.radius), this.reducedMotion, puffFx(h));
+          this.particles.puff(h.x, h.y, h.radius, Math.min(1.15, 0.55 + o.radius / h.radius), this.reducedMotion, puffFx(h));
+          if (big) this.particles.rimCrumbs(h.x, h.y, h.radius, this.reducedMotion);
         }
-        this.particles.scorePop(h.x, h.y, h.radius, `+${o.score}`);
+        this.particles.scorePop(h.x, h.y, h.radius, `+${pts}`);
         if (h.isPlayer) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(h, o.kind, o);
         this._removeObject(o);
@@ -821,6 +1047,44 @@ export class World {
         list.pop();
       }
     }
+  }
+
+  /** Soft respawn: keep score, return at ~60% prior radius with 2s protection. */
+  _respawnPlayer() {
+    const p = this.player;
+    if (!p || p.alive) return;
+    let bestX = p.x;
+    let bestY = p.y;
+    let best = -1;
+    for (let t = 0; t < 28; t++) {
+      const x = 180 + this.rng() * (this.width - 360);
+      const y = 180 + this.rng() * (this.height - 360);
+      let md = Infinity;
+      for (let i = 0; i < this.holes.length; i++) {
+        const h = this.holes[i];
+        if (h === p || !h.alive) continue;
+        const d = Math.hypot(h.x - x, h.y - y) - h.radius;
+        if (d < md) md = d;
+      }
+      if (md > best) {
+        best = md;
+        bestX = x;
+        bestY = y;
+      }
+    }
+    const r = Math.max(24, p._respawnRadius || (p._deathRadius || 40) * 0.6);
+    p.x = bestX;
+    p.y = bestY;
+    p.vx = 0;
+    p.vy = 0;
+    p.radius = r;
+    p.targetRadius = r;
+    p.alive = true;
+    p.squash = 1;
+    p.squashT = 0;
+    p._respawnAt = 0;
+    p._protectUntil = this.time + 2;
+    p.clearTarget();
   }
 
   _removeObject(o) {

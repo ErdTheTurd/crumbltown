@@ -7,7 +7,7 @@ export const BOT_PROFILES = [
   },
   {
     type: 'hunter',
-    names: ['Pounce', 'Snap', 'Gulp', 'Chase'],
+    names: ['Pounce', 'Snap', 'Burrow', 'Chase'],
   },
   {
     type: 'cautious',
@@ -40,6 +40,7 @@ export function updateBot(hole, world, dt, rng) {
   for (let i = 0; i < holes.length; i++) {
     const other = holes[i];
     if (!other.alive || other === hole) continue;
+    const spawnProtected = other._protectUntil > world.time;
     const d2 = dist2(hole.x, hole.y, other.x, other.y);
 
     // Fear — cautious reacts farther and harder
@@ -57,13 +58,17 @@ export function updateBot(hole, world, dt, rng) {
       fleeW += w;
     }
 
-    // Hunt — only hunters, and they commit hard
+    // Hunt — only hunters, and they commit hard. Skip spawn-protected players.
+    if (spawnProtected && other.isPlayer) continue;
     if (type === 'hunter' && other.radius < hole.radius * 0.92) {
       const huntRange = 720 + hole.radius * 5;
       if (d2 < huntRange * huntRange) {
         const d = Math.sqrt(d2) || 1;
         const sizeBonus = hole.radius / Math.max(other.radius, 8);
-        const w = (1.8 + sizeBonus * 0.6) * (1 - d / huntRange);
+        let w = (1.8 + sizeBonus * 0.6) * (1 - d / huntRange);
+        // Prefer snacks/other bots over the player, especially early.
+        if (other.isPlayer) w *= world.time < 45 ? 0.05 : 0.35;
+        else if (world.time < 45) w *= 1.15;
         huntX += ((other.x - hole.x) / d) * w;
         huntY += ((other.y - hole.y) / d) * w;
         huntW += w;
@@ -122,14 +127,20 @@ export function updateBot(hole, world, dt, rng) {
   if (hole.y > world.height - margin) iy -= (hole.y - (world.height - margin)) / margin;
 
   const n = normalize(ix, iy);
-  const commit =
+  let commit =
     type === 'hunter' && huntW > 0.15
-      ? 1
+      ? 0.92
       : type === 'farmer'
-        ? 0.9
+        ? 0.82
         : type === 'cautious'
-          ? 0.78
-          : 0.85;
+          ? 0.72
+          : 0.78;
+  // When a bot is ahead of the player, ease off so a decent human can keep pace.
+  const player = world.player;
+  if (player && player.score > 0 && hole.score > player.score * 1.05) {
+    const lead = hole.score / Math.max(player.score, 1);
+    commit *= lead > 1.25 ? 0.55 : 0.75;
+  }
   hole.setInput(n.x * commit, n.y * commit);
 }
 
@@ -140,7 +151,8 @@ function pickTarget(hole, world, type, rng) {
   let bestScore = -1e9;
   const reach = hole.radius;
 
-  const near = world.grid.queryCircle(hole.x, hole.y, 380 + hole.radius, nearBuf);
+  // Slightly shorter snack reach than a focused human so bots don't vacuum the block.
+  const near = world.grid.queryCircle(hole.x, hole.y, 300 + hole.radius * 0.85, nearBuf);
   const n = near.length;
   const stride = n > 160 ? Math.ceil(n / 160) : 1;
   for (let s = (rng() * stride) | 0; s < n; s += stride) {
@@ -150,9 +162,10 @@ function pickTarget(hole, world, type, rng) {
     const d2 = dist2(hole.x, hole.y, o.x, o.y);
     const d = Math.sqrt(d2) || 1;
     let value = o.score / d;
-    if (type === 'farmer') value *= 1.5 + o.mass * 0.025;
-    if (type === 'cautious') value *= 1.25 - Math.min(0.5, o.radius / 80);
-    if (type === 'hunter') value *= 0.55; // snacks are backup
+    if (type === 'farmer') value *= 1.15 + o.mass * 0.02;
+    if (type === 'cautious') value *= 1.1 - Math.min(0.5, o.radius / 80);
+    // Early on, even hunters lean on snacks so they grow with the player instead of chasing them.
+    if (type === 'hunter') value *= world.time < 45 ? 1.05 : 0.5;
     value += rng() * 0.02;
     if (value > bestScore) {
       bestScore = value;

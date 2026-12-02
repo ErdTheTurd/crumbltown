@@ -13,8 +13,8 @@
     />
     <title>Crumbltown</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
-    <script type="module" crossorigin src="./assets/index-t6fH6frY.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-UqtqmRg1.css">
+    <script type="module" crossorigin src="./assets/index-BEXr4QBI.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DktHKKkw.css">
   </head>
   <body>
     <div id="app">
@@ -26,6 +26,7 @@
           <div id="timer" class="hud-timer">2:00</div>
           <div id="score" class="hud-score">0</div>
         </div>
+        <div id="finish-callout" class="finish-callout hidden" aria-live="polite"></div>
         <ol id="leaderboard" class="leaderboard"></ol>
         <div id="touch-hint" class="touch-hint hidden">Drag — hole follows your finger</div>
       </div>
@@ -129,6 +130,7 @@
         <div class="screen-card results-card">
           <h2 class="results-title">Round over</h2>
           <p id="results-rank" class="results-rank"></p>
+          <div id="results-podium" class="results-podium" aria-label="Podium"></div>
           <div id="coin-panel" class="coin-panel">
             <ul id="coin-lines" class="coin-lines"></ul>
             <div id="coin-total-row" class="coin-total">

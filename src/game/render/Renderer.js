@@ -1,5 +1,6 @@
 import { PALETTE, WORLD, VIEW } from '../palette.js';
-import { lerp, mulberry32, preferReducedMotion } from '../util.js';
+import { clamp, lerp, mulberry32, preferReducedMotion } from '../util.js';
+import { LAYOUT } from '../World.js';
 import { Sprites } from './Sprites.js';
 import { Ground } from './Ground.js';
 import { holeSkin, drawHoleRim, drawHoleWall, irregular } from '../cosmetics/holeSkins.js';
@@ -9,6 +10,11 @@ import { renderNameTag } from '../cosmetics/nameTags.js';
 const T = VIEW.tilt;
 const HS = VIEW.hs;
 const INK = '#2A241F';
+/** Town asphalt edge (LAYOUT.M − SHW). Clamp against this, not world 0. */
+const TOWN0 = LAYOUT.M - LAYOUT.SHW;
+const TOWN1 = WORLD.width - TOWN0;
+/** Max countryside (world units) past the town wall allowed on screen. */
+const CAM_EDGE_MARGIN = 30;
 // Device zoom steps: a 256-unit ground chunk is then a whole number of pixels
 // both across (256·q) and down (256·0.6·q).
 const ZQ = 5 / 256;
@@ -34,11 +40,27 @@ export class Camera {
   }
 
   _zoomFor(hole) {
-    const base = Math.max(0.95, Math.min(1.6, Math.min(this.viewW, this.viewH * 1.3) / 680));
-    let z = base - (hole.radius - 22) * 0.0042 * (base / 1.6);
-    const cap = (Math.min(this.viewW, this.viewH) * 0.4) / Math.max(hole.radius * 2.2, 1);
+    // Noticeable pull-back as the hole grows: ~1.55 at start → ~0.7 when huge.
+    const base = Math.max(1.05, Math.min(1.75, Math.min(this.viewW, this.viewH * 1.3) / 640));
+    let z = base - (hole.radius - 22) * 0.012 * (base / 1.5);
+    const cap = (Math.min(this.viewW, this.viewH) * 0.38) / Math.max(hole.radius * 2.5, 1);
     z = Math.min(z, cap);
-    return z < 0.34 ? 0.34 : z;
+    return z < 0.32 ? 0.32 : z;
+  }
+
+  /** Keep the view mostly over the city; hole goes off-centre near edges. */
+  clampToMap() {
+    const vz = this.vz || this.zoom;
+    const halfW = this.viewW / 2 / vz;
+    const halfH = this.viewH / 2 / (vz * T);
+    const m = CAM_EDGE_MARGIN;
+    // Left edge of view ≥ town − margin  →  cam.x ≥ halfW + TOWN0 − m
+    const minX = halfW + TOWN0 - m;
+    const maxX = TOWN1 + m - halfW;
+    const minY = halfH + TOWN0 - m;
+    const maxY = TOWN1 + m - halfH;
+    this.x = minX > maxX ? (TOWN0 + TOWN1) / 2 : clamp(this.x, minX, maxX);
+    this.y = minY > maxY ? (TOWN0 + TOWN1) / 2 : clamp(this.y, minY, maxY);
   }
 
   snap(hole) {
@@ -46,15 +68,32 @@ export class Camera {
     this.x = hole.x;
     this.y = hole.y;
     this.zoom = this.targetZoom = this._zoomFor(hole);
+    this.vz = this.zoom;
+    this.clampToMap();
   }
 
   follow(hole, dt) {
     if (!hole) return;
-    const smooth = this.reduced ? 8 : 6;
+    // Respawn teleports the hole; snap rather than easing across the map.
+    const dx = hole.x - this.x;
+    const dy = hole.y - this.y;
+    if (dx * dx + dy * dy > 380 * 380) {
+      this.snap(hole);
+      return;
+    }
+    // Prefer centering the hole, then clamp so the view stays over the city.
+    // Near edges the hole drifts off-centre instead of showing empty farmland.
+    const nearEdge =
+      hole.x < 220 ||
+      hole.y < 220 ||
+      hole.x > WORLD.width - 220 ||
+      hole.y > WORLD.height - 220;
+    const smooth = this.reduced ? 14 : nearEdge ? 16 : 10;
     this.x = lerp(this.x, hole.x, Math.min(1, smooth * dt));
     this.y = lerp(this.y, hole.y, Math.min(1, smooth * dt));
     this.targetZoom = this._zoomFor(hole);
-    this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3 : 2) * dt));
+    this.zoom = lerp(this.zoom, this.targetZoom, Math.min(1, (this.reduced ? 3.5 : 2.8) * dt));
+    this.clampToMap();
   }
 
   /** CSS-pixel screen → world ground point. */
@@ -83,8 +122,11 @@ export class Renderer {
     this.dpr = 1;
     this.fps = 0;
     this.frameMs = 0;
-    this._fpsAcc = 0;
+    this._fpsWall = 0;
     this._fpsFrames = 0;
+    this._titleT = 0;
+    this._titleCam = null;
+    this._titleMode = false;
     this._world = null;
     this._seed = -1;
     this._holeOrder = [];
@@ -132,18 +174,16 @@ export class Renderer {
     this.ground.warm(this.camera, this.level);
   }
 
-  /** Pick the bake level for the camera's zoom and ease the drawn zoom onto it. */
+  /** Pick the bake level for the camera's zoom. Drawn zoom snaps to it for 1:1 blits. */
   _updateLevel(dt, snap) {
     const zd = this.camera.zoom * this.dpr;
-    if (snap || this._snapLevel || Math.abs(zd / this.level - 1) > 0.06) {
+    // Wider hysteresis so growth zoom-out doesn't thrash bake levels every few seconds.
+    if (snap || this._snapLevel || Math.abs(zd / this.level - 1) > 0.1) {
       this.level = quantize(zd);
-      if (snap || this._snapLevel) this.zr = this.level;
       this._snapLevel = false;
     }
-    if (this.zr !== this.level) {
-      this.zr *= Math.pow(this.level / this.zr, Math.min(1, dt * 7));
-      if (Math.abs(this.zr / this.level - 1) < 0.004) this.zr = this.level;
-    }
+    // Always draw at the bake level — scaled blits during zoom easing caused 38–45 fps dips.
+    this.zr = this.level;
     this.sprites.setLevel(this.level);
     this.camera.vz = this.zr / this.dpr;
   }
@@ -151,18 +191,40 @@ export class Renderer {
   draw(world, dt, input) {
     const t0 = performance.now();
     this._dashT = (this._dashT || 0) + dt * 14 * this.dpr;
-    this._fpsAcc += dt;
+    // Wall-clock FPS so the overlay never sticks at 0 during title/boot.
+    if (!this._fpsWall) this._fpsWall = t0;
     this._fpsFrames++;
-    if (this._fpsAcc >= 0.5) {
-      this.fps = Math.round(this._fpsFrames / this._fpsAcc);
-      this._fpsAcc = 0;
+    const wallSpan = t0 - this._fpsWall;
+    if (wallSpan >= 400) {
+      this.fps = Math.round((this._fpsFrames * 1000) / wallSpan);
       this._fpsFrames = 0;
+      this._fpsWall = t0;
     }
     if (world !== this._world || world.seed !== this._seed) this._prepare(world);
 
     const cam = this.camera;
-    if (world.player) cam.follow(world.player, dt);
+    if (this._titleMode) {
+      // Idle title: gentle sway over a frozen preview (no sim step / no edge void).
+      if (!this._titleCam && world.player) {
+        this._titleCam = { x: world.player.x, y: world.player.y };
+        cam.snap(world.player);
+        this._titleCam.x = cam.x;
+        this._titleCam.y = cam.y;
+      }
+      this._titleT += dt;
+      if (this._titleCam) {
+        const sway = this.reduced ? 0 : 1;
+        cam.x = this._titleCam.x + Math.sin(this._titleT * 0.32) * 22 * sway;
+        cam.y = this._titleCam.y + Math.cos(this._titleT * 0.26) * 14 * sway;
+        cam.clampToMap();
+      }
+    } else {
+      this._titleCam = null;
+      this._titleT = 0;
+      if (world.player) cam.follow(world.player, dt);
+    }
     this._updateLevel(dt, false);
+    cam.clampToMap();
     const ctx = this.ctx;
     const dpr = this.dpr;
     const z = this.zr;
@@ -172,11 +234,13 @@ export class Renderer {
     const ox = Math.round((cam.viewW / 2) * dpr - cam.x * z);
     const oy = Math.round((cam.viewH / 2) * dpr - cam.y * T * z);
     const sprites = this.sprites;
-    sprites.beginFrame(exact ? 6 : 2);
+    const early = world.time < 22;
+    const title = this._titleMode;
+    sprites.beginFrame(exact ? (early || title ? 8 : 10) : title ? 2 : 4);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    this.ground.draw(ctx, cam, z, this.level, ox, oy);
+    this.ground.draw(ctx, cam, z, this.level, ox, oy, early && !title);
 
     // hole draw slots in the depth order (their far rim)
     const holes = this._holeOrder;
@@ -205,7 +269,25 @@ export class Renderer {
       if (objs[mid].key < topY) lo = mid + 1;
       else hi = mid;
     }
-    const tinyCut = z < 0.7 ? 7 : 0;
+    // LOD uses CSS zoom (cam.vz), not device bake scale — zoom-out is when fill hurts.
+    const lodZ = cam.vz;
+    const tinyCut = title
+      ? lodZ < 1.1
+        ? 16
+        : 12
+      : lodZ < 0.55
+        ? 24
+        : lodZ < 0.7
+          ? 18
+          : lodZ < 0.9
+            ? 13
+            : lodZ < 1.1
+              ? 9
+              : lodZ < 1.3
+                ? 6
+                : 0;
+    const lodStride = title || lodZ < 0.9 ? 2 : lodZ < 1.15 ? 2 : 1;
+    const lodMaxR = lodZ < 0.7 ? 42 : lodZ < 0.9 ? 30 : 20;
     let hiIdx = 0;
     let drawn = 0;
     for (let i = lo; i < objs.length; i++) {
@@ -218,6 +300,8 @@ export class Renderer {
       if (!o.alive || o.state === 'falling') continue;
       if (o.x < cam.x - halfW || o.x > cam.x + halfW) continue;
       if (o.radius < tinyCut) continue;
+      // At low zoom, skip every other mid-size idle prop to cut fill.
+      if (lodStride > 1 && o.state === 'idle' && o.radius < lodMaxR && (o.id & 1) === 1) continue;
       const s = sprites.get(o);
       const sc = z / s.scale;
       const bx = o.x * z + ox;
@@ -274,9 +358,110 @@ export class Renderer {
     const W = this.canvas.width;
     if (cx + rx * 1.4 < 0 || cx - rx * 1.4 > W) return;
     const seed = h.id * 7.3;
+    const you = h.isPlayer;
     const skin = holeSkin(h.cosmetics.skin);
-    drawHoleRim(ctx, skin, cx, cy, rx, ry, seed, z);
-    drawHoleWall(ctx, skin, cx, cy, rx, ry, seed, z);
+    const lip = you && skin.id === 'skin:classic' ? '#8A5E2E' : skin.lip;
+    if (skin.id === 'skin:classic') {
+      // Player rim is a warmer mustard-tan so it reads as the hero against rival browns.
+      const rim = you ? '#D4A84A' : '#8A7058';
+      const clod = you ? '#E0C078' : '#A88B6C';
+      const crack = you ? 'rgba(90,55,22,0.75)' : 'rgba(74,59,47,0.75)';
+
+      // cracked-earth rim
+      ctx.fillStyle = 'rgba(42,36,31,0.16)';
+      irregular(ctx, cx + rx * 0.06, cy + ry * 0.1, rx * 1.3, ry * 1.32, seed + 9, 0.08);
+      ctx.fill();
+      if (you) {
+        // Outer mustard band so the hero hole reads at a glance on asphalt.
+        ctx.fillStyle = '#E2B65A';
+        irregular(ctx, cx, cy, rx * 1.34, ry * 1.36, seed + 1, 0.07);
+        ctx.fill();
+      }
+      ctx.fillStyle = rim;
+      irregular(ctx, cx, cy, rx * 1.22, ry * 1.24, seed, 0.09);
+      ctx.fill();
+      ctx.strokeStyle = you ? 'rgba(42,36,31,0.75)' : 'rgba(42,36,31,0.45)';
+      ctx.lineWidth = Math.max(1, z * (you ? 1.2 : 0.7));
+      ctx.stroke();
+      ctx.strokeStyle = crack;
+      ctx.lineWidth = Math.max(0.8, z * 0.55);
+      ctx.beginPath();
+      for (let c = 0; c < 9; c++) {
+        const a = seed * 0.37 + c * 0.71 + Math.sin(c * 2.3 + seed) * 0.3;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        const r0 = 1.03;
+        const r1 = 1.13 + ((c * 37) % 7) * 0.012;
+        ctx.moveTo(cx + ca * rx * r0, cy + sa * ry * r0);
+        const mx = cx + Math.cos(a + 0.06) * rx * ((r0 + r1) / 2);
+        const my = cy + Math.sin(a + 0.06) * ry * ((r0 + r1) / 2);
+        ctx.lineTo(mx, my);
+        ctx.lineTo(cx + Math.cos(a - 0.03) * rx * r1, cy + Math.sin(a - 0.03) * ry * r1);
+      }
+      ctx.stroke();
+      ctx.fillStyle = clod;
+      for (let c = 0; c < 7; c++) {
+        const a = seed * 0.9 + c * 0.93;
+        const px = cx + Math.cos(a) * rx * 1.14;
+        const py = cy + Math.sin(a) * ry * 1.15;
+        ctx.beginPath();
+        ctx.ellipse(px, py, Math.max(1.2, z * (1.6 + (c % 3) * 0.6)), Math.max(0.9, z * (1.1 + (c % 2) * 0.4)), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // inner lip
+      ctx.fillStyle = lip;
+      irregular(ctx, cx, cy, rx * 1.05, ry * 1.06, seed + 2, 0.05);
+      ctx.fill();
+
+      // the opening: lit far wall falls away to darkness
+      ctx.save();
+      irregular(ctx, cx, cy, rx, ry, seed + 4, 0.04);
+      ctx.clip();
+      const g = ctx.createLinearGradient(0, cy - ry, 0, cy + ry);
+      g.addColorStop(0, '#6E5743');
+      g.addColorStop(0.22, '#54422F');
+      g.addColorStop(0.5, '#33281F');
+      g.addColorStop(0.78, '#1E1713');
+      g.addColorStop(1, '#130F0C');
+      ctx.fillStyle = g;
+      ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 2);
+      // earth strata + roots on the far wall
+      ctx.lineWidth = Math.max(1, z * 0.8);
+      for (let s = 1; s <= 4; s++) {
+        ctx.strokeStyle = s % 2 ? 'rgba(150,122,94,0.28)' : 'rgba(42,33,27,0.35)';
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + ry * 0.16 * s, rx * (1 - s * 0.035), ry, 0, Math.PI * 1.06, Math.PI * 1.94);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(42,33,27,0.45)';
+      ctx.lineWidth = Math.max(0.8, z * 0.5);
+      ctx.beginPath();
+      for (let c = 0; c < 6; c++) {
+        const a = Math.PI * (1.15 + c * 0.14) + Math.sin(seed + c) * 0.05;
+        const x0 = cx + Math.cos(a) * rx * 0.98;
+        const y0 = cy + Math.sin(a) * ry * 0.98;
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo(x0 + rx * 0.04, y0 + ry * 0.25, x0 - rx * 0.02, y0 + ry * (0.35 + (c % 3) * 0.08));
+      }
+      ctx.stroke();
+      const deep = ctx.createRadialGradient(cx, cy + ry * 0.5, ry * 0.1, cx, cy + ry * 0.5, rx * 0.85);
+      deep.addColorStop(0, 'rgba(12,9,8,1)');
+      deep.addColorStop(0.7, 'rgba(15,12,10,0.95)');
+      deep.addColorStop(1, 'rgba(15,12,10,0)');
+      ctx.fillStyle = deep;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + ry * 0.5, rx * 0.86, ry * 0.68, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      if (you) {
+        ctx.fillStyle = '#E2B65A';
+        irregular(ctx, cx, cy, rx * 1.34, ry * 1.36, seed + 1, 0.07);
+        ctx.fill();
+      }
+      drawHoleRim(ctx, skin, cx, cy, rx, ry, seed, z);
+      drawHoleWall(ctx, skin, cx, cy, rx, ry, seed, z);
+    }
 
     // falling objects: tipped over the rim, sliding under the near edge
     const falls = this._fallBuf;
@@ -303,15 +488,21 @@ export class Renderer {
       ctx.beginPath();
       ctx.ellipse(cx, cy, rx * 1.06, ry * 1.07, 0, 0, Math.PI * 2);
       ctx.ellipse(cx, cy, rx * 0.98, ry * 0.97, 0, 0, Math.PI * 2);
-      ctx.fillStyle = skin.lip;
+      ctx.fillStyle = lip;
       ctx.fill('evenodd');
       ctx.restore();
     }
     ctx.strokeStyle = INK;
-    ctx.lineWidth = Math.max(1.2, z * 0.95);
+    ctx.lineWidth = Math.max(you ? 1.8 : 1.2, z * (you ? 1.25 : 0.95));
     irregular(ctx, cx, cy, rx, ry, seed + 4, 0.04);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(168,139,108,0.6)';
+    if (you) {
+      ctx.strokeStyle = 'rgba(201,149,42,0.85)';
+      ctx.lineWidth = Math.max(1.4, z * 1.1);
+      irregular(ctx, cx, cy, rx * 1.01, ry * 1.01, seed + 4, 0.04);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = you ? 'rgba(212,176,106,0.75)' : 'rgba(168,139,108,0.6)';
     ctx.lineWidth = Math.max(1, z * 0.8);
     ctx.beginPath();
     ctx.ellipse(cx, cy + 0.6 * z, rx * 1.02, ry * 1.03, 0, 0.15, Math.PI - 0.15);
@@ -321,20 +512,23 @@ export class Renderer {
   _drawFalling(ctx, o, h, z, ox, oy) {
     const s = this.sprites.get(o);
     const d = o.fallDepth;
-    const tip = Math.min(1, d / 0.5);
+    // Lean in (0–0.35), hold with a slight scale-up, then drop — ~350–450 ms.
+    const tip = Math.min(1, d / 0.35);
     const u = Math.max(0, Math.min(1, (d - 0.28) / 0.72));
     const sink = u * u * (3 - 2 * u);
     const bx = o.x * z + ox;
-    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.3) * z;
-    const angle = o.fallDirX * tip * 1.05 + o.spin * sink * 0.7;
-    const sc = 1 - 0.32 * sink;
-    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.42;
+    const by = o.y * T * z + oy + sink * (s.top + h.radius * T * 1.55) * z;
+    const angle = o.fallDirX * tip * 1.85 + o.spin * (tip * 0.4 + sink * 0.9);
+    // Scale up while tipping so the gulp reads, then shrink as it drops.
+    const plump = 1 + 0.22 * tip * (1 - sink);
+    const sc = plump * (1 - 0.58 * sink);
+    const squashY = 1 - Math.abs(o.fallDirY) * tip * 0.5 - tip * 0.1;
     const cos = Math.cos(angle) * sc;
     const sin = Math.sin(angle) * sc;
     ctx.setTransform(cos, sin, -sin * squashY, cos * squashY, bx, by);
     const ks = z / s.scale;
     ctx.drawImage(s.canvas, -s.ax * ks, -s.ay * ks, s.cw * ks, s.ch * ks);
-    const dark = 0.22 * tip + 0.78 * sink;
+    const dark = 0.12 * tip + 0.88 * sink;
     if (dark > 0.02) {
       const ds = this.sprites.dark(o);
       const kd = z / ds.scale;
@@ -344,23 +538,39 @@ export class Renderer {
     }
   }
 
-  /** Dashed ink ring over everything so your hole never hides behind a van. */
+  /** Solid mustard ring + YOU flag so the player's hole is the clear hero. */
   _drawPlayerOutline(ctx, h, z, ox, oy) {
     if (!h || !h.alive || !h.isPlayer) return;
+    const dpr = this.dpr;
     const sq = 1 - h.squash;
-    const rx = h.radius * z * (1 + sq * 0.6) * 1.06;
-    const ry = h.radius * T * z * (1 - sq * 0.6) * 1.07;
+    const cx = h.x * z + ox;
+    const cy = h.y * T * z + oy;
+    const rx = h.radius * z * (1 + sq * 0.6) * 1.08;
+    const ry = h.radius * T * z * (1 - sq * 0.6) * 1.09;
     ctx.save();
-    ctx.setLineDash([6 * this.dpr, 5 * this.dpr]);
-    ctx.lineDashOffset = -this._dashT;
-    ctx.strokeStyle = 'rgba(242,235,224,0.8)';
-    ctx.lineWidth = 2.6 * this.dpr;
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 4.2 * dpr;
     ctx.beginPath();
-    ctx.ellipse(h.x * z + ox, h.y * T * z + oy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(42,36,31,0.6)';
-    ctx.lineWidth = 1.1 * this.dpr;
+    ctx.strokeStyle = PALETTE.mustard;
+    ctx.lineWidth = 2.4 * dpr;
+    ctx.setLineDash([7 * dpr, 5 * dpr]);
+    ctx.lineDashOffset = -this._dashT;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Small YOU marker parked on the near-right rim so it never hides under the name chip.
+    const tag = this._youTag || (this._youTag = makeYouTag(dpr));
+    const tw = tag.width;
+    const th = tag.height;
+    ctx.drawImage(
+      tag,
+      Math.round(cx + rx * 0.55 - tw * 0.2),
+      Math.round(cy + ry * 0.15 - th * 0.35),
+    );
     ctx.restore();
   }
 
@@ -382,6 +592,11 @@ export class Renderer {
         const set = puffSprites(p.style);
         ctx.globalAlpha = (1 - t) * 0.75;
         ctx.drawImage(set[p.tone % set.length], sx - size, sy - size * 0.8, size * 2, size * 1.6);
+      } else if (p.kind === 'crumb') {
+        const size = p.size * z * (1 + t * 0.35);
+        ctx.globalAlpha = (1 - t) * 0.9;
+        const crumbSet = puffSprites('crumbs');
+        ctx.drawImage(crumbSet[p.tone % crumbSet.length], sx - size, sy - size, size * 2, size * 2);
       } else {
         const c = this._popCanvas(p.text);
         ctx.globalAlpha = t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3;
@@ -398,25 +613,26 @@ export class Renderer {
     if (this._pops.size > 200) this._pops.clear();
     c = document.createElement('canvas');
     const g = c.getContext('2d');
-    const font = '700 36px Fredoka, "Shantell Sans", sans-serif';
+    const font = '700 44px Fredoka, "Shantell Sans", sans-serif';
     g.font = font;
-    const w = Math.ceil(g.measureText(text).width) + 16;
+    const w = Math.ceil(g.measureText(text).width) + 20;
     c.width = w;
-    c.height = 52;
+    c.height = 60;
     g.font = font;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.lineJoin = 'round';
-    g.lineWidth = 7;
+    g.lineWidth = 8;
     g.strokeStyle = INK;
-    g.strokeText(text, w / 2, 27);
+    g.strokeText(text, w / 2, 30);
     g.fillStyle = PALETTE.scorePop;
-    g.fillText(text, w / 2, 27);
+    g.fillText(text, w / 2, 30);
     this._pops.set(text, c);
     return c;
   }
 
   _drawChips(ctx, world, z, ox, oy) {
+    if (this._titleMode) return;
     const dpr = this.dpr;
     for (let i = 0; i < world.holes.length; i++) {
       const h = world.holes[i];
@@ -434,4 +650,40 @@ export class Renderer {
       ctx.drawImage(c, Math.round(cx - c.width / 2), Math.round(cy - c.height));
     }
   }
+}
+
+function makeYouTag(dpr) {
+  const c = document.createElement('canvas');
+  const g = c.getContext('2d');
+  const fs = 11 * dpr;
+  const font = `700 ${fs}px Fredoka, "Shantell Sans", sans-serif`;
+  g.font = font;
+  const text = 'YOU';
+  const tw = g.measureText(text).width;
+  const padX = 7 * dpr;
+  const padY = 4 * dpr;
+  c.width = Math.ceil(tw + padX * 2) + 4;
+  c.height = Math.ceil(fs + padY * 2) + 6 * dpr;
+  const x = 2;
+  const y = 2;
+  const bw = c.width - 4;
+  const bh = c.height - 4 - 4 * dpr;
+  g.beginPath();
+  g.moveTo(x + 5 * dpr, y);
+  g.lineTo(x + bw - 5 * dpr, y);
+  g.lineTo(x + bw, y + bh);
+  g.lineTo(x + bw / 2, y + bh + 4 * dpr);
+  g.lineTo(x, y + bh);
+  g.closePath();
+  g.fillStyle = PALETTE.mustard;
+  g.fill();
+  g.lineWidth = 1.6 * dpr;
+  g.strokeStyle = INK;
+  g.stroke();
+  g.font = font;
+  g.fillStyle = INK;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(text, x + bw / 2, y + bh / 2 + 0.5 * dpr);
+  return c;
 }
