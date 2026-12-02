@@ -12,6 +12,10 @@ await new Promise((r) => server.listen(4191, '127.0.0.1', r));
 const browser = await chromium.launch({ args: ['--ignore-gpu-blocklist', '--enable-gpu-rasterization'] });
 const [vw, vh, dsf] = (process.env.VIEW || '1440x900x2').split('x').map(Number);
 const ctx = await browser.newContext({ viewport: { width: vw, height: vh }, deviceScaleFactor: dsf });
+if (process.env.SEED) {
+  const profile = { v: 1, coins: 999, owned: ['skin:classic', 'puff:dust', 'trail:none', 'tag:plain', 'skin:cookie', 'puff:leaves', 'trail:crumbs', 'tag:ticket'], equipped: { skin: 'skin:cookie', puff: 'puff:leaves', trail: 'trail:crumbs', tag: 'tag:ticket' } };
+  await ctx.addInitScript((data) => localStorage.setItem('crumbltown.profile.v1', data), JSON.stringify(profile));
+}
 const page = await ctx.newPage();
 await page.goto('http://127.0.0.1:4191/?fps=1');
 await page.waitForFunction(() => window.__crumbltown && window.__crumbltown.renderer.fps > 0);

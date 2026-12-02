@@ -76,4 +76,45 @@ export class Sfx {
     osc.start(t0);
     osc.stop(t0 + 0.12);
   }
+
+  /** Soft click for the results count-up. */
+  tick(step = 0) {
+    if (!this.enabled) return;
+    this.ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 1240 + (step % 5) * 60;
+    gain.gain.setValueAtTime(0.035, t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.05);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.06);
+  }
+
+  /** Two bright blips for a purchase. */
+  coin() {
+    if (!this.enabled) return;
+    this.ensure();
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    [0, 0.08].forEach((dt, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = i ? 1318 : 988;
+      gain.gain.setValueAtTime(0.0001, t0 + dt);
+      gain.gain.exponentialRampToValueAtTime(0.07, t0 + dt + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0 + dt);
+      osc.stop(t0 + dt + 0.18);
+    });
+  }
 }

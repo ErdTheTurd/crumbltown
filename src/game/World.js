@@ -7,8 +7,18 @@ import { ParticlePool } from './entities/Particles.js';
 import { KINDS } from './entities/kinds.js';
 import { BOT_PROFILES, updateBot } from './ai/bots.js';
 import { SessionStub } from './net/SessionStub.js';
+import { fxOf } from './meta/catalog.js';
 
 const MAX_OBJECTS = 6800;
+
+/** Cosmetic effect ids live on the hole, so a remote peer can render the same look. */
+function puffFx(h) {
+  return fxOf(h.cosmetics && h.cosmetics.puff) || 'dust';
+}
+
+function trailFx(h) {
+  return fxOf(h.cosmetics && h.cosmetics.trail);
+}
 
 /** Town grid: N×N blocks, streets on every cell boundary. */
 export const LAYOUT = (() => {
@@ -782,6 +792,7 @@ export class World {
     this.session.applyCommands(this, cmds);
 
     for (let i = 0; i < this.holes.length; i++) this.holes[i].updateMotion(dt);
+    this._emitTrails(dt);
 
     // Hold bots to the player's pace before swallows so they can't eat ahead.
     this._paceBots();
@@ -870,6 +881,22 @@ export class World {
     if (ratio > 1.2) return 0.3;
     if (ratio > 1.05) return 0.55;
     return 0.85;
+  }
+
+  _emitTrails(dt) {
+    for (let i = 0; i < this.holes.length; i++) {
+      const h = this.holes[i];
+      const fx = h.alive ? trailFx(h) : null;
+      if (!fx) continue;
+      h._trailT = (h._trailT || 0) - dt;
+      if (h._trailT > 0) continue;
+      if (Math.hypot(h.vx, h.vy) < 40) {
+        h._trailT = 0;
+        continue;
+      }
+      h._trailT = 0.08;
+      this.particles.trail(h.x, h.y, h.radius, fx);
+    }
   }
 
   _resolveSwallows(dt, rng) {
@@ -971,7 +998,7 @@ export class World {
       b.vy = 0;
       b.clearTarget();
     }
-    this.particles.puff(b.x, b.y, victimR, 1, this.reducedMotion);
+    this.particles.puff(b.x, b.y, victimR, 1, this.reducedMotion, puffFx(a));
     this.particles.scorePop(a.x, a.y, a.radius, `+${bonus}`);
     if (a.isPlayer) this.sfx.gulp(victimR);
     if (this.onGulp) this.onGulp(a, 'hole', b);
@@ -1009,7 +1036,7 @@ export class World {
         const big = o.radius > h.radius * 0.32 || o.radius > 22;
         if (this.time - (h.puffAt || -1) > 0.14 || big) {
           h.puffAt = this.time;
-          this.particles.puff(h.x, h.y, h.radius, Math.min(1.15, 0.55 + o.radius / h.radius), this.reducedMotion);
+          this.particles.puff(h.x, h.y, h.radius, Math.min(1.15, 0.55 + o.radius / h.radius), this.reducedMotion, puffFx(h));
           if (big) this.particles.rimCrumbs(h.x, h.y, h.radius, this.reducedMotion);
         }
         this.particles.scorePop(h.x, h.y, h.radius, `+${pts}`);

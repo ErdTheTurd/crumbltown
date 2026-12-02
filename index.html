@@ -119,6 +119,8 @@
             placeholder="Wanderer"
           />
           <button id="btn-play" class="btn primary" type="button">Play</button>
+          <button id="btn-shop" class="btn ghost" type="button">Shop</button>
+          <p id="title-wallet" class="wallet-line"></p>
           <p class="hint">Mouse follows your cursor · Touch: drag to steer · ~2 min rounds</p>
         </div>
       </div>
@@ -128,9 +130,46 @@
           <h2 class="results-title">Round over</h2>
           <p id="results-rank" class="results-rank"></p>
           <div id="results-podium" class="results-podium" aria-label="Podium"></div>
+          <div id="coin-panel" class="coin-panel">
+            <ul id="coin-lines" class="coin-lines"></ul>
+            <div id="coin-total-row" class="coin-total">
+              <span class="coin-label">Coins earned</span>
+              <span class="coin-amount"><svg viewBox="0 0 24 24" class="coin-svg" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="#C9952A" stroke="#2A241F" stroke-width="2" /><circle cx="12" cy="12" r="6" fill="none" stroke="#8F6A1C" stroke-width="1.4" /><path d="M14.6 9.2c-.6-.7-1.5-1.1-2.6-1.1-1.6 0-2.6.8-2.6 1.9 0 2.6 5.4 1.3 5.4 3.9 0 1.1-1.1 1.9-2.8 1.9-1.2 0-2.2-.5-2.8-1.3" fill="none" stroke="#2A241F" stroke-width="1.8" stroke-linecap="round" /></svg><span id="coin-total">+0</span></span>
+            </div>
+            <p id="coin-wallet" class="coin-wallet"></p>
+          </div>
           <ol id="results-board" class="results-board"></ol>
           <button id="btn-again" class="btn primary" type="button">Play again</button>
+          <button id="btn-results-shop" class="btn ghost" type="button">Shop</button>
           <button id="btn-menu" class="btn ghost" type="button">Title</button>
+        </div>
+      </div>
+
+      <div id="shop-screen" class="screen hidden">
+        <div class="screen-card shop-card">
+          <div class="shop-head">
+            <h2 class="shop-title">Shop</h2>
+            <div class="coin-chip" aria-live="polite">
+              <svg viewBox="0 0 24 24" class="coin-svg" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="#C9952A" stroke="#2A241F" stroke-width="2" /><circle cx="12" cy="12" r="6" fill="none" stroke="#8F6A1C" stroke-width="1.4" /><path d="M14.6 9.2c-.6-.7-1.5-1.1-2.6-1.1-1.6 0-2.6.8-2.6 1.9 0 2.6 5.4 1.3 5.4 3.9 0 1.1-1.1 1.9-2.8 1.9-1.2 0-2.2-.5-2.8-1.3" fill="none" stroke="#2A241F" stroke-width="1.8" stroke-linecap="round" /></svg>
+              <span id="shop-coins">0</span>
+            </div>
+          </div>
+          <div class="shop-stage">
+            <div class="shop-preview">
+              <canvas id="shop-canvas" class="shop-canvas" aria-label="Preview of the selected item"></canvas>
+              <button id="shop-test" class="btn ghost shop-test" type="button">Test gulp</button>
+            </div>
+            <div class="shop-detail">
+              <h3 id="shop-name" class="shop-name"></h3>
+              <p id="shop-tier" class="shop-tier"></p>
+              <p id="shop-blurb" class="shop-blurb"></p>
+              <button id="shop-action" class="btn primary" type="button">Equip</button>
+              <p id="shop-note" class="shop-note" aria-live="polite"></p>
+            </div>
+          </div>
+          <div id="shop-tabs" class="shop-tabs" role="tablist"></div>
+          <div id="shop-grid" class="shop-grid" role="list"></div>
+          <button id="btn-shop-back" class="btn ghost" type="button">Back</button>
         </div>
       </div>
 

@@ -3,6 +3,10 @@ import { Renderer } from './render/Renderer.js';
 import { Input } from './input/Input.js';
 import { Sfx } from './audio/Sfx.js';
 import { loadNickname, saveNickname, preferReducedMotion } from './util.js';
+import { Profile } from './meta/profile.js';
+import { roundReward } from './meta/rewards.js';
+import { CoinReport } from './ui/CoinReport.js';
+import { Shop } from './ui/Shop.js';
 
 export class Game {
   constructor() {
@@ -12,7 +16,12 @@ export class Game {
     this.world = new World(this.sfx);
     this.renderer = new Renderer(this.canvas);
     this.input = new Input(this.canvas);
-    this.state = 'title'; // title | playing | results
+    this.profile = new Profile();
+    this.swallows = 0;
+    this.world.onGulp = (h) => {
+      if (h.isPlayer) this.swallows++;
+    };
+    this.state = 'title'; // title | playing | results | shop
     this.raf = 0;
     this.last = 0;
     const params = new URLSearchParams(location.search);
@@ -29,6 +38,9 @@ export class Game {
       nick: document.getElementById('nickname'),
       play: document.getElementById('btn-play'),
       again: document.getElementById('btn-again'),
+      shopOpen: document.getElementById('btn-shop'),
+      resultsShop: document.getElementById('btn-results-shop'),
+      titleWallet: document.getElementById('title-wallet'),
       menu: document.getElementById('btn-menu'),
       resultsRank: document.getElementById('results-rank'),
       resultsPodium: document.getElementById('results-podium'),
@@ -41,6 +53,8 @@ export class Game {
     this.el.play.addEventListener('click', () => this.startRound());
     this.el.again.addEventListener('click', () => this.startRound());
     this.el.menu.addEventListener('click', () => this.toTitle());
+    this.el.shopOpen.addEventListener('click', () => this.openShop());
+    this.el.resultsShop.addEventListener('click', () => this.openShop());
     this.el.nick.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') this.startRound();
     });
@@ -52,6 +66,15 @@ export class Game {
     this._hudT = 0;
     this._boardHtml = '';
     this._fpsT = 0;
+
+    this.coinReport = new CoinReport(document.getElementById('coin-panel'), this.sfx);
+    this.shop = new Shop({
+      root: document.getElementById('shop-screen'),
+      profile: this.profile,
+      sfx: this.sfx,
+      onBack: () => this.leaveShop(),
+    });
+    this._renderWallet();
 
     if (document.fonts && document.fonts.load) {
       for (const face of ['700 24px "Shantell Sans"', '600 13px "Shantell Sans"', '700 36px Fredoka']) {
@@ -92,7 +115,34 @@ export class Game {
     this.el.results.classList.add('hidden');
     this.el.hud.classList.add('hidden');
     if (this.el.callout) this.el.callout.classList.add('hidden');
+    this._renderWallet();
     this._bootPreview();
+  }
+
+  openShop() {
+    this.sfx.ui();
+    this._shopFrom = this.state === 'results' ? 'results' : 'title';
+    this.state = 'shop';
+    this.el.title.classList.add('hidden');
+    this.el.results.classList.add('hidden');
+    this.shop.open('skin');
+  }
+
+  leaveShop() {
+    this.shop.close();
+    this.sfx.ui();
+    this._renderWallet();
+    if (this._shopFrom === 'results') {
+      this.state = 'results';
+      this.el.results.classList.remove('hidden');
+    } else {
+      this.state = 'title';
+      this.el.title.classList.remove('hidden');
+    }
+  }
+
+  _renderWallet() {
+    this.el.titleWallet.textContent = `${this.profile.coins.toLocaleString('en-US')} coins`;
   }
 
   startRound() {
@@ -104,7 +154,10 @@ export class Game {
 
     this.renderer._titleMode = false;
     this.renderer._titleCam = null;
+    this.coinReport.cancel();
     this.world.start(name);
+    if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
+    this.swallows = 0;
     this.state = 'playing';
     this.el.title.classList.add('hidden');
     this.el.results.classList.add('hidden');
@@ -137,6 +190,11 @@ export class Game {
         ? 'You gulped the town — first place!'
         : `You finished ${ordinal} this round.`;
 
+    const score = this.world.player ? this.world.player.score : 0;
+    const reward = roundReward({ score, place, swallows: this.swallows });
+    const before = this.profile.coins;
+    this.profile.earn(reward.total);
+    this.coinReport.show(reward, before, this.profile.coins);
     const top = board.slice(0, 3);
     const podiumSlots = [
       { e: top[1], label: '2nd', cls: 'p2' },
@@ -179,7 +237,7 @@ export class Game {
         this._updateHud();
       }
       if (!this.world.running) this.endRound();
-    } else if (this.state === 'title') {
+    } else if (this.state === 'title' || this.state === 'shop') {
       // Frozen preview + camera sway only — keeps idle redraw at ~60 fps.
       this.world.timeLeft = this.world.roundSeconds;
       this.world.running = false;

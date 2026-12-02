@@ -3,6 +3,9 @@ import { clamp, lerp, mulberry32, preferReducedMotion } from '../util.js';
 import { LAYOUT } from '../World.js';
 import { Sprites } from './Sprites.js';
 import { Ground } from './Ground.js';
+import { holeSkin, drawHoleRim, drawHoleWall, irregular } from '../cosmetics/holeSkins.js';
+import { puffSprites } from '../cosmetics/puffs.js';
+import { renderNameTag } from '../cosmetics/nameTags.js';
 
 const T = VIEW.tilt;
 const HS = VIEW.hs;
@@ -130,7 +133,6 @@ export class Renderer {
     this._fallBuf = [];
     this._chips = new Map();
     this._pops = new Map();
-    this._dust = makeDustSprites();
     this.stats = { objects: 0, sprites: 0 };
     this.level = 2;
     this.zr = 2;
@@ -357,98 +359,109 @@ export class Renderer {
     if (cx + rx * 1.4 < 0 || cx - rx * 1.4 > W) return;
     const seed = h.id * 7.3;
     const you = h.isPlayer;
-    // Player rim is a warmer mustard-tan so it reads as the hero against rival browns.
-    const rim = you ? '#D4A84A' : '#8A7058';
-    const clod = you ? '#E0C078' : '#A88B6C';
-    const lip = you ? '#8A5E2E' : '#5C4A3A';
-    const crack = you ? 'rgba(90,55,22,0.75)' : 'rgba(74,59,47,0.75)';
+    const skin = holeSkin(h.cosmetics.skin);
+    const lip = you && skin.id === 'skin:classic' ? '#8A5E2E' : skin.lip;
+    if (skin.id === 'skin:classic') {
+      // Player rim is a warmer mustard-tan so it reads as the hero against rival browns.
+      const rim = you ? '#D4A84A' : '#8A7058';
+      const clod = you ? '#E0C078' : '#A88B6C';
+      const crack = you ? 'rgba(90,55,22,0.75)' : 'rgba(74,59,47,0.75)';
 
-    // cracked-earth rim
-    ctx.fillStyle = 'rgba(42,36,31,0.16)';
-    irregular(ctx, cx + rx * 0.06, cy + ry * 0.1, rx * 1.3, ry * 1.32, seed + 9, 0.08);
-    ctx.fill();
-    if (you) {
-      // Outer mustard band so the hero hole reads at a glance on asphalt.
-      ctx.fillStyle = '#E2B65A';
-      irregular(ctx, cx, cy, rx * 1.34, ry * 1.36, seed + 1, 0.07);
+      // cracked-earth rim
+      ctx.fillStyle = 'rgba(42,36,31,0.16)';
+      irregular(ctx, cx + rx * 0.06, cy + ry * 0.1, rx * 1.3, ry * 1.32, seed + 9, 0.08);
       ctx.fill();
-    }
-    ctx.fillStyle = rim;
-    irregular(ctx, cx, cy, rx * 1.22, ry * 1.24, seed, 0.09);
-    ctx.fill();
-    ctx.strokeStyle = you ? 'rgba(42,36,31,0.75)' : 'rgba(42,36,31,0.45)';
-    ctx.lineWidth = Math.max(1, z * (you ? 1.2 : 0.7));
-    ctx.stroke();
-    ctx.strokeStyle = crack;
-    ctx.lineWidth = Math.max(0.8, z * 0.55);
-    ctx.beginPath();
-    for (let c = 0; c < 9; c++) {
-      const a = seed * 0.37 + c * 0.71 + Math.sin(c * 2.3 + seed) * 0.3;
-      const ca = Math.cos(a);
-      const sa = Math.sin(a);
-      const r0 = 1.03;
-      const r1 = 1.13 + ((c * 37) % 7) * 0.012;
-      ctx.moveTo(cx + ca * rx * r0, cy + sa * ry * r0);
-      const mx = cx + Math.cos(a + 0.06) * rx * ((r0 + r1) / 2);
-      const my = cy + Math.sin(a + 0.06) * ry * ((r0 + r1) / 2);
-      ctx.lineTo(mx, my);
-      ctx.lineTo(cx + Math.cos(a - 0.03) * rx * r1, cy + Math.sin(a - 0.03) * ry * r1);
-    }
-    ctx.stroke();
-    ctx.fillStyle = clod;
-    for (let c = 0; c < 7; c++) {
-      const a = seed * 0.9 + c * 0.93;
-      const px = cx + Math.cos(a) * rx * 1.14;
-      const py = cy + Math.sin(a) * ry * 1.15;
-      ctx.beginPath();
-      ctx.ellipse(px, py, Math.max(1.2, z * (1.6 + (c % 3) * 0.6)), Math.max(0.9, z * (1.1 + (c % 2) * 0.4)), 0, 0, Math.PI * 2);
+      if (you) {
+        // Outer mustard band so the hero hole reads at a glance on asphalt.
+        ctx.fillStyle = '#E2B65A';
+        irregular(ctx, cx, cy, rx * 1.34, ry * 1.36, seed + 1, 0.07);
+        ctx.fill();
+      }
+      ctx.fillStyle = rim;
+      irregular(ctx, cx, cy, rx * 1.22, ry * 1.24, seed, 0.09);
       ctx.fill();
-    }
-    // inner lip
-    ctx.fillStyle = lip;
-    irregular(ctx, cx, cy, rx * 1.05, ry * 1.06, seed + 2, 0.05);
-    ctx.fill();
-
-    // the opening: lit far wall falls away to darkness
-    ctx.save();
-    irregular(ctx, cx, cy, rx, ry, seed + 4, 0.04);
-    ctx.clip();
-    const g = ctx.createLinearGradient(0, cy - ry, 0, cy + ry);
-    g.addColorStop(0, '#6E5743');
-    g.addColorStop(0.22, '#54422F');
-    g.addColorStop(0.5, '#33281F');
-    g.addColorStop(0.78, '#1E1713');
-    g.addColorStop(1, '#130F0C');
-    ctx.fillStyle = g;
-    ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 2);
-    // earth strata + roots on the far wall
-    ctx.lineWidth = Math.max(1, z * 0.8);
-    for (let s = 1; s <= 4; s++) {
-      ctx.strokeStyle = s % 2 ? 'rgba(150,122,94,0.28)' : 'rgba(42,33,27,0.35)';
-      ctx.beginPath();
-      ctx.ellipse(cx, cy + ry * 0.16 * s, rx * (1 - s * 0.035), ry, 0, Math.PI * 1.06, Math.PI * 1.94);
+      ctx.strokeStyle = you ? 'rgba(42,36,31,0.75)' : 'rgba(42,36,31,0.45)';
+      ctx.lineWidth = Math.max(1, z * (you ? 1.2 : 0.7));
       ctx.stroke();
+      ctx.strokeStyle = crack;
+      ctx.lineWidth = Math.max(0.8, z * 0.55);
+      ctx.beginPath();
+      for (let c = 0; c < 9; c++) {
+        const a = seed * 0.37 + c * 0.71 + Math.sin(c * 2.3 + seed) * 0.3;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        const r0 = 1.03;
+        const r1 = 1.13 + ((c * 37) % 7) * 0.012;
+        ctx.moveTo(cx + ca * rx * r0, cy + sa * ry * r0);
+        const mx = cx + Math.cos(a + 0.06) * rx * ((r0 + r1) / 2);
+        const my = cy + Math.sin(a + 0.06) * ry * ((r0 + r1) / 2);
+        ctx.lineTo(mx, my);
+        ctx.lineTo(cx + Math.cos(a - 0.03) * rx * r1, cy + Math.sin(a - 0.03) * ry * r1);
+      }
+      ctx.stroke();
+      ctx.fillStyle = clod;
+      for (let c = 0; c < 7; c++) {
+        const a = seed * 0.9 + c * 0.93;
+        const px = cx + Math.cos(a) * rx * 1.14;
+        const py = cy + Math.sin(a) * ry * 1.15;
+        ctx.beginPath();
+        ctx.ellipse(px, py, Math.max(1.2, z * (1.6 + (c % 3) * 0.6)), Math.max(0.9, z * (1.1 + (c % 2) * 0.4)), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // inner lip
+      ctx.fillStyle = lip;
+      irregular(ctx, cx, cy, rx * 1.05, ry * 1.06, seed + 2, 0.05);
+      ctx.fill();
+
+      // the opening: lit far wall falls away to darkness
+      ctx.save();
+      irregular(ctx, cx, cy, rx, ry, seed + 4, 0.04);
+      ctx.clip();
+      const g = ctx.createLinearGradient(0, cy - ry, 0, cy + ry);
+      g.addColorStop(0, '#6E5743');
+      g.addColorStop(0.22, '#54422F');
+      g.addColorStop(0.5, '#33281F');
+      g.addColorStop(0.78, '#1E1713');
+      g.addColorStop(1, '#130F0C');
+      ctx.fillStyle = g;
+      ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 2);
+      // earth strata + roots on the far wall
+      ctx.lineWidth = Math.max(1, z * 0.8);
+      for (let s = 1; s <= 4; s++) {
+        ctx.strokeStyle = s % 2 ? 'rgba(150,122,94,0.28)' : 'rgba(42,33,27,0.35)';
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + ry * 0.16 * s, rx * (1 - s * 0.035), ry, 0, Math.PI * 1.06, Math.PI * 1.94);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(42,33,27,0.45)';
+      ctx.lineWidth = Math.max(0.8, z * 0.5);
+      ctx.beginPath();
+      for (let c = 0; c < 6; c++) {
+        const a = Math.PI * (1.15 + c * 0.14) + Math.sin(seed + c) * 0.05;
+        const x0 = cx + Math.cos(a) * rx * 0.98;
+        const y0 = cy + Math.sin(a) * ry * 0.98;
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo(x0 + rx * 0.04, y0 + ry * 0.25, x0 - rx * 0.02, y0 + ry * (0.35 + (c % 3) * 0.08));
+      }
+      ctx.stroke();
+      const deep = ctx.createRadialGradient(cx, cy + ry * 0.5, ry * 0.1, cx, cy + ry * 0.5, rx * 0.85);
+      deep.addColorStop(0, 'rgba(12,9,8,1)');
+      deep.addColorStop(0.7, 'rgba(15,12,10,0.95)');
+      deep.addColorStop(1, 'rgba(15,12,10,0)');
+      ctx.fillStyle = deep;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + ry * 0.5, rx * 0.86, ry * 0.68, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      if (you) {
+        ctx.fillStyle = '#E2B65A';
+        irregular(ctx, cx, cy, rx * 1.34, ry * 1.36, seed + 1, 0.07);
+        ctx.fill();
+      }
+      drawHoleRim(ctx, skin, cx, cy, rx, ry, seed, z);
+      drawHoleWall(ctx, skin, cx, cy, rx, ry, seed, z);
     }
-    ctx.strokeStyle = 'rgba(42,33,27,0.45)';
-    ctx.lineWidth = Math.max(0.8, z * 0.5);
-    ctx.beginPath();
-    for (let c = 0; c < 6; c++) {
-      const a = Math.PI * (1.15 + c * 0.14) + Math.sin(seed + c) * 0.05;
-      const x0 = cx + Math.cos(a) * rx * 0.98;
-      const y0 = cy + Math.sin(a) * ry * 0.98;
-      ctx.moveTo(x0, y0);
-      ctx.quadraticCurveTo(x0 + rx * 0.04, y0 + ry * 0.25, x0 - rx * 0.02, y0 + ry * (0.35 + (c % 3) * 0.08));
-    }
-    ctx.stroke();
-    const deep = ctx.createRadialGradient(cx, cy + ry * 0.5, ry * 0.1, cx, cy + ry * 0.5, rx * 0.85);
-    deep.addColorStop(0, 'rgba(12,9,8,1)');
-    deep.addColorStop(0.7, 'rgba(15,12,10,0.95)');
-    deep.addColorStop(1, 'rgba(15,12,10,0)');
-    ctx.fillStyle = deep;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy + ry * 0.5, rx * 0.86, ry * 0.68, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
 
     // falling objects: tipped over the rim, sliding under the near edge
     const falls = this._fallBuf;
@@ -568,7 +581,6 @@ export class Renderer {
   _drawParticles(ctx, world, z, ox, oy) {
     const items = world.particles.items;
     const dpr = this.dpr;
-    const crumbs = this._crumbs || (this._crumbs = makeCrumbSprites());
     for (let i = 0; i < items.length; i++) {
       const p = items[i];
       if (!p.alive) continue;
@@ -577,13 +589,14 @@ export class Renderer {
       const sy = p.y * T * z + oy - p.z * HS * z;
       if (p.kind === 'dust') {
         const size = p.size * z * (1 + t * 0.9);
+        const set = puffSprites(p.style);
         ctx.globalAlpha = (1 - t) * 0.75;
-        ctx.drawImage(this._dust[p.tone % this._dust.length], sx - size, sy - size * 0.8, size * 2, size * 1.6);
+        ctx.drawImage(set[p.tone % set.length], sx - size, sy - size * 0.8, size * 2, size * 1.6);
       } else if (p.kind === 'crumb') {
         const size = p.size * z * (1 + t * 0.35);
         ctx.globalAlpha = (1 - t) * 0.9;
-        const spr = crumbs[p.tone % crumbs.length];
-        ctx.drawImage(spr, sx - size, sy - size, size * 2, size * 2);
+        const crumbSet = puffSprites('crumbs');
+        ctx.drawImage(crumbSet[p.tone % crumbSet.length], sx - size, sy - size, size * 2, size * 2);
       } else {
         const c = this._popCanvas(p.text);
         ctx.globalAlpha = t < 0.7 ? 1 : 1 - (t - 0.7) / 0.3;
@@ -625,10 +638,11 @@ export class Renderer {
       const h = world.holes[i];
       if (!h.alive || !h.name) continue;
       const alert = h._hunt > 0.4 || h._fear > 0.5;
-      const key = `${h.name}|${h.isPlayer ? 'p' : h.botType}|${alert ? 1 : 0}`;
+      const tag = h.isPlayer ? h.cosmetics.tag : 'tag:plain';
+      const key = `${h.name}|${h.isPlayer ? 'p' : h.botType}|${alert ? 1 : 0}|${tag}`;
       let c = this._chips.get(key);
       if (!c) {
-        c = makeChip(h, alert, dpr);
+        c = renderNameTag({ name: h.name, isPlayer: h.isPlayer, botType: h.botType, alert, tag, dpr });
         this._chips.set(key, c);
       }
       const cx = h.x * z + ox;
@@ -636,104 +650,6 @@ export class Renderer {
       ctx.drawImage(c, Math.round(cx - c.width / 2), Math.round(cy - c.height));
     }
   }
-}
-
-function irregular(ctx, cx, cy, rx, ry, seed, wobble) {
-  const segs = Math.min(72, Math.max(26, (rx / 5) | 0));
-  ctx.beginPath();
-  for (let s = 0; s <= segs; s++) {
-    const t = (s / segs) * Math.PI * 2;
-    const w = 1 + Math.sin(t * 3 + seed) * wobble + Math.cos(t * 5 + seed * 1.3) * wobble * 0.5;
-    const px = cx + Math.cos(t) * rx * w;
-    const py = cy + Math.sin(t) * ry * w;
-    if (s === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-}
-
-function makeCrumbSprites() {
-  const tones = ['#C9B8A0', '#8B6B4A', '#5C4A3A', '#E8DCC8', '#B86B52'];
-  return tones.map((tone) => {
-    const c = document.createElement('canvas');
-    c.width = 16;
-    c.height = 16;
-    const g = c.getContext('2d');
-    g.fillStyle = tone;
-    g.beginPath();
-    g.moveTo(8, 2);
-    g.quadraticCurveTo(14, 5, 12, 12);
-    g.quadraticCurveTo(8, 15, 4, 11);
-    g.quadraticCurveTo(2, 6, 8, 2);
-    g.fill();
-    g.strokeStyle = 'rgba(42,36,31,0.45)';
-    g.lineWidth = 1;
-    g.stroke();
-    return c;
-  });
-}
-
-function makeDustSprites() {
-  const tones = ['#B8A68C', '#C9B8A0', '#8B7355'];
-  return tones.map((tone, i) => {
-    const c = document.createElement('canvas');
-    c.width = 32;
-    c.height = 32;
-    const g = c.getContext('2d');
-    const rng = mulberry32(31 + i);
-    g.fillStyle = tone;
-    for (let k = 0; k < 5; k++) {
-      g.globalAlpha = 0.35 + rng() * 0.3;
-      g.beginPath();
-      g.ellipse(10 + rng() * 12, 10 + rng() * 12, 5 + rng() * 5, 4 + rng() * 4, rng() * 3, 0, Math.PI * 2);
-      g.fill();
-    }
-    return c;
-  });
-}
-
-function makeChip(h, alert, dpr) {
-  const c = document.createElement('canvas');
-  const g = c.getContext('2d');
-  const fs = 13 * dpr;
-  const font = `600 ${fs}px "Shantell Sans", sans-serif`;
-  const label = h.isPlayer ? `YOU · ${h.name}` : h.name;
-  g.font = font;
-  const tw = g.measureText(label).width;
-  const padX = 8 * dpr;
-  const w = Math.ceil(tw + padX * 2) + 4;
-  const ht = Math.ceil(21 * dpr) + 4;
-  c.width = w;
-  c.height = ht;
-  let stroke = INK;
-  if (h.isPlayer) stroke = PALETTE.mustard;
-  else if (h.botType === 'hunter') stroke = PALETTE.brick;
-  else if (h.botType === 'cautious') stroke = PALETTE.awning;
-  else if (h.botType === 'farmer') stroke = PALETTE.moss;
-  const lw = (h.isPlayer || alert ? 2.8 : 1.7) * dpr;
-  const r = 8 * dpr;
-  const x = 2;
-  const y = 2;
-  const bw = w - 4;
-  const bh = ht - 4;
-  g.beginPath();
-  g.moveTo(x + r, y);
-  g.arcTo(x + bw, y, x + bw, y + bh, r);
-  g.arcTo(x + bw, y + bh, x, y + bh, r);
-  g.arcTo(x, y + bh, x, y, r);
-  g.arcTo(x, y, x + bw, y, r);
-  g.closePath();
-  g.fillStyle = h.isPlayer ? '#F7EDD8' : '#F2EBE0';
-  g.fill();
-  g.lineWidth = lw;
-  g.strokeStyle = stroke;
-  g.stroke();
-  g.font = font;
-  g.fillStyle = INK;
-  g.textBaseline = 'middle';
-  g.textAlign = 'left';
-  g.fillText(label, x + padX, y + bh / 2 + dpr);
-  return c;
 }
 
 function makeYouTag(dpr) {

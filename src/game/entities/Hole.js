@@ -1,5 +1,6 @@
 import { clamp, normalize } from '../util.js';
 import { WORLD } from '../palette.js';
+import { DEFAULT_COSMETICS } from '../meta/catalog.js';
 
 let holeIds = 1;
 
@@ -43,6 +44,8 @@ export class Hole {
     this._respawnRadius = 24;
     this._protectUntil = 0;
     this._scoreAtPace = 0;
+    /** Cosmetic item ids only (skin, puff, trail, tag). Never read by the sim. */
+    this.cosmetics = DEFAULT_COSMETICS;
   }
 
   spawn(opts) {
@@ -76,6 +79,7 @@ export class Hole {
     this._respawnRadius = this.radius;
     this._protectUntil = 0;
     this._scoreAtPace = 0;
+    this.cosmetics = DEFAULT_COSMETICS;
     return this;
   }
 
