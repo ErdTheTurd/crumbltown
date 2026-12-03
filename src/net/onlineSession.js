@@ -463,8 +463,9 @@ export class OnlineSession {
       if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed || this._matchEnded) return;
       const ep = Number(payload.ep) || 0;
       if (!payload.to || !this._acceptHost(payload.to, ep)) return;
-      // Already authoring this epoch: reject a stale same-epoch handoff targeting us.
-      if (this.isAuthoritativeHost && ep === this.hostEpoch && payload.to === this.sid) return;
+      // Already the host at this epoch (even if hidden or in resume grace): never overwrite our
+      // live world with an older same-epoch handoff.
+      if (this.isHost && ep === this.hostEpoch && payload.to === this.sid) return;
       this._recordSnapEaten(payload);
       // Apply full hole state before adopting so a new host inherits scores/sizes.
       if (!payload.pre && Array.isArray(payload.holes)) {
@@ -1036,6 +1037,7 @@ export class OnlineSession {
   /** Bump epoch, broadcast authority + optional full state, adopt next as host. */
   _transferHost(next, why = 'handoff') {
     if (!next || next === this.sid) return false;
+    if (Date.now() < (this._resumeGraceUntil || 0)) return false;
     const ep = this.hostEpoch + 1;
     let payload;
     if (this._world) {
