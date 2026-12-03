@@ -13,6 +13,19 @@ export const JOIN_TIMEOUT_MS = 6000;
 export const LOBBY_MS = 60_000;
 export const LOBBY_REBROADCAST_MS = 1000;
 
+// Lobby join settles long enough for presence to converge before a newcomer elects itself host.
+export const JOIN_SETTLE_MS = 900;
+// Lobby roster hellos from clients to the host; joiners stay on the host's roster even before presence syncs.
+export const LOBBY_SEEN_TTL_MS = 4000;
+// A client that has not seen the start after the countdown re-requests it at this cadence.
+export const START_WATCHDOG_MS = 2000;
+export const START_REQUEST_MS = 1500;
+// Match liveness: host heartbeats and snapshots keep clients from electing a new host.
+export const MATCH_HEARTBEAT_MS = 1000;
+export const HOST_SILENCE_MS = 2000;
+export const ELECTION_TICK_MS = 500;
+export const PEER_LIVE_MS = 2500;
+
 export const NET = {
   SNAP_MS: 66,          // ~15 Hz authoritative host snapshots
   INPUT_MS: 66,         // ~15 Hz client steering updates
