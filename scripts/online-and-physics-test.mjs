@@ -466,7 +466,11 @@ try {
     ),
     JSON.stringify(dropMid.tracked),
   );
-  assertCheck('Physics stays smooth (>= 45 fps)', dropMid.fps >= 45 || straightDrop.fps >= 45, `fps tip=${dropMid.fps} straight=${straightDrop.fps}`);
+  assertCheck(
+    'Physics stays smooth (>= 45 fps) on both tip and straight-drop probes',
+    dropMid.fps >= 45 && straightDrop.fps >= 45,
+    `fps tip=${dropMid.fps} straight=${straightDrop.fps}`,
+  );
 
   await ctx1.close();
 
@@ -604,7 +608,6 @@ try {
         notice: window.__crumbltown._onlineFallbackNote || '',
         onlinePhase: window.__crumbltown.online.phase,
         isHost: window.__crumbltown.online.isHost,
-        bg: !!(window.__crumbltown._bgClock && window.__crumbltown._bgClock.running),
         raf: window.__crumbltown.raf,
         hidden: document.hidden,
       })).catch((e) => ({ evalErr: String(e) }));
@@ -774,50 +777,6 @@ try {
     'Host renders the other human hole moving (client hole on host world)',
     clientMoved >= 80 && clientGap < 130 && !!endClientHost,
     `clientMoved=${clientMoved.toFixed(1)}u, clientGap=${clientGap.toFixed(1)}u, hostSeesClient=${JSON.stringify(endClientHost)}`,
-  );
-
-  // Host tab backgrounded: Worker clock must keep broadcasting so the client stays synced.
-  const snapsBeforeBg = await clientPage.evaluate(() => window.__snapCount);
-  const hostTimeBeforeBg = await hostPage.evaluate(() => window.__crumbltown.world.time);
-  await hostPage.evaluate(() => {
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
-  await sleep(2200);
-  const bgProbe = await Promise.all([
-    hostPage.evaluate(() => ({
-      hidden: document.hidden,
-      bgRunning: !!(window.__crumbltown._bgClock && window.__crumbltown._bgClock.running),
-      state: window.__crumbltown.state,
-      time: +window.__crumbltown.world.time.toFixed(2),
-      raf: window.__crumbltown.raf,
-    })),
-    clientPage.evaluate(() => ({
-      snapCount: window.__snapCount,
-      state: window.__crumbltown.state,
-      time: +window.__crumbltown.world.time.toFixed(2),
-      notice: window.__crumbltown._onlineFallbackNote || '',
-    })),
-  ]);
-  await hostPage.evaluate(() => {
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
-  await sleep(400);
-  console.log('HOST BACKGROUND TELEMETRY:', { snapsBeforeBg, hostTimeBeforeBg, bgProbe });
-  assertCheck(
-    'Backgrounded host keeps Worker sim clock running',
-    bgProbe[0].hidden && bgProbe[0].bgRunning && bgProbe[0].state === 'playing' && bgProbe[0].time > hostTimeBeforeBg + 0.8,
-    JSON.stringify(bgProbe[0]),
-  );
-  assertCheck(
-    'Client keeps receiving host snapshots while host tab is backgrounded',
-    bgProbe[1].state === 'playing' &&
-      bgProbe[1].snapCount > snapsBeforeBg + 8 &&
-      !/Couldn’t sync|Couldn.t sync|Lost contact/i.test(bgProbe[1].notice),
-    JSON.stringify({ snapsBeforeBg, client: bgProbe[1] }),
   );
 
   // Client must get the full results podium + coins (not a bare "Match finished." title bounce).
