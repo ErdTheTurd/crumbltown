@@ -24,6 +24,8 @@ export class Game {
     this.netMode = 'offline'; // 'offline' | 'online'
     this.onlineKind = 'ffa'; // 'ffa' | 'teams'
     this._matchCfg = null;
+    this._worldReadyForMatch = false;
+    this._pendingMatchResults = null;
     this._onlineFallbackNote = '';
     this._activeMods = null;
     this.swallows = 0;
@@ -146,34 +148,33 @@ export class Game {
     this.online.onReject = (msg) => this._returnToTitleWithNotice(msg);
     this.online.onSnapshot = (snap, roster) => {
       // Apply while still a client, or when a handoff is installing full state onto the incoming host.
-      if (!this.world.isClient && !(snap && snap.to && snap.to === this.online.sid)) return;
+      const isIncomingHandoff = !!(snap && snap.to && snap.to === this.online.sid);
+      if (this._worldReadyForMatch && !this.world.isClient && !isIncomingHandoff) return;
       this._clientGotSnap = true;
       this._lastClientSnapAt = performance.now();
       if (this._syncWatch) {
         clearTimeout(this._syncWatch);
         this._syncWatch = null;
       }
-      const wasClient = this.world.isClient;
-      if (!wasClient) this.world.isClient = true;
-      this.world.applyHostSnapshot(snap, roster || (this._matchCfg && this._matchCfg.humans));
-      if (!wasClient) this.world.isClient = false;
+      // World not built yet (tab was hidden during loading): keep snap queued on online.lastSnap.
+      if (!this._worldReadyForMatch) return;
+      this._installSnapOntoWorld(
+        snap,
+        roster || (this._matchCfg && this._matchCfg.humans),
+        !!this.online.isHost,
+      );
       if (this.state === 'countdown' && snap.run === 1) {
         this._countdown = 0;
       }
-      // Host finished the clock — show the same results podium as the host.
-      if (
-        this.state === 'playing' &&
-        typeof snap.run === 'number' &&
-        snap.run === 0 &&
-        typeof snap.left === 'number' &&
-        snap.left <= 0
-      ) {
-        this.endRound();
-      }
+      // Do not finalize clients from a terminal snap alone — wait for the epoch-tagged `end`
+      // so every tab credits the same standings (avoids split-brain podiums / missed epochs).
     };
     this.online.onMatchEnd = (payload) => {
       if (this.state === 'results') return;
-      if (payload && payload.results) this._applyMatchResults(payload.results);
+      this._pendingMatchResults = (payload && payload.results) || null;
+      if (payload && payload.results && this._worldReadyForMatch) {
+        this._applyMatchResults(payload.results);
+      }
       if (
         this.state === 'playing' ||
         this.state === 'countdown' ||
@@ -277,13 +278,65 @@ export class Game {
    * hidden tabs, so no sim runs in the background; authority moves instead.
    */
   _onVisibility() {
+    // Returning from a long background stay must not trip the 22s client-stall watchdog on wake.
+    if (!document.hidden && this._clientGotSnap) {
+      this._lastClientSnapAt = performance.now();
+    }
     if (this.online) this.online.onVisibilityChange();
+  }
+
+  _installSnapOntoWorld(snap, roster, asHost) {
+    if (!snap || !this.world || !this._worldReadyForMatch) return;
+    if (this.online && this.online._eatenIds && this.online._eatenIds.size) {
+      this.world.applyEatenIds(this.online._eatenIds);
+    }
+    const prevClient = this.world.isClient;
+    this.world.isClient = true;
+    this.world.applyHostSnapshot(snap, roster || (this._matchCfg && this._matchCfg.humans));
+    this.world.isClient = asHost ? false : prevClient;
+    if (asHost) {
+      for (const h of this.world.holes) {
+        if (!h._netInit) continue;
+        h.x = h._netX;
+        h.y = h._netY;
+        h.radius = h._netR;
+        h.targetRadius = h._netTR;
+      }
+    }
+  }
+
+  _enterPlayingFromLiveSnap() {
+    if (this.el.loading) this.el.loading.classList.add('hidden');
+    this.el.hud.classList.remove('hidden');
+    if (this.el.teamScores) {
+      this.el.teamScores.classList.toggle('hidden', this.world.mode !== 'teams');
+    }
+    const amHost = !!(this.online && this.online.isHost);
+    if (this._matchCfg) this._matchCfg.isHost = amHost;
+    this.world.isClient = !amHost;
+    if (this.online && this.online.lastSnap) {
+      this._installSnapOntoWorld(
+        this.online.lastSnap,
+        this._matchCfg && this._matchCfg.humans,
+        amHost,
+      );
+    }
+    if (amHost && this.online) this.online.attachWorld(this.world);
+    this.state = 'playing';
+    this.world.running = true;
+    this._calloutHtml = '';
+    if (this.el.callout) {
+      this.el.callout.classList.add('hidden');
+      this.el.callout.textContent = '';
+    }
+    this._updatePowerups();
+    this._updateHud();
   }
 
   _onRoleChange({ isHost }) {
     const world = this.world;
     if (this._matchCfg) this._matchCfg.isHost = !!isHost;
-    if (!world || !world.online) {
+    if (!this._worldReadyForMatch || !world || !world.online) {
       // World not built yet (loading): still clear sync watch so we don't drop while hosting.
       if (isHost) {
         this._clientGotSnap = true;
@@ -295,6 +348,9 @@ export class Game {
     }
     world.isClient = !isHost;
     if (isHost) {
+      if (this.online && this.online._eatenIds && this.online._eatenIds.size) {
+        world.applyEatenIds(this.online._eatenIds);
+      }
       // Snapshots only carry network targets for remote holes; snap live positions before simulating.
       for (const h of world.holes) {
         if (!h._netInit) continue;
@@ -311,16 +367,16 @@ export class Game {
       // Next snap hard-applies transform so a returning host keeps size/score/place.
       for (const h of world.holes) h._netInit = false;
       if (this.online.lastSnap) {
-        world.isClient = true;
-        this.world.applyHostSnapshot(
+        this._installSnapOntoWorld(
           this.online.lastSnap,
           this._matchCfg && this._matchCfg.humans,
+          false,
         );
       }
       this._clientGotSnap = true;
       this._lastClientSnapAt = performance.now();
     }
-    this._setPauseNotice(false);
+    this._setPauseNotice(!!(this.online && this.online.paused));
   }
 
   _onPauseChange(paused) {
@@ -515,6 +571,8 @@ export class Game {
     this._clearSyncWatch();
     this.online.leave();
     this._matchCfg = null;
+    this._worldReadyForMatch = false;
+    this._pendingMatchResults = null;
     const note = reason || 'Online session ended.';
     this._setOnlineNotice(note);
     this.state = 'title';
@@ -556,6 +614,8 @@ export class Game {
     this._clearSyncWatch();
     this.online.leave();
     this._matchCfg = null;
+    this._worldReadyForMatch = false;
+    this._pendingMatchResults = null;
     this._lobbyPrebuildSeed = 0;
     this._lobbyPrebuildPhase = null;
     this._lobbyPrebuildLabel = '';
@@ -686,6 +746,8 @@ export class Game {
 
   _startOnlineMatch(cfg) {
     this._matchCfg = cfg;
+    this._worldReadyForMatch = false;
+    this._pendingMatchResults = null;
     this._clientGotSnap = !!cfg.isHost;
     this._clearSyncWatch();
     this.renderer._titleMode = false;
@@ -742,6 +804,12 @@ export class Game {
         if (document.hidden || !this._clientGotSnap || !this._lastClientSnapAt) return;
         const stall = performance.now() - this._lastClientSnapAt;
         if (stall > 22000) {
+          // A visible human in an active room must take over as host rather than bail to title.
+          if (this.online && this.online.phase === 'playing' && this.online.connected) {
+            this.online.claimIfCandidate();
+            this._lastClientSnapAt = performance.now();
+            return;
+          }
           this._clearSnapGrace();
           this._returnToTitleWithNotice(
             'Lost contact with the host — back at the title screen. Try Quick Play again.',
@@ -786,6 +854,8 @@ export class Game {
   _beginOfflineRound(fallbackToast = '') {
     this.online.leave();
     this._matchCfg = null;
+    this._worldReadyForMatch = false;
+    this._pendingMatchResults = null;
     this.renderer._titleMode = false;
     this.renderer._titleCam = null;
     this.coinReport.cancel();
@@ -875,6 +945,15 @@ export class Game {
 
   endRound() {
     if (this.state === 'results') return;
+    // A designated host still in resume grace / paused must not finalize a stale local clock.
+    if (
+      this.world.online &&
+      this.online &&
+      this.online.isHost &&
+      !this.online.isAuthoritativeHost
+    ) {
+      return;
+    }
     this.state = 'results';
     this.world.running = false;
     this.el.hud.classList.add('hidden');
@@ -882,7 +961,23 @@ export class Game {
     if (this.el.pickupToast) this.el.pickupToast.classList.add('hidden');
     if (this.el.loading) this.el.loading.classList.add('hidden');
     this.el.results.classList.remove('hidden');
-    const board = this.world.leaderboard();
+
+    let board;
+    if (this._pendingMatchResults && Array.isArray(this._pendingMatchResults.holes) && this._pendingMatchResults.holes.length) {
+      const localSid = this.online ? this.online.sid : '';
+      board = this._pendingMatchResults.holes.map((row) => ({
+        id: 0,
+        sid: row[0] || '',
+        name: row[3] || 'Player',
+        score: row[1] | 0,
+        radius: 0,
+        alive: row[2] === 1,
+        isPlayer: !!localSid && row[0] === localSid,
+        team: row[4] != null ? row[4] : -1,
+      }));
+    } else {
+      board = this.world.leaderboard();
+    }
     const you = board.findIndex((e) => e.isPlayer);
     const place = you < 0 ? board.length : you + 1;
     const ordinalLabel = place === 1 ? '1st' : place === 2 ? '2nd' : place === 3 ? '3rd' : `${place}th`;
@@ -903,19 +998,25 @@ export class Game {
           : `You finished ${ordinalLabel} this round.`;
     }
     this._clearSyncWatch();
-    if (this.world.online && this.online.isHost && this.online.connected) {
-      // Flush one last snap, then send scored results so clients show the podium + earn coins.
-      try { this.online.tickHost(1, this.world); } catch {}
-      this.online.endMatch({
-        left: 0,
-        holes: this.world.holes.map((h) => [h.sid || '', h.score | 0, h.alive ? 1 : 0, h.name]),
-      });
-    } else {
+    if ((this.world.online || this._matchCfg) && this.online && this.online.connected) {
+      if (this.online.isAuthoritativeHost) {
+        // Only the current-epoch host publishes standings; clients credit those exact results.
+        try { this.online.tickHost(1, this.world); } catch {}
+        this.online.endMatch({
+          left: 0,
+          holes: board.map((e) => [e.sid || '', e.score | 0, e.alive ? 1 : 0, e.name, e.team ?? -1]),
+        });
+      } else if (!this.online.isHost) {
+        this.online.leaveSoon(150);
+      }
+      // Designated-but-not-authoritative (resume grace / paused): wait for the live host's end.
+    } else if (this.online) {
       this.online.leave();
     }
 
     const player = this.world.player;
-    const score = player ? player.score : 0;
+    const youEntry = board[you];
+    const score = youEntry ? youEntry.score : (player ? player.score : 0);
     const gold = player ? player.goldCoins : 0;
     const swallows = Math.max(this.swallows, player ? player.swallows || 0 : 0);
     this.swallows = swallows;
@@ -978,6 +1079,13 @@ export class Game {
    * @param {boolean} draw
    */
   _stepFrame(now, dt, draw) {
+    if (
+      this.online &&
+      this.online.phase === 'playing' &&
+      (this.state === 'loading' || this.state === 'countdown' || this.state === 'playing')
+    ) {
+      this.online.noteLocalFrame();
+    }
     if (this.state === 'title' || this.state === 'shop') {
       if (draw) this.renderer.drawBackdrop(dt);
     } else if (this.state === 'lobby') {
@@ -1026,15 +1134,22 @@ export class Game {
               humans,
             });
           }
+          this._worldReadyForMatch = true;
           // Apply each online human's cosmetics (keyed by sid, never by nickname).
           for (const h of this.world.holes) {
             if (!h.isHuman) continue;
             const hm = humans.find((m) => m.sid === h.sid);
             if (hm) h.cosmetics = { skin: hm.skin || 'classic', rim: hm.rim || 'classic', trail: hm.trail || 'none' };
           }
+          // If a live match was already in progress while this tab was hidden during loading,
+          // immediately install the latest snapshot/handoff instead of resetting to 2:00 / 0 score.
+          if (this.online && this.online.lastSnap) {
+            this._installSnapOntoWorld(this.online.lastSnap, humans, amHost);
+          }
           if (amHost) this.online.attachWorld(this.world);
         } else {
           this.world.start(this._pendingName, undefined, this._activeMods);
+          this._worldReadyForMatch = true;
           if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
         }
         this.world.running = false;
@@ -1051,8 +1166,21 @@ export class Game {
         const span = this._loadWasPrewarmed ? 0.45 : 0.84;
         this._setLoadingProgress(base + res.progress * span, res.label);
         if (res.done) {
+          if (
+            this._matchCfg &&
+            this.online &&
+            !this.online.lastSnap &&
+            (this.online._rejoining || this.online._rejoinPending || Date.now() < (this.online._resumeGraceUntil || 0))
+          ) {
+            return;
+          }
           this._loadMs = now - (this._loadStartedAt || now);
-          this._beginCountdown();
+          const liveSnap = this._matchCfg && this.online && this.online.lastSnap;
+          if (liveSnap && (liveSnap.run === 1 || liveSnap.left < this.world.roundSeconds - 0.5)) {
+            this._enterPlayingFromLiveSnap();
+          } else {
+            this._beginCountdown();
+          }
         }
       }
     } else if (this.state === 'countdown') {
@@ -1075,7 +1203,7 @@ export class Game {
         }
         this._updatePowerups();
         // Immediate snap so clients that finished countdown don't sit on a stale run=0 frame.
-        if (this.world.online && this.online.isHost) {
+        if (this.world.online && this.online.isAuthoritativeHost) {
           try {
             this.online.tickHost(1, this.world);
           } catch {}
@@ -1083,13 +1211,19 @@ export class Game {
       }
       if (draw) this.renderer.draw(this.world, dt, null);
     } else if (this.state === 'playing') {
-      if (this.world.online && this.world.isClient) {
-        const steer = this.input.getSteer(this.renderer.camera);
-        this.online.tickClientInput(dt, steer);
-        if (!this.online.paused) this.world.step(dt);
+      const online = this.world.online && this.online;
+      const authHost = !!(online && this.online.isAuthoritativeHost);
+      if (online && !authHost) {
+        // Client, or host still in resume grace / paused: never author a stale epoch.
+        if (!this.online.isHost) {
+          const steer = this.input.getSteer(this.renderer.camera);
+          this.online.tickClientInput(dt, steer);
+          if (!this.online.paused) this.world.step(dt);
+        }
+        // Host in grace: freeze until higher-epoch snaps are applied or grace ends.
       } else {
         if (draw) this.input.applyToHole(this.world.player, this.renderer.camera);
-        if (this.world.online && this.online.isHost) {
+        if (authHost) {
           // Apply remote human steering inputs from clients.
           const nowMs = Date.now();
           for (const h of this.world.holes) {
@@ -1102,17 +1236,20 @@ export class Game {
             }
           }
         }
-        if (!(this.world.online && this.online.paused)) this.world.step(dt);
-        if (this.world.online && this.online.isHost) {
-          this.online.tickHost(dt, this.world);
-        }
+        if (!(online && this.online.paused)) this.world.step(dt);
+        if (authHost) this.online.tickHost(dt, this.world);
       }
       this._hudT -= dt;
       if (this._hudT <= 0 || !this.world.running) {
         this._hudT = 0.2;
         this._updateHud();
       }
-      if (!this.world.running) this.endRound();
+      if (!this.world.running) {
+        // Online followers wait for the authoritative end broadcast; only the live host finalizes locally.
+        if (!(this.world.online && this.online && !this.online.isAuthoritativeHost)) {
+          this.endRound();
+        }
+      }
       if (draw) this.renderer.draw(this.world, dt, this.state === 'playing' ? this.input : null);
     } else if (this.state === 'results') {
       if (draw) this.renderer.draw(this.world, dt, null);

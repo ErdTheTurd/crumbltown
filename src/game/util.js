@@ -76,6 +76,8 @@ export const NICK_KEY = 'crumbltown_nickname';
 
 export function loadNickname() {
   try {
+    const tab = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(NICK_KEY) : '';
+    if (tab) return tab;
     return localStorage.getItem(NICK_KEY) || '';
   } catch {
     return '';
@@ -83,6 +85,11 @@ export function loadNickname() {
 }
 
 export function saveNickname(name) {
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(NICK_KEY, name);
+  } catch {
+    /* ignore quota / private mode */
+  }
   try {
     localStorage.setItem(NICK_KEY, name);
   } catch {

@@ -13,6 +13,8 @@
  *     takes over from the start broadcast and reaches playing — no "Couldn't sync" title drop.
  *  H) Returning host keeps score/size: after handoff the old host rejoins with the same hole state,
  *     not a fresh near-zero spawn.
+ *  I) Ping-pong A→B→A→B: authority follows the visible tab each switch; both tabs end with identical
+ *     standings (no split-brain dual results).
  *
  * Hidden state is emulated by overriding document.hidden / visibilityState and dispatching a real
  * visibilitychange event. Headed Chromium in this sandbox reports every tab as visible, so true
@@ -22,7 +24,8 @@
  */
 import { chromium } from 'playwright';
 import { createServer } from 'http';
-import { readFileSync, existsSync, mkdirSync } from 'fs';
+import { spawn } from 'child_process';
+import { readFileSync, existsSync, mkdirSync, rmSync } from 'fs';
 import { extname, join, resolve, sep } from 'path';
 
 const root = join(process.cwd(), process.argv[2] || 'preview');
@@ -105,14 +108,18 @@ async function snap(page) {
       state: g.state,
       sid: o.sid,
       isHost: o.isHost,
+      isAuthHost: o.isAuthoritativeHost,
       hostSid: o.hostSid,
       epoch: o.hostEpoch,
       phase: o.phase,
       paused: o.paused,
       isClient: !!(w && w.isClient),
+      netMode: g.netMode,
       members: (o.members || []).length,
       roomIndex: o.roomIndex,
       timeLeft: +((w && w.timeLeft) || 0).toFixed(2),
+      coins: g.profile ? g.profile.coins : 0,
+      nick: document.getElementById('nickname')?.value || '',
       humans: ((w && w.holes) || []).filter((h) => h.isHuman).map((h) => ({
         sid: h.sid,
         name: h.name,
@@ -495,32 +502,566 @@ try {
   await pauseHost.page.screenshot({ path: join(out, 'handoff-paused.png') });
 
   await setVisible(pauseClient, true);
-  const resumed = await until('visible human resumes the match', pauseClient, (s) => s.isHost && !s.paused, 8000);
+  // Sample across the whole RESUME_GRACE_MS (900ms) window: the waking tab must never author
+  // (isAuthoritativeHost false) and its authoritative clock must not move before the deadline.
+  const graceSamples = [];
+  for (let i = 0; i < 5; i++) {
+    graceSamples.push(await snap(pauseClient.page));
+    if (i < 4) await sleep(120);
+  }
+  const graceStart = graceSamples[0];
+  const graceEnd = graceSamples[graceSamples.length - 1];
+  const graceAuthorAny = graceSamples.some((s) => s.isAuthHost);
+  const graceClockMoved = Math.max(...graceSamples.map((s) => Math.abs(s.timeLeft - graceStart.timeLeft)));
+  check(
+    'Waking tab stays non-authoritative and clock-frozen across the full resume grace window',
+    !graceAuthorAny && graceClockMoved < 0.05,
+    `auth samples=${graceSamples.map((s) => s.isAuthHost).join(',')}, timeLeft=${graceStart.timeLeft}->${graceEnd.timeLeft}, maxDrift=${graceClockMoved.toFixed(3)}`,
+  );
+  const resumed = await until('visible human resumes the match', pauseClient, (s) => s.isAuthHost && !s.paused, 8000);
+  await sleep(200);
   const r1 = await snap(pauseClient.page);
   await sleep(1500);
   const r2 = await snap(pauseClient.page);
-  const oldPausedHost = await until('hidden host follows the resumed match', pauseHost, (s) => !s.isHost && !s.paused, 6000);
+  const oldPausedHost = await until(
+    'hidden host follows the resumed match',
+    pauseHost,
+    (s) => !s.isHost && s.hostSid === pauseClient.sid,
+    6000,
+  );
   check(
     'Visible human returns: match resumes with that human as host',
-    resumed.ok && r1.isHost && !r1.paused && r1.timeLeft - r2.timeLeft >= 1.0 && oldPausedHost.ok,
-    `resume after ${resumed.ms}ms, timeLeft ${r1.timeLeft} -> ${r2.timeLeft}`,
+    resumed.ok && r1.isAuthHost && !r1.paused && r1.timeLeft - r2.timeLeft >= 1.0 && oldPausedHost.ok,
+    `resume after ${resumed.ms}ms, timeLeft ${r1.timeLeft} -> ${r2.timeLeft}, followerHost=${oldPausedHost.s?.hostSid}`,
   );
 
   await setVisible(pauseHost, true);
   await sleep(400);
 
+  await A.ctx.close();
+  await B.ctx.close();
+
+  // =========================================================================
+  // I) PING-PONG A → B → A → B — no split-brain final standings
+  // =========================================================================
+  {
+    const base = nextRoom();
+    const P = await openPlayer('pingA', 'HostA', base);
+    const Q = await openPlayer('pingB', 'ClientB', base);
+    await quickPlayClick(P);
+    await waitLobby(P);
+    await sleep(600);
+    await quickPlayClick(Q);
+    await waitLobby(Q);
+    await P.page.waitForFunction(() => window.__crumbltown.online.members.length >= 2, null, { timeout: 10000 });
+    await Q.page.waitForFunction(() => window.__crumbltown.online.members.length >= 2, null, { timeout: 10000 });
+    const lobP = await snap(P.page);
+    const lobQ = await snap(Q.page);
+    P.sid = lobP.sid;
+    Q.sid = lobQ.sid;
+    let host = lobP.isHost ? P : Q;
+    let client = host === P ? Q : P;
+    await host.page.click('#btn-lobby-start');
+    await waitMatchPlaying([host, client]);
+    await sleep(400);
+
+    // 1) Switch to B: A hidden, B takes over.
+    await setVisible(host, false);
+    await setVisible(client, true);
+    const toB = await until('ping to B', client, (s) => s.isHost, 6000);
+    check('Ping-pong step1: B takes over when A is hidden', toB.ok, `ms=${toB.ms} epoch=${toB.s?.epoch}`);
+    host = client;
+    client = host === P ? Q : P;
+    // Let B author for a bit, then plant a distinctive score AND hide B in the same tick
+    // so the score can only reach A via the handoff payload (not an intervening regular snap).
+    await sleep(1200);
+    const bBeforeHide = await snap(host.page);
+    const bScore = 20772;
+    await host.page.evaluate(({ sid, score }) => {
+      const w = window.__crumbltown.world;
+      for (const h of w.holes) {
+        if (h.sid === sid) {
+          h.score = score;
+          h.radius = 70;
+          h.targetRadius = 70;
+        }
+      }
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, { sid: host.sid, score: bScore });
+
+    // 2) Switch back to A: A must receive handoff/yield state, not a stale fork.
+    await setVisible(client, true);
+    const toA = await until('ping to A', client, (s) => s.isAuthHost, 6000);
+    const aAfter = await snap(client.page);
+    const aSeesB = humanBy(aAfter, host.sid);
+    check(
+      'Ping-pong step2: A takes over when B is hidden',
+      toA.ok && aAfter.isAuthHost && aAfter.epoch > bBeforeHide.epoch,
+      `ms=${toA.ms} epoch ${bBeforeHide.epoch} -> ${aAfter.epoch}`,
+    );
+    check(
+      'Ping-pong step2: A adopted B\'s live hole state via handoff (not a stale fork)',
+      !!aSeesB && aSeesB.score >= bScore - 50,
+      `B planted ${bScore}, A sees ${aSeesB?.score}`,
+    );
+    // Swap roles: A is host now.
+    const prevHost = host;
+    host = client;
+    client = prevHost;
+    await host.page.evaluate((sid) => {
+      const w = window.__crumbltown.world;
+      for (const h of w.holes) {
+        if (h.sid === sid) {
+          h.score = Math.max(h.score, 15000);
+          h.radius = Math.max(h.radius, 60);
+          h.targetRadius = Math.max(h.targetRadius, 60);
+        }
+      }
+    }, host.sid);
+    await sleep(500);
+    const aAuth = await snap(host.page);
+
+    // 3) Switch back to B: B must step down from any stale epoch and adopt A's state.
+    await setVisible(host, false);
+    await setVisible(client, true);
+    const toB2 = await until('ping back to B', client, (s) => s.isHost, 6000);
+    await sleep(1200);
+    const bAfter = await snap(client.page);
+    const bSeesA = humanBy(bAfter, host.sid);
+    const aHoleOnA = humanBy(aAuth, host.sid);
+    check(
+      'Ping-pong step3: B takes over again (higher epoch, not its stale sim)',
+      toB2.ok && bAfter.isHost && bAfter.epoch > aAuth.epoch,
+      `ms=${toB2.ms} epoch ${aAuth.epoch} -> ${bAfter.epoch}`,
+    );
+    check(
+      'Ping-pong step3: B adopted A\'s state (no split-brain stale resume)',
+      !!bSeesA && !!aHoleOnA && Math.abs(bSeesA.score - aHoleOnA.score) < 500,
+      `A had ${aHoleOnA?.score}, B sees ${bSeesA?.score}`,
+    );
+    host = client;
+    client = host === P ? Q : P;
+
+    // Force the authoritative host to end; both tabs must show the same standings.
+    await host.page.evaluate(() => {
+      const g = window.__crumbltown;
+      g.world.timeLeft = 0;
+      g.world.running = false;
+    });
+    await Promise.all([
+      host.page.waitForFunction(() => window.__crumbltown.state === 'results', null, { timeout: 10000 }),
+      client.page.waitForFunction(() => window.__crumbltown.state === 'results', null, { timeout: 10000 }),
+    ]);
+    await sleep(500);
+    const resultsOf = async (page) => page.evaluate(() => {
+      const board = [...document.querySelectorAll('#results-board li')].map((li) => li.textContent.trim());
+      const holes = window.__crumbltown.world.holes
+        .map((h) => ({ name: h.name, sid: h.sid || '', score: h.score | 0, human: !!h.isHuman }))
+        .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+      return {
+        board,
+        holes,
+        epoch: window.__crumbltown.online.endedEpoch || window.__crumbltown.online.hostEpoch,
+        coins: window.__crumbltown.profile.coins,
+      };
+    });
+    const resHost = await resultsOf(host.page);
+    const resClient = await resultsOf(client.page);
+    console.log('PING-PONG RESULTS:', { resHost, resClient });
+    const standingsKey = (r) => r.holes.map((h) => `${h.name}:${h.score}`).join('|');
+    const boardKey = (r) => r.board.join(' | ');
+    check(
+      'Ping-pong: both tabs show identical rendered final standings in order (no split brain)',
+      standingsKey(resHost) === standingsKey(resClient) &&
+        boardKey(resHost) === boardKey(resClient) &&
+        resHost.board.length >= 2 &&
+        resClient.board.length >= 2,
+      `hostBoard=${boardKey(resHost)} clientBoard=${boardKey(resClient)}`,
+    );
+    check(
+      'Ping-pong: both tabs ended on the same epoch and credited coins',
+      resHost.epoch === resClient.epoch && resHost.epoch >= 3 && resHost.coins > 0 && resClient.coins > 0,
+      `epochs host=${resHost.epoch} client=${resClient.epoch}, coins host=${resHost.coins} client=${resClient.coins}`,
+    );
+
+    await P.ctx.close();
+    await Q.ctx.close();
+  }
+
+  // =========================================================================
+  // J) REAL CHROME ONE-WINDOW TAB SWITCHING (real CDP Page.bringToFront in ONE Chrome window)
+  //    Launches unmodified Google Chrome (without Playwright's Emulation.setFocusEmulationEnabled)
+  //    so hidden tabs get real document.hidden=true, real visibilitychange, 0fps rAF, and real
+  //    background timer throttling, while sharing one window & one localStorage:
+  //    1. A hosts (HostA) and B joins (ClientB) in one browser window.
+  //    2. A presses Start, then immediately switch to B (Page.bringToFront).
+  //    3. B takes over and plays forward while A is genuinely hidden (0 rAF frames).
+  //    4. Switch to A: A must NOT start a fresh 2:00/0-score match; it adopts B's live
+  //       clock & score, shows ClientB on leaderboard, and becomes the single authority.
+  //    5. Hold A in front for 24s while B is genuinely hidden (>22s _snapGrace window),
+  //       then switch to B: B must stay in match (no title/Offline drop), adopt A's state,
+  //       take over, and finish the match.
+  //    6. Switch to A: both tabs show identical rendered standings in exact order, same
+  //       endedEpoch, coins credited on both tabs, and per-tab nicknames survive reload.
+  // =========================================================================
+  {
+    const chromeBin = existsSync('/usr/bin/google-chrome-stable')
+      ? '/usr/bin/google-chrome-stable'
+      : '/usr/local/bin/google-chrome';
+    const cdpPort = 9300 + Math.floor(Math.random() * 400);
+    const userDataDir = `/tmp/crumbltown-one-window-${Date.now()}`;
+    const base = nextRoom();
+    const chromeProc = spawn(
+      chromeBin,
+      [
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        '--ignore-gpu-blocklist',
+        '--window-size=1280,720',
+        URL,
+        URL,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const connectCdpTab = (wsUrl, label) =>
+      new Promise((resolveTab, rejectTab) => {
+        const ws = new WebSocket(wsUrl);
+        let nextId = 0;
+        const pending = new Map();
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.id && pending.has(msg.id)) {
+            const { res, rej } = pending.get(msg.id);
+            pending.delete(msg.id);
+            if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
+            else res(msg.result);
+            return;
+          }
+          if (msg.method === 'Runtime.exceptionThrown') {
+            const d = msg.params?.exceptionDetails;
+            pageErrors.push(`${label}: ${d?.exception?.description || d?.text || 'exception'}`);
+          } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+            const txt = (msg.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+            pageErrors.push(`${label} console.error: ${txt}`);
+          }
+        };
+        ws.onerror = rejectTab;
+        const send = (method, params = {}) =>
+          new Promise((res, rej) => {
+            const id = ++nextId;
+            pending.set(id, { res, rej });
+            ws.send(JSON.stringify({ id, method, params }));
+          });
+        const evaluate = async (fn, arg) => {
+          const expr =
+            typeof fn === 'string'
+              ? fn
+              : `(${fn.toString()})(${arg === undefined ? '' : JSON.stringify(arg)})`;
+          const r = await send('Runtime.evaluate', {
+            expression: expr,
+            returnByValue: true,
+            awaitPromise: true,
+          });
+          if (r.exceptionDetails) {
+            throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+          }
+          return r.result ? r.result.value : undefined;
+        };
+        const waitFor = async (fn, arg, timeoutMs = 15000) => {
+          const t0 = Date.now();
+          while (Date.now() - t0 < timeoutMs) {
+            if (await evaluate(fn, arg)) return Date.now() - t0;
+            await sleep(120);
+          }
+          throw new Error(`${label}: waitFor timed out after ${timeoutMs}ms`);
+        };
+        ws.onopen = async () => {
+          await send('Runtime.enable');
+          resolveTab({
+            send,
+            evaluate,
+            waitFor,
+            bringToFront: () => send('Page.bringToFront'),
+            reload: () => send('Page.reload'),
+            close: () => ws.close(),
+          });
+        };
+      });
+
+    try {
+      let targets = [];
+      for (let i = 0; i < 40; i++) {
+        try {
+          const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
+          targets = list.filter((t) => t.type === 'page' && t.url.startsWith(`http://127.0.0.1:${PORT}`));
+          if (targets.length >= 2) break;
+        } catch {}
+        await sleep(200);
+      }
+      if (targets.length < 2) throw new Error(`Expected 2 Chrome tabs, found ${targets.length}`);
+
+      const cdpA = await connectCdpTab(targets[0].webSocketDebuggerUrl, 'oneWinA');
+      const cdpB = await connectCdpTab(targets[1].webSocketDebuggerUrl, 'oneWinB');
+      const tabA = { label: 'oneWinA', nick: 'HostA', page: cdpA };
+      const tabB = { label: 'oneWinB', nick: 'ClientB', page: cdpB };
+
+      const setupTab = async (tab) => {
+        await tab.page.bringToFront();
+        await tab.page.waitFor(() => !!window.__crumbltown, undefined, 15000);
+        await tab.page.evaluate(
+          ({ roomBase, nick }) => {
+            window.__CRUMBLTOWN_ROOM_START__ = roomBase;
+            const inp = document.getElementById('nickname');
+            inp.value = nick;
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          },
+          { roomBase: base, nick: tab.nick },
+        );
+      };
+      await setupTab(tabA);
+      await setupTab(tabB);
+
+      const clickOnlinePlay = (tab) =>
+        tab.page.evaluate(() => {
+          document.getElementById('mode-online').click();
+          document.getElementById('btn-play').click();
+        });
+
+      // 1. A hosts, B joins in one window.
+      await tabA.page.bringToFront();
+      await clickOnlinePlay(tabA);
+      await tabA.page.waitFor(() => !document.getElementById('lobby-screen').classList.contains('hidden'));
+      await sleep(700);
+      await tabB.page.bringToFront();
+      await clickOnlinePlay(tabB);
+      await tabB.page.waitFor(() => !document.getElementById('lobby-screen').classList.contains('hidden'));
+      await tabB.page.waitFor(() => window.__crumbltown.online.members.length >= 2);
+      await tabA.page.bringToFront();
+      await tabA.page.waitFor(() => window.__crumbltown.online.members.length >= 2);
+
+      const lobA = await snap(tabA.page);
+      const lobB = await snap(tabB.page);
+      tabA.sid = lobA.sid;
+      tabB.sid = lobB.sid;
+      check(
+        'One-window Chrome: distinct per-tab sids in one browser window',
+        !!tabA.sid && !!tabB.sid && tabA.sid !== tabB.sid && lobA.roomIndex === lobB.roomIndex,
+        `sidA=${tabA.sid}, sidB=${tabB.sid}, room=${lobA.roomIndex}`,
+      );
+
+      // Install rAF counters on both tabs to verify real Chrome stops rAF on the hidden tab.
+      for (const tab of [tabA, tabB]) {
+        await tab.page.evaluate(() => {
+          window.__rafCount = 0;
+          const tick = () => {
+            window.__rafCount++;
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+      }
+
+      // 2. Starter presses Start, then IMMEDIATELY switch to follower via real Chrome bringToFront().
+      const starter = lobA.isHost ? tabA : tabB;
+      const follower = starter === tabA ? tabB : tabA;
+      await starter.page.bringToFront();
+      await starter.page.evaluate(() => document.getElementById('btn-lobby-start').click());
+      await starter.page.waitFor(() =>
+        ['loading', 'countdown', 'playing'].includes(window.__crumbltown.state),
+      );
+      await follower.page.bringToFront();
+      await sleep(300);
+      const hiddenCheckA = await snap(starter.page);
+      const rafStartA = await starter.page.evaluate(() => window.__rafCount);
+
+      // B must take over and reach playing while A is genuinely hidden & throttled.
+      const bTookOver = await until(
+        'one-window B takes over',
+        follower,
+        (s) => s.isAuthHost && s.state === 'playing',
+        25000,
+      );
+      await sleep(2200);
+      await follower.page.evaluate((sid) => {
+        const w = window.__crumbltown.world;
+        w.timeLeft = Math.min(w.timeLeft, 85); // 1:25 on the clock (exact user repro)
+        for (const h of w.holes) {
+          if (h.sid === sid) {
+            h.score = Math.max(h.score, 4200);
+            h.radius = Math.max(h.radius, 52);
+            h.targetRadius = Math.max(h.targetRadius, 52);
+          }
+        }
+      }, follower.sid);
+      await sleep(700);
+      const bLive = await snap(follower.page);
+      const rafEndA = await starter.page.evaluate(() => window.__rafCount);
+      console.log('ONE-WINDOW REAL CHROME TELEMETRY:', {
+        hiddenA: hiddenCheckA.hidden,
+        occludedARafFrames: rafEndA - rafStartA,
+        bTakeoverMs: bTookOver.ms,
+        bTimeLeft: bLive.timeLeft,
+        bEpoch: bLive.epoch,
+      });
+      check(
+        'One-window Chrome: background tab gets real document.hidden=true and rAF throttling',
+        hiddenCheckA.hidden === true && rafEndA - rafStartA <= 2,
+        `hidden=${hiddenCheckA.hidden}, backgroundRafFrames=${rafEndA - rafStartA}`,
+      );
+      check(
+        'One-window Chrome: switching to B immediately after Start lets B take over and play to 1:25',
+        bTookOver.ok && bLive.isAuthHost && bLive.timeLeft <= 86 && bLive.state === 'playing',
+        `takeover=${bTookOver.ok} (${bTookOver.ms}ms), timeLeft=${bLive.timeLeft}, epoch=${bLive.epoch}`,
+      );
+
+      // 3. Switch back to A via real Chrome bringToFront().
+      //    A must NOT start a fresh 2:00 / 0-score solo match; it must adopt B's ~1:25 state & ClientB!
+      await starter.page.bringToFront();
+      const aTookOver = await until(
+        'one-window A adopts B and takes over',
+        starter,
+        (s) => s.state === 'playing' && s.isAuthHost && s.timeLeft <= 88,
+        15000,
+      );
+      await sleep(1200);
+      const aLive = await snap(starter.page);
+      const bAfterSwitchToA = await snap(follower.page);
+      const aSeesFollower = humanBy(aLive, follower.sid);
+      check(
+        'One-window Chrome: returning to A adopts B\'s live clock & score (no fresh 2:00 solo match)',
+        aTookOver.ok &&
+          aLive.state === 'playing' &&
+          aLive.timeLeft <= 87 &&
+          aLive.humans.length === 2 &&
+          !!aSeesFollower &&
+          aSeesFollower.score >= 4000,
+        `A state=${aLive.state}, timeLeft=${aLive.timeLeft}, humans=${aLive.humans.length}, seesFollower=${JSON.stringify(aSeesFollower)}`,
+      );
+      check(
+        'One-window Chrome: A\'s leaderboard includes ClientB and only A is authoritative host',
+        aLive.board.some((t) => t.includes(follower.nick)) &&
+          aLive.isAuthHost &&
+          !bAfterSwitchToA.isAuthHost &&
+          !bAfterSwitchToA.isHost &&
+          bAfterSwitchToA.hidden === true,
+        `board=${JSON.stringify(aLive.board)}, A.auth=${aLive.isAuthHost}, B.host=${bAfterSwitchToA.isHost}, B.hidden=${bAfterSwitchToA.hidden}`,
+      );
+
+      // 4. Hold A in front for ~24 seconds while B stays genuinely hidden in real Chrome
+      //    (reproduces user step 4: ~25s later switch to B, past the old 22s _snapGrace window!).
+      await starter.page.evaluate((sid) => {
+        const w = window.__crumbltown.world;
+        for (const h of w.holes) {
+          if (h.sid === sid) {
+            h.score = Math.max(h.score, 6500);
+            h.radius = Math.max(h.radius, 58);
+            h.targetRadius = Math.max(h.targetRadius, 58);
+          }
+        }
+      }, starter.sid);
+      await sleep(24000);
+      const aBeforeReturnToB = await snap(starter.page);
+
+      // Switch back to B: B must stay in match (NO title drop, NO Offline reset) and adopt A's state.
+      await follower.page.bringToFront();
+      const bBack = await until(
+        'one-window B takes over after 24s background hold',
+        follower,
+        (s) => s.state === 'playing' && s.isAuthHost && Math.abs(s.timeLeft - aBeforeReturnToB.timeLeft) < 5,
+        15000,
+      );
+      await sleep(1000);
+      const bLive2 = await snap(follower.page);
+      const aAfterSwitchToB = await snap(starter.page);
+      const bSeesStarter = humanBy(bLive2, starter.sid);
+      check(
+        'One-window Chrome: returning to B after 24s background stays in match (no title/Offline drop) and adopts A\'s state',
+        bBack.ok &&
+          bLive2.state === 'playing' &&
+          bLive2.netMode === 'online' &&
+          Math.abs(bLive2.timeLeft - aBeforeReturnToB.timeLeft) < 6 &&
+          !!bSeesStarter &&
+          bSeesStarter.score >= 6000 &&
+          !aAfterSwitchToB.isAuthHost &&
+          !aAfterSwitchToB.isHost,
+        `B state=${bLive2.state}, mode=${bLive2.netMode}, timeLeft=${bLive2.timeLeft} (A was ${aBeforeReturnToB.timeLeft}), seesStarter=${JSON.stringify(bSeesStarter)}, A.host=${aAfterSwitchToB.isHost}`,
+      );
+
+      // 5. Finish the match on B (natural timer expiry), then switch back to A.
+      const coinsBeforeB = bLive2.coins;
+      const coinsBeforeA = aBeforeReturnToB.coins;
+      await follower.page.evaluate(() => {
+        window.__crumbltown.world.timeLeft = 0.25;
+      });
+      await follower.page.waitFor(() => window.__crumbltown.state === 'results', undefined, 12000);
+      await starter.page.bringToFront();
+      await starter.page.waitFor(() => window.__crumbltown.state === 'results', undefined, 12000);
+      await sleep(500);
+
+      const oneWinResultsOf = (tab) =>
+        tab.page.evaluate(() => ({
+          state: window.__crumbltown.state,
+          netMode: window.__crumbltown.netMode,
+          board: [...document.querySelectorAll('#results-board li')].map((li) => li.textContent.trim()),
+          epoch: window.__crumbltown.online.endedEpoch || window.__crumbltown.online.hostEpoch,
+          coins: window.__crumbltown.profile.coins,
+          nick: document.getElementById('nickname')?.value || '',
+        }));
+      const resA = await oneWinResultsOf(starter);
+      const resB = await oneWinResultsOf(follower);
+      console.log('ONE-WINDOW REAL CHROME RESULTS:', { resA, resB, coinsBeforeA, coinsBeforeB });
+      check(
+        'One-window Chrome: both tabs finish with identical rendered standings in exact order',
+        resA.state === 'results' &&
+          resB.state === 'results' &&
+          resA.board.length >= 2 &&
+          resA.board.join(' | ') === resB.board.join(' | ') &&
+          resA.epoch === resB.epoch &&
+          resA.epoch >= 3,
+        `A=${resA.board.join(' | ')} (ep=${resA.epoch}) vs B=${resB.board.join(' | ')} (ep=${resB.epoch})`,
+      );
+      check(
+        'One-window Chrome: both tabs earned coins (neither dropped silently to title)',
+        resA.coins > coinsBeforeA && resB.coins > coinsBeforeB,
+        `A coins ${coinsBeforeA}->${resA.coins}, B coins ${coinsBeforeB}->${resB.coins}`,
+      );
+
+      // 6. Verify per-tab nickname isolation across reload (tab A must NOT read "ClientB").
+      await starter.page.bringToFront();
+      await starter.page.reload();
+      await starter.page.waitFor(() => !!window.__crumbltown, undefined, 15000);
+      await follower.page.bringToFront();
+      await follower.page.reload();
+      await follower.page.waitFor(() => !!window.__crumbltown, undefined, 15000);
+      const nickAfterA = await starter.page.evaluate(() => document.getElementById('nickname').value);
+      const nickAfterB = await follower.page.evaluate(() => document.getElementById('nickname').value);
+      check(
+        'One-window Chrome: per-tab nicknames do not leak across tabs via localStorage',
+        nickAfterA === starter.nick && nickAfterB === follower.nick,
+        `after reload: A="${nickAfterA}" (want "${starter.nick}"), B="${nickAfterB}" (want "${follower.nick}")`,
+      );
+
+      cdpA.close();
+      cdpB.close();
+    } finally {
+      chromeProc.kill();
+      try { rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
   // ---- Final: no unexpected errors across the whole run ----
-  const finalHost = await snap(pauseClient.page);
-  const finalClient = await snap(pauseHost.page);
-  console.log('FINAL STATE:', { finalHost: { isHost: finalHost.isHost, epoch: finalHost.epoch, fps: finalHost.fps }, finalClient: { isHost: finalClient.isHost, epoch: finalClient.epoch, fps: finalClient.fps } });
   check(
     'Zero console or page errors across all handoff tests',
     pageErrors.length === 0,
     pageErrors.join(' | ').slice(0, 1200),
   );
-
-  await A.ctx.close();
-  await B.ctx.close();
 } finally {
   await browser.close();
   server.close();
