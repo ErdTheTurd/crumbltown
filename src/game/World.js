@@ -1763,6 +1763,48 @@ export class World {
     return null;
   }
 
+  /**
+   * Recreate a missing human seat from a snapshot row + optional roster entry.
+   * Used when a returning player must keep score/size instead of spawning at radius 24.
+   */
+  _restoreHumanHole(row, roster = null) {
+    const [id, sid, x, y, vx, vy, r, tr, score, alive, _resp, team] = row;
+    if (!sid) return null;
+    const hm = Array.isArray(roster) ? roster.find((m) => m.sid === sid) : null;
+    const hole = new Hole().spawn({
+      id: id || undefined,
+      name: (hm && hm.name) || 'Wanderer',
+      isPlayer: false,
+      isHuman: true,
+      sid,
+      team: team != null ? team : (hm && hm.team != null ? hm.team : -1),
+      x,
+      y,
+      radius: r || 24,
+    });
+    hole.targetRadius = tr || hole.radius;
+    hole.vx = vx || 0;
+    hole.vy = vy || 0;
+    hole.score = score || 0;
+    hole.alive = alive === 1;
+    hole._netX = x;
+    hole._netY = y;
+    hole._netVx = vx || 0;
+    hole._netVy = vy || 0;
+    hole._netR = r || hole.radius;
+    hole._netTR = tr || hole.radius;
+    hole._netInit = true;
+    if (hm) {
+      hole.cosmetics = {
+        skin: hm.skin || 'classic',
+        rim: hm.rim || 'classic',
+        trail: hm.trail || 'none',
+      };
+    }
+    this.holes.push(hole);
+    return hole;
+  }
+
   teamScores() {
     let red = 0;
     let blue = 0;
@@ -1887,7 +1929,12 @@ export class World {
     this._ensureNearBuffs();
   }
 
-  applyHostSnapshot(snap) {
+  /**
+   * Apply an authoritative host/handoff snapshot.
+   * When a human sid is present but no local hole exists yet, restore that seat from the row
+   * instead of leaving the returning player as a fresh spawn.
+   */
+  applyHostSnapshot(snap, roster = null) {
     if (!snap || !this.isClient) return;
     if (typeof snap.t === 'number') this.time = snap.t;
     if (typeof snap.left === 'number') this.timeLeft = snap.left;
@@ -1903,6 +1950,9 @@ export class World {
             if (this.holes[j].id === id) { h = this.holes[j]; break; }
           }
         }
+        if (!h && sid) {
+          h = this._restoreHumanHole(row, roster);
+        }
         if (!h) continue;
         h._netX = x;
         h._netY = y;
@@ -1910,6 +1960,7 @@ export class World {
         h._netVy = vy;
         h._netR = r;
         h._netTR = tr;
+        // First snap (or post-rejoin) hard-applies transform so a returning host keeps size/place.
         if (!h._netInit) {
           h.x = x;
           h.y = y;
@@ -2359,7 +2410,8 @@ export class World {
     const sCap = refS * 1.75;
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
-      if (h.isPlayer || !h.alive) continue;
+      // Never soft-cap remote humans — host migration would crush a returning player's lead.
+      if (h.isPlayer || h.isHuman || !h.alive) continue;
       if (h.targetRadius > rCap) h.targetRadius = rCap;
       if (h.radius > rCap) h.radius = rCap;
       if (h.score > sCap) h.score = Math.round(sCap);
@@ -2377,7 +2429,7 @@ export class World {
     const maxGain = maxRate * dt + 24;
     for (let i = 0; i < this.holes.length; i++) {
       const h = this.holes[i];
-      if (h.isPlayer || !h.alive) continue;
+      if (h.isPlayer || h.isHuman || !h.alive) continue;
       const gained = h.score - (h._scoreAtPace || 0);
       if (h.score > p.score * 1.35 && gained > maxGain) {
         h.score = Math.round(h._scoreAtPace + maxGain);
@@ -2392,7 +2444,7 @@ export class World {
    * instead of staying soft forever — keeps leader pressure without clawing player score.
    */
   _botGainScale(h) {
-    if (!h || h.isPlayer) return 1;
+    if (!h || h.isPlayer || h.isHuman) return 1;
     const p = this.player;
     if (!p) return 1;
     const ref = Math.max(p.score, 1);

@@ -9,6 +9,10 @@
  *  E) Host hidden: visibilityState is hidden and visibilitychange fires. Authority goes to the
  *     visible human, and the old host rejoins as a client when it is visible again.
  *  F) Both humans hidden: the match pauses (sim frozen). The visible human returns and play resumes.
+ *  G) Host hidden during loading/countdown (right after Start, before first snap): visible client
+ *     takes over from the start broadcast and reaches playing — no "Couldn't sync" title drop.
+ *  H) Returning host keeps score/size: after handoff the old host rejoins with the same hole state,
+ *     not a fresh near-zero spawn.
  *
  * Hidden state is emulated by overriding document.hidden / visibilityState and dispatching a real
  * visibilitychange event. Headed Chromium in this sandbox reports every tab as visible, so true
@@ -109,10 +113,18 @@ async function snap(page) {
       members: (o.members || []).length,
       roomIndex: o.roomIndex,
       timeLeft: +((w && w.timeLeft) || 0).toFixed(2),
-      humans: ((w && w.holes) || []).filter((h) => h.isHuman).map((h) => ({ sid: h.sid, name: h.name, x: h.x, y: h.y })),
+      humans: ((w && w.holes) || []).filter((h) => h.isHuman).map((h) => ({
+        sid: h.sid,
+        name: h.name,
+        x: h.x,
+        y: h.y,
+        score: h.score | 0,
+        r: +h.radius.toFixed(1),
+      })),
       board: [...document.querySelectorAll('#leaderboard li')].map((li) => li.textContent.trim()),
       fps: g.renderer ? g.renderer.fps : 0,
       toast: document.getElementById('pickup-toast')?.textContent || '',
+      notice: g._onlineFallbackNote || document.getElementById('online-notice')?.textContent || '',
       hidden: document.hidden,
     };
   });
@@ -177,6 +189,80 @@ try {
     );
     await A.ctx.close();
     await B.ctx.close();
+  }
+
+  // =========================================================================
+  // G) HOST HIDDEN DURING LOADING / COUNTDOWN (before first snapshot)
+  // =========================================================================
+  {
+    const base = nextRoom();
+    const H = await openPlayer('earlyH', 'HostA', base);
+    const C = await openPlayer('earlyC', 'ClientB', base);
+    await quickPlayClick(H);
+    await waitLobby(H);
+    await sleep(600);
+    await quickPlayClick(C);
+    await waitLobby(C);
+    await H.page.waitForFunction(() => window.__crumbltown.online.members.length >= 2, null, { timeout: 10000 });
+    await C.page.waitForFunction(() => window.__crumbltown.online.members.length >= 2, null, { timeout: 10000 });
+    const earlyLobH = await snap(H.page);
+    const earlyLobC = await snap(C.page);
+    H.sid = earlyLobH.sid;
+    C.sid = earlyLobC.sid;
+    const hostNow = earlyLobH.isHost ? H : C;
+    const clientNow = hostNow === H ? C : H;
+    await hostNow.page.click('#btn-lobby-start');
+    await hostNow.page.waitForFunction(
+      () => ['loading', 'countdown', 'playing'].includes(window.__crumbltown.state),
+      null,
+      { timeout: 10000 },
+    );
+    // Common case: press Start, then tab away during loading/countdown before any snap.
+    await setVisible(hostNow, false);
+    const tookOver = await until(
+      'early claim',
+      clientNow,
+      (s) => s.isHost && (s.state === 'loading' || s.state === 'countdown' || s.state === 'playing'),
+      6000,
+    );
+    const reachedPlay = await until('early playing', clientNow, (s) => s.state === 'playing', 25000);
+    await sleep(1500);
+    const mid = await snap(clientNow.page);
+    await sleep(1500);
+    const later = await snap(clientNow.page);
+    const oldHostState = await snap(hostNow.page);
+    check(
+      'Host hidden during loading/countdown: visible client takes over within ~2–4s',
+      tookOver.ok && tookOver.ms < 5000,
+      `takeover after ${tookOver.ms}ms, state=${tookOver.s?.state}, epoch=${tookOver.s?.epoch}`,
+    );
+    check(
+      'Early takeover reaches playing and the timer advances (no freeze at 2:00)',
+      reachedPlay.ok &&
+        later.state === 'playing' &&
+        mid.timeLeft - later.timeLeft >= 1.0 &&
+        !/Couldn.?t sync|Lost contact/i.test(later.notice + later.toast),
+      `play=${reachedPlay.ok}, timeLeft ${mid.timeLeft} -> ${later.timeLeft}, notice="${later.notice}"`,
+    );
+    check(
+      'Early takeover: hidden host does not drop the client to the title screen',
+      later.state === 'playing' && oldHostState.state !== 'title',
+      `client=${later.state}, hiddenHost=${oldHostState.state}`,
+    );
+    await setVisible(hostNow, true);
+    const rejoinEarly = await until(
+      'early old host rejoins',
+      hostNow,
+      (s) => !s.isHost && s.state === 'playing' && s.hostSid === clientNow.sid,
+      8000,
+    );
+    check(
+      'Early takeover: old host rejoins as client once visible again',
+      rejoinEarly.ok,
+      `state=${rejoinEarly.s?.state}, isHost=${rejoinEarly.s?.isHost}, hostSid=${rejoinEarly.s?.hostSid}`,
+    );
+    await H.ctx.close();
+    await C.ctx.close();
   }
 
   // =========================================================================
@@ -323,7 +409,21 @@ try {
   hostP = newHostD;
   clientP = oldHostD;
 
-  // ---- E) HIDDEN HANDOFF ----
+  // ---- E) HIDDEN HANDOFF + H) returning host keeps score/size ----
+  // Give the current host a fat lead so a bot-pacing bug would crush it to ~20 on takeover.
+  await hostP.page.evaluate((sid) => {
+    const w = window.__crumbltown.world;
+    for (const h of w.holes) {
+      if (h.sid !== sid) continue;
+      h.score = 3000;
+      h.radius = 58;
+      h.targetRadius = 58;
+    }
+  }, hostP.sid);
+  await sleep(200);
+  const beforeHide = await snap(hostP.page);
+  const fatBefore = humanBy(beforeHide, hostP.sid);
+
   await setVisible(hostP, false);
   const handoffE = await until('hidden host hands off', clientP, (s) => s.isHost, 4000);
   const hiddenAfterHandoff = await snap(hostP.page);
@@ -333,6 +433,12 @@ try {
     `handoff after ${handoffE.ms}ms, old host isHost=${hiddenAfterHandoff.isHost}, epoch=${hiddenAfterHandoff.epoch}`,
   );
   const e1 = await snap(clientP.page);
+  const fatOnNewHost = humanBy(e1, hostP.sid);
+  check(
+    'Handoff carries the hidden host hole at full score/size onto the new host',
+    !!fatOnNewHost && fatOnNewHost.score >= 2500 && fatOnNewHost.r >= 45,
+    `before=${JSON.stringify(fatBefore)}, onNewHost=${JSON.stringify(fatOnNewHost)}`,
+  );
   await sleep(1500);
   const e2 = await snap(clientP.page);
   check(
@@ -343,13 +449,25 @@ try {
 
   await setVisible(hostP, true);
   const rejoinE = await until('returned host becomes client', hostP, (s) => !s.isHost && s.hostSid === clientP.sid, 6000);
-  await sleep(800);
+  await sleep(1000);
   const hostBack = await snap(hostP.page);
   const newHostE = await snap(clientP.page);
+  const fatBackLocal = humanBy(hostBack, hostP.sid);
+  const fatBackRemote = humanBy(newHostE, hostP.sid);
   check(
     'Returning old host rejoins as a client and stays in sync',
     rejoinE.ok && !hostBack.isHost && hostBack.isClient && Math.abs(hostBack.timeLeft - newHostE.timeLeft) < 2.5,
     `returned isHost=${hostBack.isHost}, timers ${hostBack.timeLeft} vs ${newHostE.timeLeft}`,
+  );
+  check(
+    'Returning old host keeps hole score and size (not a fresh near-zero spawn)',
+    !!fatBackLocal &&
+      fatBackLocal.score >= 2500 &&
+      fatBackLocal.r >= 45 &&
+      !!fatBackRemote &&
+      fatBackRemote.score >= 2500 &&
+      Math.abs(fatBackLocal.score - fatBackRemote.score) < 400,
+    `local=${JSON.stringify(fatBackLocal)}, remote=${JSON.stringify(fatBackRemote)}`,
   );
 
   // Roles now: clientP is host, hostP is client (both visible).

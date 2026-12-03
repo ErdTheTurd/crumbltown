@@ -347,14 +347,18 @@ export class OnlineSession {
         }
         if (this.isHost) return;
         this.lastSnap = payload;
-        this.onSnapshot?.(payload);
+        this.onSnapshot?.(payload, this._matchHumans);
       });
 
       ch.on('broadcast', { event: 'handoff' }, ({ payload }) => {
         if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed) return;
         const ep = Number(payload.ep) || 0;
         if (!payload.to || !this._acceptHost(payload.to, ep)) return;
-        if (!this.isHost) this.onSnapshot?.(payload);
+        // Apply full hole state before adopting so a new host inherits scores/sizes.
+        if (!payload.pre && Array.isArray(payload.holes)) {
+          this.lastSnap = payload;
+          if (!this.isHost || payload.to === this.sid) this.onSnapshot?.(payload, this._matchHumans);
+        }
         this._adopt(payload.to, ep, 'handoff');
       });
 
@@ -734,11 +738,26 @@ export class OnlineSession {
     this.onPauseChange?.(paused);
   }
 
+  /** Keep a world ref once the local sim exists so countdown/loading handoffs can carry full state. */
+  attachWorld(world) {
+    if (world) this._world = world;
+  }
+
   _claimHost() {
     const ep = this.hostEpoch + 1;
     this._adopt(this.sid, ep, 'claim');
     this._broadcast('claim', { from: this.sid, ep });
     this._sendHeartbeat();
+  }
+
+  /** Visible candidate with no live host: claim so loading/countdown matches survive a tab-away. */
+  claimIfCandidate() {
+    if (this._closed || this.phase !== 'playing' || this.isHost) return false;
+    if (!this._isVisible()) return false;
+    const cands = this._candidates();
+    if (cands[0] !== this.sid) return false;
+    this._claimHost();
+    return true;
   }
 
   /** Hidden host hands the live sim to the lowest visible human, or pauses if nobody is visible. */
@@ -748,9 +767,22 @@ export class OnlineSession {
       this._setPaused(true);
       return;
     }
-    if (!this._world) return;
     const ep = this.hostEpoch + 1;
-    this._broadcast('handoff', { ...this._buildSnap(this._world), from: this.sid, to: next, ep });
+    if (this._world) {
+      // Full state: mid-match or countdown after the town is built.
+      this._broadcast('handoff', { ...this._buildSnap(this._world), from: this.sid, to: next, ep });
+    } else {
+      // Pre-sim handoff (loading / before first snap): seed + roster already went out on start.
+      this._broadcast('handoff', {
+        from: this.sid,
+        to: next,
+        ep,
+        pre: true,
+        matchId: this.matchId,
+        seed: this.seed,
+        h: this.sid,
+      });
+    }
     this._adopt(next, ep, 'handoff');
   }
 
@@ -765,12 +797,14 @@ export class OnlineSession {
     }
     const gap = this._lastElectionTick ? now - this._lastElectionTick : 0;
     this._lastElectionTick = now;
-    // Our own thread was busy (long build or throttled tab): don't read that as host silence.
-    if (gap > ELECTION_TICK_MS * 4) {
+    // After the live sim is armed, a long local stall (load hitch) must not look like host silence.
+    // Before the first snap, do NOT reset the silence clock — a host who tabbed away during
+    // loading never sends snaps, and the visible client must claim within ~2s.
+    if (this._armed && gap > ELECTION_TICK_MS * 4) {
       this._lastHostAt = now;
       return;
     }
-    if (!this._armed || now - this._lastHostAt < HOST_SILENCE_MS) return;
+    if (now - this._lastHostAt < HOST_SILENCE_MS) return;
     const cands = this._candidates();
     if (!cands.length) {
       this._setPaused(true);
