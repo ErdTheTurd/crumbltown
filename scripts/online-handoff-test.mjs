@@ -610,36 +610,41 @@ try {
     const prevHost = host;
     host = client;
     client = prevHost;
-    await host.page.evaluate((sid) => {
+    const aAuth = await snap(host.page);
+
+    // 3) Plant a score on A and hide A in the same evaluate, so only the handoff can carry it to B.
+    const plantedA = await host.page.evaluate((sid) => {
       const w = window.__crumbltown.world;
+      let planted = 0;
       for (const h of w.holes) {
         if (h.sid === sid) {
           h.score = Math.max(h.score, 15000);
           h.radius = Math.max(h.radius, 60);
           h.targetRadius = Math.max(h.targetRadius, 60);
+          planted = h.score;
         }
       }
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      return planted;
     }, host.sid);
-    await sleep(500);
-    const aAuth = await snap(host.page);
 
-    // 3) Switch back to B: B must step down from any stale epoch and adopt A's state.
-    await setVisible(host, false);
+    // B must step down from any stale epoch and adopt A's live state.
     await setVisible(client, true);
     const toB2 = await until('ping back to B', client, (s) => s.isHost, 6000);
     await sleep(1200);
     const bAfter = await snap(client.page);
     const bSeesA = humanBy(bAfter, host.sid);
-    const aHoleOnA = humanBy(aAuth, host.sid);
     check(
       'Ping-pong step3: B takes over again (higher epoch, not its stale sim)',
       toB2.ok && bAfter.isHost && bAfter.epoch > aAuth.epoch,
       `ms=${toB2.ms} epoch ${aAuth.epoch} -> ${bAfter.epoch}`,
     );
     check(
-      'Ping-pong step3: B adopted A\'s state (no split-brain stale resume)',
-      !!bSeesA && !!aHoleOnA && Math.abs(bSeesA.score - aHoleOnA.score) < 500,
-      `A had ${aHoleOnA?.score}, B sees ${bSeesA?.score}`,
+      'Ping-pong step3: B adopted A\'s planted hole state via handoff (not a stale fork)',
+      !!bSeesA && bSeesA.score >= plantedA - 50,
+      `A planted ${plantedA}, B sees ${bSeesA?.score}`,
     );
     host = client;
     client = host === P ? Q : P;
