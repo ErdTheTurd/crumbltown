@@ -502,14 +502,21 @@ try {
   await pauseHost.page.screenshot({ path: join(out, 'handoff-paused.png') });
 
   await setVisible(pauseClient, true);
-  // Resume grace (~700ms) must keep the waking tab non-authoritative with clock frozen.
-  const graceStart = await snap(pauseClient.page);
-  await sleep(250);
-  const graceMid = await snap(pauseClient.page);
+  // Sample across the whole RESUME_GRACE_MS (900ms) window: the waking tab must never author
+  // (isAuthoritativeHost false) and its authoritative clock must not move before the deadline.
+  const graceSamples = [];
+  for (let i = 0; i < 5; i++) {
+    graceSamples.push(await snap(pauseClient.page));
+    if (i < 4) await sleep(120);
+  }
+  const graceStart = graceSamples[0];
+  const graceEnd = graceSamples[graceSamples.length - 1];
+  const graceAuthorAny = graceSamples.some((s) => s.isAuthHost);
+  const graceClockMoved = Math.max(...graceSamples.map((s) => Math.abs(s.timeLeft - graceStart.timeLeft)));
   check(
-    'Waking tab stays non-authoritative and clock-frozen during resume grace',
-    !graceStart.isAuthHost && !graceMid.isAuthHost && Math.abs(graceMid.timeLeft - graceStart.timeLeft) < 0.05,
-    `auth=${graceStart.isAuthHost}->${graceMid.isAuthHost}, timeLeft=${graceStart.timeLeft}->${graceMid.timeLeft}`,
+    'Waking tab stays non-authoritative and clock-frozen across the full resume grace window',
+    !graceAuthorAny && graceClockMoved < 0.05,
+    `auth samples=${graceSamples.map((s) => s.isAuthHost).join(',')}, timeLeft=${graceStart.timeLeft}->${graceEnd.timeLeft}, maxDrift=${graceClockMoved.toFixed(3)}`,
   );
   const resumed = await until('visible human resumes the match', pauseClient, (s) => s.isAuthHost && !s.paused, 8000);
   await sleep(200);
