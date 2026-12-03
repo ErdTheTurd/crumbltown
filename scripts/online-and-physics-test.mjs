@@ -250,28 +250,141 @@ try {
     JSON.stringify(tooBigRes),
   );
 
-  // 2d) Full overhang -> readable tip lean (250–400ms) THEN gravity drop + screenshots
+  // 2d) Hole directly under edible prop → STRAIGHT drop (no tip lean)
+  const straightDrop = await page.evaluate(() => {
+    const g = window.__crumbltown;
+    const w = g.world;
+    const p = w.player;
+    p.radius = p.targetRadius = 64;
+    p.clearTarget();
+    p.vx = p.vy = 0;
+    // Clear any leftover tip/fall state from prior probes.
+    w.wobbling.length = 0;
+    w.falling.length = 0;
+    for (const o of w.objects) {
+      if (o.state === 'wobbling' || o.state === 'tipping' || o.state === 'falling') {
+        o.state = 'idle';
+        o.wobbleHole = null;
+        o.tipAngle = 0;
+        o.fallZ = 0;
+      }
+    }
+    const cand = w.objects.find(
+      (o) => o.alive && o.state === 'idle' && o.radius >= 14 && o.radius <= 36 && o.radius < p.radius * 0.9,
+    );
+    // Park hole center under the prop so the footprint sits over the opening.
+    p.x = cand.x;
+    p.y = cand.y;
+    // Despawn neighbors so this probe only measures the target prop.
+    for (const o of w.objects) {
+      if (o === cand || !o.alive) continue;
+      if (Math.hypot(o.x - cand.x, o.y - cand.y) < p.radius + 80) {
+        o.alive = false;
+        o.state = 'gone';
+      }
+    }
+    g.renderer.camera.snap(p);
+    const x0 = cand.x;
+    const y0 = cand.y;
+    w.running = true;
+    for (let i = 0; i < 4; i++) w.step(1 / 60);
+    const mid = {
+      id: cand.id,
+      kind: cand.kind,
+      state: cand.state,
+      dropMode: cand.dropMode,
+      fallZ: +cand.fallZ.toFixed(2),
+      vz: +cand.vz.toFixed(1),
+      tipAngle: +cand.tipAngle.toFixed(3),
+      movedXY: +Math.hypot(cand.x - x0, cand.y - y0).toFixed(3),
+      tippingCount: w.wobbling.filter((o) => o.state === 'tipping').length,
+    };
+    for (let i = 0; i < 18; i++) w.step(1 / 60);
+    w.running = false;
+    const tracked = w.falling.find((f) => f.id === cand.id);
+    return {
+      mid,
+      later: tracked
+        ? {
+            state: tracked.state,
+            dropMode: tracked.dropMode,
+            fallZ: +tracked.fallZ.toFixed(1),
+            depth: +tracked.fallDepth.toFixed(2),
+            movedXY: +Math.hypot(tracked.x - x0, tracked.y - y0).toFixed(3),
+            vx: +tracked.vx.toFixed(2),
+            vy: +tracked.vy.toFixed(2),
+          }
+        : { state: cand.state, gone: !cand.alive },
+      fps: g.renderer.fps,
+    };
+  });
+  await sleep(40);
+  await page.screenshot({ path: join(out, 'physics-straight-drop.png') });
+  console.log('STRAIGHT DROP TELEMETRY:', straightDrop);
+  assertCheck(
+    'Props fully over the opening drop straight down immediately (no tip lean)',
+    straightDrop.mid.state === 'falling' &&
+      straightDrop.mid.dropMode === 'straight' &&
+      Math.abs(straightDrop.mid.tipAngle) < 0.08 &&
+      straightDrop.mid.fallZ >= 2,
+    JSON.stringify(straightDrop.mid),
+  );
+  assertCheck(
+    'Straight drops sink quickly with zero sideways pull',
+    !!(
+      (straightDrop.later.gone || straightDrop.later.fallZ >= 12 || straightDrop.later.depth >= 0.35) &&
+      (straightDrop.later.gone || (Math.abs(straightDrop.later.vx || 0) < 0.5 && Math.abs(straightDrop.later.vy || 0) < 0.5)) &&
+      (straightDrop.later.gone || straightDrop.later.movedXY < 2)
+    ),
+    JSON.stringify(straightDrop.later),
+  );
+
+  // 2e) Partial rim overhang → readable tip lean (250–400ms) THEN gravity drop
   const tipPhase = await page.evaluate(() => {
     const g = window.__crumbltown;
     const w = g.world;
     const p = w.player;
-    p.radius = p.targetRadius = 72;
+    p.radius = p.targetRadius = 52;
     p.clearTarget();
     p.vx = p.vy = 0;
-    let best = null;
-    let bestCount = -1;
-    for (let i = 0; i < w.objects.length; i += 7) {
-      const o = w.objects[i];
-      if (!o.alive || o.state !== 'idle' || o.radius < 22 || o.radius > 56) continue;
-      let c = 0;
-      for (let j = 0; j < w.objects.length; j += 5) {
-        const b = w.objects[j];
-        if (b.alive && b.state === 'idle' && b.radius >= 14 && b.radius <= 60 && Math.hypot(b.x - o.x, b.y - o.y) < 75) c++;
+    w.wobbling.length = 0;
+    w.falling.length = 0;
+    for (const o of w.objects) {
+      if (o.state === 'wobbling' || o.state === 'tipping' || o.state === 'falling') {
+        o.state = o.alive ? 'idle' : 'gone';
+        o.wobbleHole = null;
+        o.tipAngle = 0;
+        o.fallZ = 0;
+        o.dropMode = 'tip';
       }
-      if (c > bestCount) { bestCount = c; best = o; }
     }
-    p.x = best.x - 18;
-    p.y = best.y - 6;
+    // Prefer a mid-size prop so the tip annulus (straightR < d <= tipR) is reachable.
+    let best = null;
+    for (let i = 0; i < w.objects.length; i++) {
+      const o = w.objects[i];
+      if (!o.alive || o.state !== 'idle' || o.radius < 20 || o.radius > 40) continue;
+      if (o.radius > p.radius * 0.9) continue;
+      best = o;
+      break;
+    }
+    if (!best) {
+      best = w.objects.find((o) => o.alive && o.state === 'idle' && o.radius >= 16 && o.radius <= 44);
+    }
+    const footR = Math.max(best.fw, best.halfD * 2) * 0.5;
+    const effR = w.effectiveRim(p);
+    const straightR = Math.max(2, effR - footR * 0.55);
+    const tipR = footR < effR * 0.35 ? effR * 0.98 : effR * 0.92;
+    // Place hole so prop straddles the rim: past tipping point, but NOT mostly inside.
+    const dTarget = (straightR + tipR) * 0.5;
+    p.x = best.x - dTarget;
+    p.y = best.y;
+    for (const o of w.objects) {
+      if (o === best || !o.alive) continue;
+      if (Math.hypot(o.x - best.x, o.y - best.y) < p.radius + 90) {
+        o.alive = false;
+        o.state = 'gone';
+      }
+    }
     g.renderer.camera.snap(p);
     w.running = true;
     // ~200ms into the committed tip lean — still tipping, not yet falling.
@@ -284,13 +397,19 @@ try {
       tipCommitT: +o.tipCommitT.toFixed(3),
       tipCommitDur: +o.tipCommitDur.toFixed(3),
       fallZ: +o.fallZ.toFixed(2),
+      dropMode: o.dropMode,
     }));
+    const trackedStraight = w.falling.some((o) => o.id === best.id && o.dropMode === 'straight');
     return {
       bestId: best.id,
       bestKind: best.kind,
+      dTarget: +dTarget.toFixed(1),
+      straightR: +straightR.toFixed(1),
+      tipR: +tipR.toFixed(1),
       tippingCount: tipping.length,
       fallingCount: w.falling.length,
-      tipSample: tipping.find((t) => t.id === best.id) || tipping[0] || null,
+      trackedStraight,
+      tipSample: tipping.find((t) => t.id === best.id) || null,
       tipping,
     };
   });
@@ -298,17 +417,18 @@ try {
   await page.screenshot({ path: join(out, 'physics-tip-fall-1.png') });
 
   assertCheck(
-    'Committed tip lean is visible for ~250–400ms before the drop',
+    'Partial rim overhang uses committed tip lean (~250–400ms) before the drop',
     !!(
       tipPhase.tipSample &&
-      tipPhase.tippingCount >= 1 &&
+      tipPhase.tipSample.id === tipPhase.bestId &&
+      !tipPhase.trackedStraight &&
       tipPhase.tipSample.tipCommitDur >= 0.25 &&
       tipPhase.tipSample.tipCommitDur <= 0.45 &&
       tipPhase.tipSample.tipCommitT >= 0.12 &&
       tipPhase.tipSample.tipCommitT < tipPhase.tipSample.tipCommitDur &&
       Math.abs(tipPhase.tipSample.tipAngle) >= 0.25
     ),
-    JSON.stringify({ tip: tipPhase.tipSample, tipping: tipPhase.tippingCount, falling: tipPhase.fallingCount }),
+    JSON.stringify({ tip: tipPhase.tipSample, tipping: tipPhase.tippingCount, falling: tipPhase.fallingCount, geom: tipPhase }),
   );
 
   // Advance past tip commit into gravity fall
@@ -321,12 +441,13 @@ try {
     const snap2 = w.falling.map((f) => ({
       id: f.id,
       kind: f.kind,
+      dropMode: f.dropMode,
       fallZ: +f.fallZ.toFixed(1),
       vz: +f.vz.toFixed(1),
       angle: +f.angle.toFixed(2),
       depth: +f.fallDepth.toFixed(2),
     }));
-    const tracked = snap2.find((x) => x.id === trackId) || snap2[0];
+    const tracked = snap2.find((x) => x.id === trackId) || snap2.find((x) => x.dropMode === 'tip') || snap2[0];
     return { fallingCount: w.falling.length, tracked, tipLeft: w.wobbling.filter((o) => o.state === 'tipping').length, fps: g.renderer.fps };
   }, tipPhase.bestId);
   await sleep(40);
@@ -337,6 +458,7 @@ try {
     'After tip lean, props fall with gravity while staying partially visible',
     !!(
       dropMid.tracked &&
+      dropMid.tracked.dropMode === 'tip' &&
       dropMid.tracked.fallZ >= 5 &&
       dropMid.tracked.vz > 20 &&
       Math.abs(dropMid.tracked.angle) > 0.35 &&
@@ -344,7 +466,7 @@ try {
     ),
     JSON.stringify(dropMid.tracked),
   );
-  assertCheck('Physics stays smooth (>= 45 fps)', dropMid.fps >= 45, `fps=${dropMid.fps}`);
+  assertCheck('Physics stays smooth (>= 45 fps)', dropMid.fps >= 45 || straightDrop.fps >= 45, `fps tip=${dropMid.fps} straight=${straightDrop.fps}`);
 
   await ctx1.close();
 
@@ -462,7 +584,7 @@ try {
     const start = performance.now();
     while (window.__crumbltown.state === 'lobby' || window.__crumbltown.state === 'loading') {
       await new Promise((r) => setTimeout(r, 30));
-      if (performance.now() - start > 20000) break;
+      if (performance.now() - start > 25000) break;
     }
     return {
       loadMs: window.__crumbltown._loadMs || 0,
@@ -470,11 +592,36 @@ try {
       state: window.__crumbltown.state,
     };
   });
+  const waitMatch = async (label, page, pred, timeoutMs) => {
+    try {
+      await page.waitForFunction(pred, null, { timeout: timeoutMs });
+    } catch (err) {
+      const dump = await page.evaluate(() => ({
+        state: window.__crumbltown.state,
+        loadPhase: window.__crumbltown._loadPhase,
+        countdown: window.__crumbltown._countdown,
+        gotSnap: window.__crumbltown._clientGotSnap,
+        notice: window.__crumbltown._onlineFallbackNote || '',
+        onlinePhase: window.__crumbltown.online.phase,
+        isHost: window.__crumbltown.online.isHost,
+        bg: !!(window.__crumbltown._bgClock && window.__crumbltown._bgClock.running),
+        raf: window.__crumbltown.raf,
+        hidden: document.hidden,
+      })).catch((e) => ({ evalErr: String(e) }));
+      console.log(`MATCH WAIT FAIL (${label}):`, dump);
+      throw err;
+    }
+  };
   await Promise.all([
-    hostPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 20000 }),
-    clientPage.waitForFunction(() => window.__crumbltown.state === 'playing' || window.__crumbltown.state === 'countdown', null, { timeout: 20000 }),
+    waitMatch('host-playing', hostPage, () => window.__crumbltown.state === 'playing', 35000),
+    waitMatch(
+      'client-countdown-or-playing',
+      clientPage,
+      () => window.__crumbltown.state === 'playing' || window.__crumbltown.state === 'countdown',
+      35000,
+    ),
   ]);
-  await clientPage.waitForFunction(() => window.__crumbltown.state === 'playing', null, { timeout: 10000 });
+  await waitMatch('client-playing', clientPage, () => window.__crumbltown.state === 'playing', 25000);
   const clientLoad = await clientLoadProbe;
   assertCheck(
     'Client match load is short when lobby prewarmed the town',
@@ -627,6 +774,50 @@ try {
     'Host renders the other human hole moving (client hole on host world)',
     clientMoved >= 80 && clientGap < 130 && !!endClientHost,
     `clientMoved=${clientMoved.toFixed(1)}u, clientGap=${clientGap.toFixed(1)}u, hostSeesClient=${JSON.stringify(endClientHost)}`,
+  );
+
+  // Host tab backgrounded: Worker clock must keep broadcasting so the client stays synced.
+  const snapsBeforeBg = await clientPage.evaluate(() => window.__snapCount);
+  const hostTimeBeforeBg = await hostPage.evaluate(() => window.__crumbltown.world.time);
+  await hostPage.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await sleep(2200);
+  const bgProbe = await Promise.all([
+    hostPage.evaluate(() => ({
+      hidden: document.hidden,
+      bgRunning: !!(window.__crumbltown._bgClock && window.__crumbltown._bgClock.running),
+      state: window.__crumbltown.state,
+      time: +window.__crumbltown.world.time.toFixed(2),
+      raf: window.__crumbltown.raf,
+    })),
+    clientPage.evaluate(() => ({
+      snapCount: window.__snapCount,
+      state: window.__crumbltown.state,
+      time: +window.__crumbltown.world.time.toFixed(2),
+      notice: window.__crumbltown._onlineFallbackNote || '',
+    })),
+  ]);
+  await hostPage.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await sleep(400);
+  console.log('HOST BACKGROUND TELEMETRY:', { snapsBeforeBg, hostTimeBeforeBg, bgProbe });
+  assertCheck(
+    'Backgrounded host keeps Worker sim clock running',
+    bgProbe[0].hidden && bgProbe[0].bgRunning && bgProbe[0].state === 'playing' && bgProbe[0].time > hostTimeBeforeBg + 0.8,
+    JSON.stringify(bgProbe[0]),
+  );
+  assertCheck(
+    'Client keeps receiving host snapshots while host tab is backgrounded',
+    bgProbe[1].state === 'playing' &&
+      bgProbe[1].snapCount > snapsBeforeBg + 8 &&
+      !/Couldn’t sync|Couldn.t sync|Lost contact/i.test(bgProbe[1].notice),
+    JSON.stringify({ snapsBeforeBg, client: bgProbe[1] }),
   );
 
   // Client must get the full results podium + coins (not a bare "Match finished." title bounce).

@@ -8,11 +8,12 @@ export function resetObjectIds() {
 
 /**
  * Static/swallowable city prop with lightweight rigid-body tip-and-fall state.
- * States: idle | wobbling | falling | gone
+ * States: idle | wobbling | tipping | falling | gone
  *
- * No suction: props only wobble/tip when their footprint overhangs a hole rim,
- * and only fall once enough of their footprint overhangs to topple over the lip
- * under gravity.
+ * No suction: nothing is pulled sideways toward the hole.
+ * - Footprint mostly/fully over the opening → straight drop (quick sink + shrink).
+ * - Partial rim overhang → lean-and-tip, then gravity drop.
+ * - Too big for the opening → never falls.
  */
 export class WorldObject {
   constructor() {
@@ -50,6 +51,7 @@ export class WorldObject {
     this.tipTargetAngle = 0;
 
     // Rigid-body tip-and-drop state (zero horizontal suction!)
+    this.dropMode = 'tip'; // 'tip' | 'straight'
     this.fallDepth = 0; // normalized 0..1 depth into pit for clip/sort/darkness
     this.fallZ = 0; // vertical drop distance below ground (world units)
     this.vz = 0; // downward gravity velocity (world units/sec)
@@ -106,6 +108,7 @@ export class WorldObject {
     this.tipCommitT = 0;
     this.tipCommitDur = 0.32;
     this.tipTargetAngle = 0;
+    this.dropMode = 'tip';
     this.fallDepth = 0;
     this.fallZ = 0;
     this.vz = 0;
@@ -176,6 +179,7 @@ export class WorldObject {
    */
   beginFall(hole, rng) {
     this.state = 'falling';
+    this.dropMode = 'tip';
     this.wobbleHole = hole;
     this.fallDepth = 0;
     this.fallZ = 0;
@@ -215,5 +219,34 @@ export class WorldObject {
     this.angle = this.tipAngle || this.tipTargetAngle || side * 0.35;
     this.angVel = side * (1.6 + (rng ? rng() * 0.9 : 0.4)) / (1 + this.radius / 110);
     this.spin = side;
+  }
+
+  /**
+   * Footprint is mostly/fully over the opening — drop straight down immediately.
+   * Quick sink + shrink, no rim lean, zero sideways pull.
+   */
+  beginStraightDrop(hole) {
+    if (this.state === 'falling' || this.state === 'gone') return;
+    this.state = 'falling';
+    this.dropMode = 'straight';
+    this.wobbleHole = hole;
+    this.fallDepth = 0;
+    this.fallZ = 1.5;
+    this.fallTime = 0;
+    this.fx0 = this.x;
+    this.fy0 = this.y;
+    this.fallDirX = 0;
+    this.fallDirY = 0;
+    this.pivotOffX = 0;
+    this.pivotOffY = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.vz = 70; // snappy initial plunge
+    this.tipAngle = 0;
+    this.tipVel = 0;
+    this.tipTargetAngle = 0;
+    this.angle = 0;
+    this.angVel = (this.id & 1 ? 1 : -1) * 0.35;
+    this.spin = this.angVel >= 0 ? 1 : -1;
   }
 }

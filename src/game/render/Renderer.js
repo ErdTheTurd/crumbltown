@@ -633,16 +633,20 @@ export class Renderer {
   _drawFalling(ctx, o, h, z, ox, oy) {
     const s = this.sprites.get(o);
     const d = o.fallDepth;
+    const straight = o.dropMode === 'straight';
     // Physical rim-pivot tip + gravity drop + slow receding scale into pit darkness.
+    // Straight drops skip the pivot lean and shrink faster for a quick gulp.
     const dropPx = o.fallZ * z;
-    const pivotBlend = Math.max(0, 1 - o.fallZ / Math.max(28, o.height * 0.7));
+    const pivotBlend = straight ? 0 : Math.max(0, 1 - o.fallZ / Math.max(28, o.height * 0.7));
     const px = o.pivotOffX * pivotBlend;
     const py = o.pivotOffY * pivotBlend;
     const bx = (o.x + px) * z + ox;
     const by = (o.y + py) * T * z + oy + dropPx;
 
-    // Keep scale larger longer so the prop stays partially readable while sinking.
-    const sc = 1 / (1 + o.fallZ / Math.max(140, h.radius * 2.4));
+    // Tip drops stay readable longer; straight drops shrink quickly into the pit.
+    const sc = straight
+      ? 1 / (1 + o.fallZ / Math.max(48, h.radius * 0.85))
+      : 1 / (1 + o.fallZ / Math.max(140, h.radius * 2.4));
     const cos = Math.cos(o.angle) * sc;
     const sin = Math.sin(o.angle) * sc;
     ctx.setTransform(cos, sin, -sin, cos, bx, by);

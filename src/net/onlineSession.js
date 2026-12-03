@@ -83,6 +83,11 @@ export class OnlineSession {
     this._lastSentInput = null;
     this._closed = false;
     this._matchHumans = null; // locked roster from start handshake
+    this._lastPresencePump = 0;
+    this._lastLobbyPump = 0;
+    this._startPayload = null;
+    this._startPulses = 0;
+    this._lastStartPump = 0;
 
     // Callbacks wired by Game
     this.onLobbyUpdate = null;
@@ -90,6 +95,39 @@ export class OnlineSession {
     this.onSnapshot = null;
     this.onMatchEnd = null; // graceful end with results → show podium
     this.onDisconnect = null;
+  }
+
+  /**
+   * Called by Game's Worker clock while the host tab is hidden.
+   * Chrome throttles page timers; this keeps lobby/presence/start pulses alive.
+   */
+  pumpWhileHidden() {
+    if (this._closed || !this.channel) return;
+    const now = Date.now();
+    if (this.profile && now - this._lastPresencePump >= 8000) {
+      this._lastPresencePump = now;
+      try {
+        this.channel.track({ ...this.profile, pulse: now });
+      } catch {}
+    }
+    if (this.phase === 'lobby' && this.isHost) {
+      if (this.startsAt && now >= this.startsAt) {
+        this._beginMatchAsHost();
+        return;
+      }
+      if (now - this._lastLobbyPump >= LOBBY_REBROADCAST_MS) {
+        this._lastLobbyPump = now;
+        this._broadcastLobby();
+        this.onLobbyUpdate?.(this._lobbyState());
+      }
+    }
+    if (this._startPayload && this.phase === 'playing' && this._startPulses < 8) {
+      if (now - this._lastStartPump >= 200) {
+        this._lastStartPump = now;
+        this._sendStart(this._startPayload);
+        this._startPulses++;
+      }
+    }
   }
 
   get isHost() {
@@ -491,6 +529,9 @@ export class OnlineSession {
       humans,
     };
 
+    this._startPayload = payload;
+    this._startPulses = 0;
+    this._lastStartPump = Date.now();
     this._sendStart(payload);
     // Retransmit so late/lossy clients still catch the handshake.
     let pulses = 0;
@@ -501,7 +542,8 @@ export class OnlineSession {
         return;
       }
       this._sendStart(payload);
-      if (++pulses >= 6) clearInterval(this._startRetryTimer);
+      this._startPulses = ++pulses;
+      if (pulses >= 8) clearInterval(this._startRetryTimer);
     }, 180);
 
     this._broadcastLobby();

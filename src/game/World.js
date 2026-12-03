@@ -1930,8 +1930,11 @@ export class World {
 
     if (Array.isArray(snap.falls)) {
       for (let i = 0; i < snap.falls.length; i++) {
-        const [objId, holeId] = snap.falls[i];
-        this.triggerRemoteFall(objId, holeId);
+        const row = snap.falls[i];
+        const objId = row[0];
+        const holeId = row[1];
+        const mode = row[2] === 1 ? 1 : 0;
+        this.triggerRemoteFall(objId, holeId, mode);
       }
     }
 
@@ -2493,11 +2496,10 @@ export class World {
   }
 
   /**
-   * Pure physical overhang check — ZERO suction.
+   * Pure physical overhang check — ZERO suction (no sideways pull).
    * - Too big for the opening: sits on solid ground or wobbles gently at the rim.
-   * - Partial overhang: tips toward the hole and catches on the lip until more overhangs.
-   * - Majority overhang (center of mass crosses inside the rim): topples over the edge
-   *   and accelerates downward under gravity.
+   * - Footprint mostly/fully over the opening (hole under it): straight drop + gulp.
+   * - Partial rim overhang: lean-and-tip, then gravity drop.
    */
   _trySwallowObject(hole, obj, rng, effR = this.effectiveRim(hole)) {
     if (obj.state === 'falling' || obj.state === 'tipping' || obj.state === 'gone') return;
@@ -2519,8 +2521,15 @@ export class World {
       return;
     }
 
-    // Overhang threshold: center of mass must cross past the effective rim to commit a tip.
-    // Small props tip sooner; bulkier props catch/wobble on the rim first.
+    // Mostly/fully over the opening (hole moved under it, or deep inside the rim):
+    // drop straight down immediately — no lean required.
+    const straightR = Math.max(2, effR - footR * 0.55);
+    if (d <= straightR) {
+      this._startStraightDrop(obj, hole);
+      return;
+    }
+
+    // Partial overhang past tipping point: readable rim lean, then fall.
     const tipR = footR < effR * 0.35 ? effR * 0.98 : effR * 0.92;
     if (d <= tipR) {
       this._startPropTip(obj, hole, rng);
@@ -2550,15 +2559,42 @@ export class World {
       obj.beginTip(hole, rng || this.rng);
       obj.tipCommitDur = 0.08;
       this.wobbling.push(obj);
+      if (this.online && !this.isClient) {
+        this._netFallDelta.push([obj.id, hole.id, 0]);
+        this._netAllEaten.push(obj.id);
+      }
       return;
     }
     obj.beginTip(hole, rng || this.rng);
     this.wobbling.push(obj);
     if (this.online && !this.isClient) {
-      this._netFallDelta.push([obj.id, hole.id]);
+      this._netFallDelta.push([obj.id, hole.id, 0]);
       this._netAllEaten.push(obj.id);
     }
     this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 28), 2);
+  }
+
+  /** Immediate straight drop when the footprint is over the opening. */
+  _startStraightDrop(obj, hole) {
+    if (!obj || !obj.alive || obj.state === 'falling' || obj.state === 'gone') return;
+    if (obj.state === 'tipping') {
+      // Already committed to a tip — finish that path instead of snapping upright.
+      return;
+    }
+    const wi = this.wobbling.indexOf(obj);
+    if (wi >= 0) {
+      this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+      this.wobbling.pop();
+    }
+    obj.beginStraightDrop(hole);
+    obj._earlyGulp = true;
+    this.falling.push(obj);
+    this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 32), this.reducedMotion ? 2 : 3);
+    if (hole && hole.isPlayer && this.sfx) this.sfx.gulp(obj.radius * 0.85);
+    if (this.online && !this.isClient) {
+      this._netFallDelta.push([obj.id, hole.id, 1]);
+      this._netAllEaten.push(obj.id);
+    }
   }
 
   _releaseTipIntoFall(obj) {
@@ -2578,8 +2614,8 @@ export class World {
     this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 36), this.reducedMotion ? 2 : 4);
   }
 
-  /** Online client hook: mirror a host-confirmed prop tip-and-fall locally. */
-  triggerRemoteFall(objId, holeId) {
+  /** Online client hook: mirror a host-confirmed prop tip or straight drop locally. */
+  triggerRemoteFall(objId, holeId, mode = 0) {
     const obj = this.objectById(objId);
     if (!obj || !obj.alive || obj.state === 'tipping' || obj.state === 'falling' || obj.state === 'gone') return;
     const hole = this.holeById(holeId) || this.player;
@@ -2591,6 +2627,14 @@ export class World {
     if (wi >= 0) {
       this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
       this.wobbling.pop();
+    }
+    if (mode === 1) {
+      obj.beginStraightDrop(hole);
+      obj._earlyGulp = true;
+      this.falling.push(obj);
+      this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 32), this.reducedMotion ? 2 : 3);
+      if (hole.isPlayer && this.sfx) this.sfx.gulp(obj.radius * 0.85);
+      return;
     }
     obj.beginTip(hole, this.rng);
     this.wobbling.push(obj);
@@ -2745,27 +2789,34 @@ export class World {
         continue;
       }
       o.fallTime += dt;
-      // Soft early gravity so the tipped prop stays readable as it sinks; then accelerates.
+      const straight = o.dropMode === 'straight';
+      // Soft early gravity for tip drops; snappy plunge for straight drops.
       const early = o.fallZ < 28;
-      const grav = rm ? (early ? 220 : 400) : (early ? 260 : 480);
+      let grav;
+      if (straight) grav = rm ? 620 : 880;
+      else grav = rm ? (early ? 220 : 400) : (early ? 260 : 480);
       o.vz += grav * dt;
       o.fallZ += o.vz * dt;
 
       // Torque about the rim edge while clearing the lip, then damped free tumble.
+      // Straight drops barely spin — just a quick sink + shrink.
       const lipClearZ = Math.max(22, o.height * 0.55);
-      if (o.fallZ < lipClearZ) {
+      if (!straight && o.fallZ < lipClearZ) {
         o.angVel += o.spin * 7.5 * dt;
       } else {
-        o.angVel *= Math.max(0, 1 - 1.2 * dt);
+        o.angVel *= Math.max(0, 1 - (straight ? 2.4 : 1.2) * dt);
       }
-      o.angle += o.angVel * dt * (rm ? 0.28 : 1);
+      o.angle += o.angVel * dt * (rm ? 0.28 : straight ? 0.45 : 1);
 
       // Pure topple momentum + air drag (NO suction toward center!).
-      o.x += o.vx * dt;
-      o.y += o.vy * dt;
-      const drag = Math.max(0, 1 - 2.4 * dt);
-      o.vx *= drag;
-      o.vy *= drag;
+      // Straight drops keep vx/vy at 0 — they fall in place.
+      if (!straight) {
+        o.x += o.vx * dt;
+        o.y += o.vy * dt;
+        const drag = Math.max(0, 1 - 2.4 * dt);
+        o.vx *= drag;
+        o.vy *= drag;
+      }
 
       // Inner pit wall containment: once below ground, the hole's moving wall nudges
       // the falling body inward rather than letting it clip through solid earth.
@@ -2788,8 +2839,10 @@ export class World {
         }
       }
 
-      // Deeper pit so props stay partially visible longer while scaling into darkness.
-      const pitDepth = Math.max(78, h.radius * 1.85 + o.height * 0.85);
+      // Tip drops linger in a deeper pit; straight drops gulp sooner with a shorter pit.
+      const pitDepth = straight
+        ? Math.max(42, h.radius * 1.05 + o.height * 0.4)
+        : Math.max(78, h.radius * 1.85 + o.height * 0.85);
       o.fallDepth = Math.min(1, o.fallZ / pitDepth);
     }
 
@@ -2848,7 +2901,7 @@ export class World {
         }
         this.particles.scorePop(h.x, h.y, h.radius, `+${pts}`);
         h.eaten++;
-        if (h.isPlayer) this.sfx.gulp(o.radius);
+        if (h.isPlayer && !o._earlyGulp) this.sfx.gulp(o.radius);
         if (this.onGulp) this.onGulp(h, o.kind, o);
       } else if (visualOnly && h && h.alive) {
         const big = o.radius > h.radius * 0.32 || o.radius > 22;
@@ -2856,7 +2909,7 @@ export class World {
           h.puffAt = this.time;
           this.particles.puff(h.x, h.y, h.radius, Math.min(1.1, 0.55 + o.radius / h.radius), this.reducedMotion, puffFx(h));
         }
-        if (h.isPlayer) this.sfx.gulp(o.radius);
+        if (h.isPlayer && !o._earlyGulp) this.sfx.gulp(o.radius);
       }
       this._removeObject(o);
       list[i] = list[list.length - 1];
