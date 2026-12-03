@@ -17,6 +17,7 @@ import {
   HOST_SILENCE_MS,
   ELECTION_TICK_MS,
   PEER_LIVE_MS,
+  RESUME_GRACE_MS,
   NET,
 } from './config.ts';
 
@@ -108,6 +109,8 @@ export class OnlineSession {
     this._world = null;
     this._lastElectionTick = 0;
     this._lastStartRequest = 0;
+    this._resumeGraceUntil = 0; // while waking, listen for higher-epoch snaps before authoring
+    this.endedEpoch = 0; // last epoch that published match results (survives leave for asserts)
 
     // Callbacks wired by Game
     this.onLobbyUpdate = null;
@@ -126,6 +129,20 @@ export class OnlineSession {
 
   get paused() {
     return this._paused;
+  }
+
+  /**
+   * True only while this tab may advance the authoritative sim and broadcast snaps/results.
+   * Hidden, paused, and post-wake grace tabs must not author — that is what prevents split brain.
+   */
+  get isAuthoritativeHost() {
+    return (
+      this.isHost &&
+      !this._paused &&
+      !this._closed &&
+      this.phase === 'playing' &&
+      Date.now() >= (this._resumeGraceUntil || 0)
+    );
   }
 
   get connected() {
@@ -338,14 +355,19 @@ export class OnlineSession {
         if (this.channel !== ch || !payload || this._closed) return;
         if (payload.h) {
           const ep = Number(payload.ep) || 0;
+          // Equal/higher epoch from another sid steps us down (lowest sid wins ties).
           if (!this._acceptHost(payload.h, ep)) return;
           if (payload.h !== this.hostSid || ep !== this.hostEpoch) {
             this._adopt(payload.h, ep, 'snap');
+          } else {
+            this._lastHostAt = Date.now();
+            // A live author is back — clear the "no visible human" pause on followers.
+            if (!this.isHost) this._setPaused(false);
           }
-          this._lastHostAt = Date.now();
           this._armed = true;
         }
-        if (this.isHost) return;
+        // After a possible step-down, only non-authors apply the snap to the local world.
+        if (this.isAuthoritativeHost) return;
         this.lastSnap = payload;
         this.onSnapshot?.(payload, this._matchHumans);
       });
@@ -357,7 +379,9 @@ export class OnlineSession {
         // Apply full hole state before adopting so a new host inherits scores/sizes.
         if (!payload.pre && Array.isArray(payload.holes)) {
           this.lastSnap = payload;
-          if (!this.isHost || payload.to === this.sid) this.onSnapshot?.(payload, this._matchHumans);
+          if (!this.isAuthoritativeHost || payload.to === this.sid) {
+            this.onSnapshot?.(payload, this._matchHumans);
+          }
         }
         this._adopt(payload.to, ep, 'handoff');
       });
@@ -371,6 +395,14 @@ export class OnlineSession {
       ch.on('broadcast', { event: 'end' }, ({ payload }) => {
         if (this.channel !== ch || !payload) return;
         if (payload.results) {
+          // Only the current-epoch host's results count — ignore stale split-brain endings.
+          const ep = Number(payload.ep) || 0;
+          const from = payload.h || payload.from || '';
+          if (ep < this.hostEpoch) return;
+          if (from && !this._acceptHost(from, ep)) return;
+          if (from) this._adopt(from, Math.max(ep, this.hostEpoch), 'end');
+          else if (ep > this.hostEpoch) this.hostEpoch = ep;
+          this.endedEpoch = Math.max(this.endedEpoch, ep, this.hostEpoch);
           this.onMatchEnd?.(payload);
           return;
         }
@@ -728,7 +760,14 @@ export class OnlineSession {
     this.hostEpoch = ep;
     this._lastHostAt = Date.now();
     this._armed = true;
-    this._setPaused(false);
+    // Stepping down always clears pause so a client can follow the new host.
+    // Gaining host while hidden stays paused until a visible author resumes.
+    if (sid === this.sid) {
+      if (this._isVisible() && Date.now() >= (this._resumeGraceUntil || 0)) this._setPaused(false);
+    } else {
+      this._setPaused(false);
+      this._resumeGraceUntil = 0;
+    }
     if (wasHost !== this.isHost) this.onRoleChange?.({ isHost: this.isHost, why });
   }
 
@@ -743,6 +782,36 @@ export class OnlineSession {
     if (world) this._world = world;
   }
 
+  /** Lowest other human on the locked roster — used when peers look "hidden" in our stale _heard map. */
+  _rosterYieldTarget() {
+    const others = (this._matchHumans || [])
+      .map((h) => h.sid)
+      .filter((s) => s && s !== this.sid)
+      .sort();
+    return others[0] || null;
+  }
+
+  /** Bump epoch, broadcast authority + optional full state, adopt next as host. */
+  _transferHost(next, why = 'handoff') {
+    if (!next || next === this.sid) return false;
+    const ep = this.hostEpoch + 1;
+    if (this._world) {
+      this._broadcast('handoff', { ...this._buildSnap(this._world), from: this.sid, to: next, ep });
+    } else {
+      this._broadcast('handoff', {
+        from: this.sid,
+        to: next,
+        ep,
+        pre: true,
+        matchId: this.matchId,
+        seed: this.seed,
+        h: this.sid,
+      });
+    }
+    this._adopt(next, ep, why);
+    return true;
+  }
+
   _claimHost() {
     const ep = this.hostEpoch + 1;
     this._adopt(this.sid, ep, 'claim');
@@ -754,36 +823,29 @@ export class OnlineSession {
   claimIfCandidate() {
     if (this._closed || this.phase !== 'playing' || this.isHost) return false;
     if (!this._isVisible()) return false;
+    if (Date.now() < (this._resumeGraceUntil || 0)) return false;
     const cands = this._candidates();
     if (cands[0] !== this.sid) return false;
     this._claimHost();
     return true;
   }
 
-  /** Hidden host hands the live sim to the lowest visible human, or pauses if nobody is visible. */
-  _handOffOrPause() {
-    const next = this._candidates()[0];
-    if (!next) {
-      this._setPaused(true);
+  /**
+   * Hidden designated host: prefer a visible peer; otherwise yield to the roster target with full
+   * state so a waking tab is not left authoring a stale epoch. If we are alone, just pause.
+   * Election re-entry (already hidden, timer tick) only transfers to *visible* peers so two hidden
+   * tabs do not bounce authority forever.
+   */
+  _handOffOrPause({ forceRosterYield = false } = {}) {
+    if (!this.isHost) return;
+    const visibleOthers = this._candidates().filter((s) => s !== this.sid);
+    let next = visibleOthers[0] || null;
+    if (!next && forceRosterYield) next = this._rosterYieldTarget();
+    if (next) {
+      this._transferHost(next, forceRosterYield && !visibleOthers.length ? 'yield' : 'handoff');
       return;
     }
-    const ep = this.hostEpoch + 1;
-    if (this._world) {
-      // Full state: mid-match or countdown after the town is built.
-      this._broadcast('handoff', { ...this._buildSnap(this._world), from: this.sid, to: next, ep });
-    } else {
-      // Pre-sim handoff (loading / before first snap): seed + roster already went out on start.
-      this._broadcast('handoff', {
-        from: this.sid,
-        to: next,
-        ep,
-        pre: true,
-        matchId: this.matchId,
-        seed: this.seed,
-        h: this.sid,
-      });
-    }
-    this._adopt(next, ep, 'handoff');
+    this._setPaused(true);
   }
 
   _electionTick() {
@@ -791,8 +853,12 @@ export class OnlineSession {
     const now = Date.now();
     if (this.isHost) {
       this._lastElectionTick = now;
-      if (!this._isVisible()) this._handOffOrPause();
-      else if (this._paused) this._setPaused(false);
+      if (!this._isVisible()) {
+        // Timer path: only hand to someone we can see as visible (no hidden↔hidden bounce).
+        this._handOffOrPause({ forceRosterYield: false });
+      } else if (now >= (this._resumeGraceUntil || 0) && this._paused) {
+        this._setPaused(false);
+      }
       return;
     }
     const gap = this._lastElectionTick ? now - this._lastElectionTick : 0;
@@ -804,6 +870,7 @@ export class OnlineSession {
       this._lastHostAt = now;
       return;
     }
+    if (now < (this._resumeGraceUntil || 0)) return;
     if (now - this._lastHostAt < HOST_SILENCE_MS) return;
     const cands = this._candidates();
     if (!cands.length) {
@@ -813,9 +880,19 @@ export class OnlineSession {
     if (cands[0] === this.sid) this._claimHost();
   }
 
-  /** Called by Game on visibilitychange so a hidden host hands off immediately, not on the next tick. */
+  /**
+   * Visibility edge:
+   * - Going hidden: host must hand off (or roster-yield) so authority leaves this tab.
+   * - Becoming visible: resume grace — listen for higher-epoch / other-host snaps before authoring.
+   */
   onVisibilityChange() {
     if (this._closed || this.phase !== 'playing') return;
+    if (!this._isVisible()) {
+      if (this.isHost) this._handOffOrPause({ forceRosterYield: true });
+      this._sendHeartbeat();
+      return;
+    }
+    this._resumeGraceUntil = Date.now() + RESUME_GRACE_MS;
     this._electionTick();
     this._sendHeartbeat();
   }
@@ -907,7 +984,7 @@ export class OnlineSession {
 
   /** Host: called each frame; broadcasts ~15 Hz world snapshots to clients. */
   tickHost(dt, world) {
-    if (!this.connected || !this.isHost || this.phase !== 'playing' || this._paused) return;
+    if (!this.connected || !this.isAuthoritativeHost) return;
     this._world = world;
     this._snapAcc += dt * 1000;
     if (this._snapAcc < NET.SNAP_MS) return;
@@ -943,7 +1020,9 @@ export class OnlineSession {
    * podium + earn coins, then tear down the channel shortly after.
    */
   endMatch(results) {
-    if (this.channel && !this._closed && this.isHost) {
+    // Only the current-epoch author may publish final standings — blocks split-brain podiums.
+    if (this.channel && !this._closed && this.isAuthoritativeHost) {
+      this.endedEpoch = this.hostEpoch;
       try {
         this.channel.send({
           type: 'broadcast',
@@ -951,6 +1030,8 @@ export class OnlineSession {
           payload: {
             reason: 'Match finished.',
             results: results || null,
+            ep: this.hostEpoch,
+            h: this.sid,
           },
         });
       } catch {}
@@ -1014,6 +1095,7 @@ export class OnlineSession {
     this._armed = false;
     this._world = null;
     this._lastElectionTick = 0;
+    this._resumeGraceUntil = 0;
     this.remoteInputs.clear();
     this.lastSnap = null;
     this._setPaused(false);

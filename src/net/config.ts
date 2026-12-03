@@ -25,6 +25,9 @@ export const MATCH_HEARTBEAT_MS = 1000;
 export const HOST_SILENCE_MS = 2000;
 export const ELECTION_TICK_MS = 500;
 export const PEER_LIVE_MS = 2500;
+// After a tab becomes visible, wait this long for peer snapshots before authoring the sim.
+// Prevents a thawed host from continuing a stale epoch while higher-epoch snaps are in flight.
+export const RESUME_GRACE_MS = 900;
 
 export const NET = {
   SNAP_MS: 66,          // ~15 Hz authoritative host snapshots

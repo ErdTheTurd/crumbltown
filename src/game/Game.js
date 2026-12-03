@@ -160,16 +160,8 @@ export class Game {
       if (this.state === 'countdown' && snap.run === 1) {
         this._countdown = 0;
       }
-      // Host finished the clock — show the same results podium as the host.
-      if (
-        this.state === 'playing' &&
-        typeof snap.run === 'number' &&
-        snap.run === 0 &&
-        typeof snap.left === 'number' &&
-        snap.left <= 0
-      ) {
-        this.endRound();
-      }
+      // Do not finalize clients from a terminal snap alone — wait for the epoch-tagged `end`
+      // so every tab credits the same standings (avoids split-brain podiums / missed epochs).
     };
     this.online.onMatchEnd = (payload) => {
       if (this.state === 'results') return;
@@ -875,6 +867,15 @@ export class Game {
 
   endRound() {
     if (this.state === 'results') return;
+    // A designated host still in resume grace / paused must not finalize a stale local clock.
+    if (
+      this.world.online &&
+      this.online &&
+      this.online.isHost &&
+      !this.online.isAuthoritativeHost
+    ) {
+      return;
+    }
     this.state = 'results';
     this.world.running = false;
     this.el.hud.classList.add('hidden');
@@ -903,14 +904,19 @@ export class Game {
           : `You finished ${ordinalLabel} this round.`;
     }
     this._clearSyncWatch();
-    if (this.world.online && this.online.isHost && this.online.connected) {
-      // Flush one last snap, then send scored results so clients show the podium + earn coins.
-      try { this.online.tickHost(1, this.world); } catch {}
-      this.online.endMatch({
-        left: 0,
-        holes: this.world.holes.map((h) => [h.sid || '', h.score | 0, h.alive ? 1 : 0, h.name]),
-      });
-    } else {
+    if (this.world.online && this.online.connected) {
+      if (this.online.isAuthoritativeHost) {
+        // Only the current-epoch host publishes standings; clients credit those results.
+        try { this.online.tickHost(1, this.world); } catch {}
+        this.online.endMatch({
+          left: 0,
+          holes: this.world.holes.map((h) => [h.sid || '', h.score | 0, h.alive ? 1 : 0, h.name]),
+        });
+      } else if (!this.online.isHost) {
+        this.online.leave();
+      }
+      // Designated-but-not-authoritative (resume grace / paused): wait for the live host's end.
+    } else if (this.online) {
       this.online.leave();
     }
 
@@ -1083,13 +1089,19 @@ export class Game {
       }
       if (draw) this.renderer.draw(this.world, dt, null);
     } else if (this.state === 'playing') {
-      if (this.world.online && this.world.isClient) {
-        const steer = this.input.getSteer(this.renderer.camera);
-        this.online.tickClientInput(dt, steer);
-        if (!this.online.paused) this.world.step(dt);
+      const online = this.world.online && this.online;
+      const authHost = !!(online && this.online.isAuthoritativeHost);
+      if (online && !authHost) {
+        // Client, or host still in resume grace / paused: never author a stale epoch.
+        if (!this.online.isHost) {
+          const steer = this.input.getSteer(this.renderer.camera);
+          this.online.tickClientInput(dt, steer);
+          if (!this.online.paused) this.world.step(dt);
+        }
+        // Host in grace: freeze until higher-epoch snaps are applied or grace ends.
       } else {
         if (draw) this.input.applyToHole(this.world.player, this.renderer.camera);
-        if (this.world.online && this.online.isHost) {
+        if (authHost) {
           // Apply remote human steering inputs from clients.
           const nowMs = Date.now();
           for (const h of this.world.holes) {
@@ -1102,17 +1114,20 @@ export class Game {
             }
           }
         }
-        if (!(this.world.online && this.online.paused)) this.world.step(dt);
-        if (this.world.online && this.online.isHost) {
-          this.online.tickHost(dt, this.world);
-        }
+        if (!(online && this.online.paused)) this.world.step(dt);
+        if (authHost) this.online.tickHost(dt, this.world);
       }
       this._hudT -= dt;
       if (this._hudT <= 0 || !this.world.running) {
         this._hudT = 0.2;
         this._updateHud();
       }
-      if (!this.world.running) this.endRound();
+      if (!this.world.running) {
+        // Online followers wait for the authoritative end broadcast; only the live host finalizes locally.
+        if (!(this.world.online && this.online && !this.online.isAuthoritativeHost)) {
+          this.endRound();
+        }
+      }
       if (draw) this.renderer.draw(this.world, dt, this.state === 'playing' ? this.input : null);
     } else if (this.state === 'results') {
       if (draw) this.renderer.draw(this.world, dt, null);

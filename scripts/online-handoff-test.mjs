@@ -13,6 +13,8 @@
  *     takes over from the start broadcast and reaches playing — no "Couldn't sync" title drop.
  *  H) Returning host keeps score/size: after handoff the old host rejoins with the same hole state,
  *     not a fresh near-zero spawn.
+ *  I) Ping-pong A→B→A→B: authority follows the visible tab each switch; both tabs end with identical
+ *     standings (no split-brain dual results).
  *
  * Hidden state is emulated by overriding document.hidden / visibilityState and dispatching a real
  * visibilitychange event. Headed Chromium in this sandbox reports every tab as visible, so true
@@ -495,32 +497,181 @@ try {
   await pauseHost.page.screenshot({ path: join(out, 'handoff-paused.png') });
 
   await setVisible(pauseClient, true);
+  // Resume grace (~900ms) must elapse before the waking tab authors again.
   const resumed = await until('visible human resumes the match', pauseClient, (s) => s.isHost && !s.paused, 8000);
+  await sleep(200);
   const r1 = await snap(pauseClient.page);
   await sleep(1500);
   const r2 = await snap(pauseClient.page);
-  const oldPausedHost = await until('hidden host follows the resumed match', pauseHost, (s) => !s.isHost && !s.paused, 6000);
+  const oldPausedHost = await until(
+    'hidden host follows the resumed match',
+    pauseHost,
+    (s) => !s.isHost && s.hostSid === pauseClient.sid,
+    6000,
+  );
   check(
     'Visible human returns: match resumes with that human as host',
     resumed.ok && r1.isHost && !r1.paused && r1.timeLeft - r2.timeLeft >= 1.0 && oldPausedHost.ok,
-    `resume after ${resumed.ms}ms, timeLeft ${r1.timeLeft} -> ${r2.timeLeft}`,
+    `resume after ${resumed.ms}ms, timeLeft ${r1.timeLeft} -> ${r2.timeLeft}, followerHost=${oldPausedHost.s?.hostSid}`,
   );
 
   await setVisible(pauseHost, true);
   await sleep(400);
 
+  await A.ctx.close();
+  await B.ctx.close();
+
+  // =========================================================================
+  // I) PING-PONG A → B → A → B — no split-brain final standings
+  // =========================================================================
+  {
+    const base = nextRoom();
+    const P = await openPlayer('pingA', 'HostA', base);
+    const Q = await openPlayer('pingB', 'ClientB', base);
+    await quickPlayClick(P);
+    await waitLobby(P);
+    await sleep(600);
+    await quickPlayClick(Q);
+    await waitLobby(Q);
+    await P.page.waitForFunction(() => window.__crumbltown.online.members.length >= 2, null, { timeout: 10000 });
+    await Q.page.waitForFunction(() => window.__crumbltown.online.members.length >= 2, null, { timeout: 10000 });
+    const lobP = await snap(P.page);
+    const lobQ = await snap(Q.page);
+    P.sid = lobP.sid;
+    Q.sid = lobQ.sid;
+    let host = lobP.isHost ? P : Q;
+    let client = host === P ? Q : P;
+    await host.page.click('#btn-lobby-start');
+    await waitMatchPlaying([host, client]);
+    await sleep(400);
+
+    // 1) Switch to B: A hidden, B takes over.
+    await setVisible(host, false);
+    await setVisible(client, true);
+    const toB = await until('ping to B', client, (s) => s.isHost, 6000);
+    check('Ping-pong step1: B takes over when A is hidden', toB.ok, `ms=${toB.ms} epoch=${toB.s?.epoch}`);
+    host = client;
+    client = host === P ? Q : P;
+    // Let B author for a bit and plant a distinctive score.
+    await sleep(1200);
+    await host.page.evaluate((sid) => {
+      const w = window.__crumbltown.world;
+      for (const h of w.holes) {
+        if (h.sid === sid) {
+          h.score = 20772;
+          h.radius = 70;
+          h.targetRadius = 70;
+        }
+      }
+    }, host.sid);
+    await sleep(400);
+    const bAuth = await snap(host.page);
+    const bScore = humanBy(bAuth, host.sid)?.score;
+
+    // 2) Switch back to A: hides B (new host). A must receive handoff/yield state, not a stale fork.
+    await setVisible(host, false);
+    await setVisible(client, true);
+    const toA = await until('ping to A', client, (s) => s.isHost, 6000);
+    // Resume grace (~900ms) before A authors — wait past it and confirm B's score landed.
+    await sleep(1200);
+    const aAfter = await snap(client.page);
+    const aSeesB = humanBy(aAfter, host.sid);
+    check(
+      'Ping-pong step2: A takes over when B is hidden',
+      toA.ok && aAfter.isHost && aAfter.epoch > bAuth.epoch,
+      `ms=${toA.ms} epoch ${bAuth.epoch} -> ${aAfter.epoch}`,
+    );
+    check(
+      'Ping-pong step2: A adopted B\'s live hole state (not a stale fork)',
+      !!aSeesB && aSeesB.score >= (bScore || 0) - 50,
+      `B had ${bScore}, A sees ${aSeesB?.score}`,
+    );
+    // Swap roles: A is host now.
+    const prevHost = host;
+    host = client;
+    client = prevHost;
+    await host.page.evaluate((sid) => {
+      const w = window.__crumbltown.world;
+      for (const h of w.holes) {
+        if (h.sid === sid) {
+          h.score = Math.max(h.score, 15000);
+          h.radius = Math.max(h.radius, 60);
+          h.targetRadius = Math.max(h.targetRadius, 60);
+        }
+      }
+    }, host.sid);
+    await sleep(500);
+    const aAuth = await snap(host.page);
+
+    // 3) Switch back to B: B must step down from any stale epoch and adopt A's state.
+    await setVisible(host, false);
+    await setVisible(client, true);
+    const toB2 = await until('ping back to B', client, (s) => s.isHost, 6000);
+    await sleep(1200);
+    const bAfter = await snap(client.page);
+    const bSeesA = humanBy(bAfter, host.sid);
+    const aHoleOnA = humanBy(aAuth, host.sid);
+    check(
+      'Ping-pong step3: B takes over again (higher epoch, not its stale sim)',
+      toB2.ok && bAfter.isHost && bAfter.epoch > aAuth.epoch,
+      `ms=${toB2.ms} epoch ${aAuth.epoch} -> ${bAfter.epoch}`,
+    );
+    check(
+      'Ping-pong step3: B adopted A\'s state (no split-brain stale resume)',
+      !!bSeesA && !!aHoleOnA && Math.abs(bSeesA.score - aHoleOnA.score) < 500,
+      `A had ${aHoleOnA?.score}, B sees ${bSeesA?.score}`,
+    );
+    host = client;
+    client = host === P ? Q : P;
+
+    // Force the authoritative host to end; both tabs must show the same standings.
+    await host.page.evaluate(() => {
+      const g = window.__crumbltown;
+      g.world.timeLeft = 0;
+      g.world.running = false;
+    });
+    await Promise.all([
+      host.page.waitForFunction(() => window.__crumbltown.state === 'results', null, { timeout: 10000 }),
+      client.page.waitForFunction(() => window.__crumbltown.state === 'results', null, { timeout: 10000 }),
+    ]);
+    await sleep(500);
+    const resultsOf = async (page) => page.evaluate(() => {
+      const board = [...document.querySelectorAll('#results-board li')].map((li) => li.textContent.trim());
+      const holes = window.__crumbltown.world.holes
+        .map((h) => ({ name: h.name, sid: h.sid || '', score: h.score | 0, human: !!h.isHuman }))
+        .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+      return {
+        board,
+        holes,
+        epoch: window.__crumbltown.online.endedEpoch || window.__crumbltown.online.hostEpoch,
+        coins: window.__crumbltown.profile.coins,
+      };
+    });
+    const resHost = await resultsOf(host.page);
+    const resClient = await resultsOf(client.page);
+    console.log('PING-PONG RESULTS:', { resHost, resClient });
+    const standingsKey = (r) => r.holes.map((h) => `${h.name}:${h.score}`).join('|');
+    check(
+      'Ping-pong: both tabs show identical final standings (no split brain)',
+      standingsKey(resHost) === standingsKey(resClient) && resHost.board.length >= 2,
+      `host=${standingsKey(resHost)} client=${standingsKey(resClient)}`,
+    );
+    check(
+      'Ping-pong: both tabs ended on the same epoch',
+      resHost.epoch === resClient.epoch && resHost.epoch >= 3,
+      `epochs host=${resHost.epoch} client=${resClient.epoch}`,
+    );
+
+    await P.ctx.close();
+    await Q.ctx.close();
+  }
+
   // ---- Final: no unexpected errors across the whole run ----
-  const finalHost = await snap(pauseClient.page);
-  const finalClient = await snap(pauseHost.page);
-  console.log('FINAL STATE:', { finalHost: { isHost: finalHost.isHost, epoch: finalHost.epoch, fps: finalHost.fps }, finalClient: { isHost: finalClient.isHost, epoch: finalClient.epoch, fps: finalClient.fps } });
   check(
     'Zero console or page errors across all handoff tests',
     pageErrors.length === 0,
     pageErrors.join(' | ').slice(0, 1200),
   );
-
-  await A.ctx.close();
-  await B.ctx.close();
 } finally {
   await browser.close();
   server.close();
