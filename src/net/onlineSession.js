@@ -110,6 +110,19 @@ export class OnlineSession {
     this._lastElectionTick = 0;
     this._lastStartRequest = 0;
     this._resumeGraceUntil = 0; // while waking, listen for higher-epoch snaps before authoring
+    this._lastFrameAt = 0; // last rAF frame timestamp (detects background throttling without visibilitychange)
+    this._eatenIds = new Set(); // union of all consumed object ids seen in snaps/handoffs
+    this._matchEnded = false;
+    this._finalResults = null;
+    this._endAcks = new Set();
+    this._endResendTimer = null;
+    this._endLeaveTimer = null;
+    this._terminalSnap = null;
+    this._terminalEndTimer = null;
+    this._rejoinPending = false;
+    this._rejoining = false;
+    this._rejoinAttempts = 0;
+    this._lastHandoff = null;
     this.endedEpoch = 0; // last epoch that published match results (survives leave for asserts)
 
     // Callbacks wired by Game
@@ -133,24 +146,58 @@ export class OnlineSession {
 
   /**
    * True only while this tab may advance the authoritative sim and broadcast snaps/results.
-   * Hidden, paused, and post-wake grace tabs must not author — that is what prevents split brain.
+   * Hidden, rAF-throttled, paused, ended, and post-wake grace tabs must not author — prevents split brain.
    */
   get isAuthoritativeHost() {
     return (
       this.isHost &&
+      this._isActiveTab() &&
       !this._paused &&
       !this._closed &&
+      !this._matchEnded &&
       this.phase === 'playing' &&
       Date.now() >= (this._resumeGraceUntil || 0)
     );
   }
 
   get connected() {
-    return !!this.channel && !this._closed && (this.phase === 'lobby' || this.phase === 'playing');
+    return (
+      (!!this.channel || this._rejoining || this._rejoinPending) &&
+      !this._closed &&
+      (this.phase === 'lobby' || this.phase === 'playing')
+    );
   }
 
   _isVisible() {
     return typeof document === 'undefined' || !document.hidden;
+  }
+
+  /** True when the tab is visible and its rAF loop has not been frozen by background throttling. */
+  _isActiveTab() {
+    if (!this._isVisible()) return false;
+    if (!this._lastFrameAt) return true;
+    return Date.now() - this._lastFrameAt < 1800;
+  }
+
+  /** Called from Game._stepFrame so backgrounded tabs whose rAF freezes are detected even without visibilitychange. */
+  noteLocalFrame() {
+    const now = Date.now();
+    const prev = this._lastFrameAt;
+    this._lastFrameAt = now;
+    if (prev && now - prev > 1200 && this.phase === 'playing' && !this._closed && !this._matchEnded) {
+      this.onTabWake();
+    }
+  }
+
+  onTabWake() {
+    if (this._closed || this.phase !== 'playing' || this._matchEnded) return;
+    this._resumeGraceUntil = Math.max(this._resumeGraceUntil || 0, Date.now() + RESUME_GRACE_MS);
+    if (this._rejoinPending) {
+      this._rejoinPlayingChannel();
+    } else {
+      this._broadcast('sync_req', { sid: this.sid, ep: this.hostEpoch });
+    }
+    this._sendHeartbeat();
   }
 
   _broadcast(event, payload) {
@@ -324,90 +371,7 @@ export class OnlineSession {
         }
       });
 
-      ch.on('broadcast', { event: 'input' }, ({ payload }) => {
-        if (this.channel === ch && this.isHost && payload && payload.sid) {
-          this.remoteInputs.set(payload.sid, {
-            tx: payload.tx,
-            ty: payload.ty,
-            hasTarget: !!payload.hasTarget,
-            dx: payload.dx || 0,
-            dy: payload.dy || 0,
-            at: Date.now(),
-          });
-          this._noteHeard(payload.sid);
-        }
-      });
-
-      ch.on('broadcast', { event: 'hb' }, ({ payload }) => {
-        if (this.channel !== ch || !payload || !payload.sid || this._closed) return;
-        this._noteHeard(payload.sid, payload.hidden);
-        if (this.phase !== 'playing' || payload.h !== payload.sid) return;
-        const ep = Number(payload.ep) || 0;
-        if (!this._acceptHost(payload.sid, ep)) return;
-        if (payload.sid !== this.hostSid || ep !== this.hostEpoch) {
-          this._adopt(payload.sid, ep, 'heartbeat');
-        } else {
-          this._lastHostAt = Date.now();
-        }
-      });
-
-      ch.on('broadcast', { event: 'snap' }, ({ payload }) => {
-        if (this.channel !== ch || !payload || this._closed) return;
-        if (payload.h) {
-          const ep = Number(payload.ep) || 0;
-          // Equal/higher epoch from another sid steps us down (lowest sid wins ties).
-          if (!this._acceptHost(payload.h, ep)) return;
-          if (payload.h !== this.hostSid || ep !== this.hostEpoch) {
-            this._adopt(payload.h, ep, 'snap');
-          } else {
-            this._lastHostAt = Date.now();
-            // A live author is back — clear the "no visible human" pause on followers.
-            if (!this.isHost) this._setPaused(false);
-          }
-          this._armed = true;
-        }
-        // After a possible step-down, only non-authors apply the snap to the local world.
-        if (this.isAuthoritativeHost) return;
-        this.lastSnap = payload;
-        this.onSnapshot?.(payload, this._matchHumans);
-      });
-
-      ch.on('broadcast', { event: 'handoff' }, ({ payload }) => {
-        if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed) return;
-        const ep = Number(payload.ep) || 0;
-        if (!payload.to || !this._acceptHost(payload.to, ep)) return;
-        // Apply full hole state before adopting so a new host inherits scores/sizes.
-        if (!payload.pre && Array.isArray(payload.holes)) {
-          this.lastSnap = payload;
-          if (!this.isAuthoritativeHost || payload.to === this.sid) {
-            this.onSnapshot?.(payload, this._matchHumans);
-          }
-        }
-        this._adopt(payload.to, ep, 'handoff');
-      });
-
-      ch.on('broadcast', { event: 'claim' }, ({ payload }) => {
-        if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed) return;
-        const ep = Number(payload.ep) || 0;
-        if (this._acceptHost(payload.from, ep)) this._adopt(payload.from, ep, 'claim');
-      });
-
-      ch.on('broadcast', { event: 'end' }, ({ payload }) => {
-        if (this.channel !== ch || !payload) return;
-        if (payload.results) {
-          // Only the current-epoch host's results count — ignore stale split-brain endings.
-          const ep = Number(payload.ep) || 0;
-          const from = payload.h || payload.from || '';
-          if (ep < this.hostEpoch) return;
-          if (from && !this._acceptHost(from, ep)) return;
-          if (from) this._adopt(from, Math.max(ep, this.hostEpoch), 'end');
-          else if (ep > this.hostEpoch) this.hostEpoch = ep;
-          this.endedEpoch = Math.max(this.endedEpoch, ep, this.hostEpoch);
-          this.onMatchEnd?.(payload);
-          return;
-        }
-        if (payload.reason) this.onDisconnect?.(payload.reason);
-      });
+      this._bindMatchEvents(ch);
 
       ch.subscribe(async (status, err) => {
         if (this._closed) {
@@ -424,11 +388,258 @@ export class OnlineSession {
           // Listen long enough for presence to converge so a simultaneous joiner is not elected host alone.
           settleTimer = setTimeout(finalizeJoin, JOIN_SETTLE_MS);
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          fail(err || new Error(`Realtime ${status.toLowerCase()}`), true);
-        } else if (status === 'CLOSED' && this.channel === ch && !this._closed) {
-          this.onDisconnect?.('Lost connection to online room.');
+          if (!settled) {
+            fail(err || new Error(`Realtime ${status.toLowerCase()}`), true);
+          } else if (this.channel === ch && !this._closed && !this._matchEnded) {
+            this._onChannelDrop(ch);
+          }
+        } else if (status === 'CLOSED' && this.channel === ch && !this._closed && !this._matchEnded) {
+          this._onChannelDrop(ch);
         }
       });
+    });
+  }
+
+  _bindMatchEvents(ch) {
+    ch.on('broadcast', { event: 'input' }, ({ payload }) => {
+      if (this.channel === ch && this.isHost && payload && payload.sid) {
+        this.remoteInputs.set(payload.sid, {
+          tx: payload.tx,
+          ty: payload.ty,
+          hasTarget: !!payload.hasTarget,
+          dx: payload.dx || 0,
+          dy: payload.dy || 0,
+          at: Date.now(),
+        });
+        this._noteHeard(payload.sid, false);
+      }
+    });
+
+    ch.on('broadcast', { event: 'hb' }, ({ payload }) => {
+      if (this.channel !== ch || !payload || !payload.sid || this._closed) return;
+      const peerHidden = !!payload.hidden || payload.active === false;
+      this._noteHeard(payload.sid, peerHidden);
+      if (this._matchEnded && this._finalResults) {
+        this._broadcast('end', this._finalResults);
+        return;
+      }
+      if (this.phase !== 'playing' || payload.h !== payload.sid) return;
+      const ep = Number(payload.ep) || 0;
+      if (!this._acceptHost(payload.sid, ep)) return;
+      if (payload.sid !== this.hostSid || ep !== this.hostEpoch) {
+        this._adopt(payload.sid, ep, 'heartbeat');
+        if (peerHidden) this._lastHostAt = 0;
+      } else if (!peerHidden && (!this._armed || payload.auth)) {
+        this._lastHostAt = Date.now();
+      }
+    });
+
+    ch.on('broadcast', { event: 'snap' }, ({ payload }) => {
+      if (this.channel !== ch || !payload || this._closed || this._matchEnded) return;
+      if (payload.h) {
+        const ep = Number(payload.ep) || 0;
+        // Equal/higher epoch from another sid steps us down (lowest sid wins ties).
+        if (!this._acceptHost(payload.h, ep)) return;
+        if (payload.h !== this.hostSid || ep !== this.hostEpoch) {
+          this._adopt(payload.h, ep, 'snap');
+        } else {
+          this._lastHostAt = Date.now();
+          // A live author is back — clear the "no visible human" pause on followers.
+          if (!this.isHost) this._setPaused(false);
+        }
+        this._armed = true;
+      }
+      // After a possible step-down, only non-authors apply the snap to the local world.
+      if (this.isAuthoritativeHost) return;
+      this._recordSnapEaten(payload);
+      this.lastSnap = payload;
+      this.onSnapshot?.(payload, this._matchHumans);
+      if (!this.isHost && payload.run === 0 && typeof payload.left === 'number' && payload.left <= 0) {
+        this._onTerminalSnap(payload);
+      }
+    });
+
+    ch.on('broadcast', { event: 'handoff' }, ({ payload }) => {
+      if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed || this._matchEnded) return;
+      const ep = Number(payload.ep) || 0;
+      if (!payload.to || !this._acceptHost(payload.to, ep)) return;
+      // Already authoring this epoch: reject a stale same-epoch handoff targeting us.
+      if (this.isAuthoritativeHost && ep === this.hostEpoch && payload.to === this.sid) return;
+      this._recordSnapEaten(payload);
+      // Apply full hole state before adopting so a new host inherits scores/sizes.
+      if (!payload.pre && Array.isArray(payload.holes)) {
+        this.lastSnap = payload;
+        if (!this.isAuthoritativeHost || payload.to === this.sid) {
+          this.onSnapshot?.(payload, this._matchHumans);
+        }
+      }
+      this._adopt(payload.to, ep, 'handoff');
+    });
+
+    ch.on('broadcast', { event: 'claim' }, ({ payload }) => {
+      if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed || this._matchEnded) return;
+      const ep = Number(payload.ep) || 0;
+      if (this._acceptHost(payload.from, ep)) this._adopt(payload.from, ep, 'claim');
+    });
+
+    ch.on('broadcast', { event: 'sync_req' }, ({ payload }) => {
+      if (this.channel !== ch || !payload || !payload.sid || payload.sid === this.sid || this._closed) return;
+      if (this._matchEnded && this._finalResults) {
+        this._broadcast('end', this._finalResults);
+        return;
+      }
+      if (this.phase !== 'playing') return;
+      const reqEp = Number(payload.ep) || 0;
+      if (this.isAuthoritativeHost && this._world) {
+        this._broadcast('snap', this._buildSnap(this._world, { includeEaten: true }));
+      } else if (
+        this._lastHandoff &&
+        this._lastHandoff.to === payload.sid &&
+        (Number(this._lastHandoff.ep) || 0) >= reqEp
+      ) {
+        this._broadcast('handoff', this._lastHandoff);
+      }
+    });
+
+    ch.on('broadcast', { event: 'end' }, ({ payload }) => {
+      if (this.channel !== ch || !payload) return;
+      if (payload.ack) {
+        if (this._matchEnded && payload.sid) {
+          this._endAcks.add(payload.sid);
+          this._maybeFinishEndTeardown();
+        }
+        return;
+      }
+      if (payload.req) {
+        if (this._matchEnded && this._finalResults) {
+          this._broadcast('end', this._finalResults);
+        }
+        return;
+      }
+      if (payload.results) {
+        // Only the current-epoch host's results count — ignore stale split-brain endings.
+        const ep = Number(payload.ep) || 0;
+        const from = payload.h || payload.from || '';
+        if (ep < this.hostEpoch) return;
+        if (from && !this._acceptHost(from, ep)) return;
+        clearTimeout(this._terminalEndTimer);
+        this._terminalEndTimer = null;
+        this._terminalSnap = null;
+        if (from) this._adopt(from, Math.max(ep, this.hostEpoch), 'end');
+        else if (ep > this.hostEpoch) this.hostEpoch = ep;
+        this.endedEpoch = Math.max(this.endedEpoch, ep, this.hostEpoch);
+        this._matchEnded = true;
+        this._broadcast('end', { ack: true, sid: this.sid, ep: this.endedEpoch });
+        this.onMatchEnd?.(payload);
+        return;
+      }
+      if (payload.reason) this.onDisconnect?.(payload.reason);
+    });
+  }
+
+  _recordSnapEaten(payload) {
+    if (!payload) return;
+    if (Array.isArray(payload.eaten)) {
+      for (let i = 0; i < payload.eaten.length; i++) this._eatenIds.add(payload.eaten[i]);
+    }
+    if (Array.isArray(payload.falls)) {
+      for (let i = 0; i < payload.falls.length; i++) {
+        const id = payload.falls[i] && payload.falls[i][0];
+        if (id != null) this._eatenIds.add(id);
+      }
+    }
+  }
+
+  _onTerminalSnap(payload) {
+    this._terminalSnap = payload;
+    this._broadcast('end', { req: true, sid: this.sid });
+    if (this._terminalEndTimer || this._matchEnded) return;
+    this._terminalEndTimer = setTimeout(() => {
+      this._terminalEndTimer = null;
+      if (this._closed || this._matchEnded || !this._terminalSnap) return;
+      const snap = this._terminalSnap;
+      const ep = Number(snap.ep) || 0;
+      if (ep < this.hostEpoch) return;
+      // Host already dropped after sending the terminal snapshot; finalize from that authoritative snapshot.
+      const holes = Array.isArray(snap.holes)
+        ? snap.holes.map((row) => {
+            const sid = row[1] || '';
+            const hm = (this._matchHumans || []).find((m) => m.sid === sid);
+            const wh = this._world && (sid ? this._world.holeBySid(sid) : this._world.holeById(row[0]));
+            return [sid, (row[8] | 0), row[9] === 1 ? 1 : 0, (hm && hm.name) || (wh && wh.name) || 'Player'];
+          })
+        : [];
+      this.endedEpoch = Math.max(this.endedEpoch, ep, this.hostEpoch);
+      this._matchEnded = true;
+      this.onMatchEnd?.({
+        reason: 'Match finished.',
+        results: { left: 0, holes },
+        ep: this.endedEpoch,
+        h: snap.h || this.hostSid || '',
+      });
+    }, 3500);
+  }
+
+  _onChannelDrop(ch) {
+    if (this.phase !== 'playing') {
+      this.onDisconnect?.('Lost connection to online room.');
+      return;
+    }
+    if (this.channel === ch) this.channel = null;
+    try { getSupabase().removeChannel(ch); } catch {}
+    // Hidden tabs frequently lose their WebSocket under Chrome throttling — wait until wake to rejoin.
+    if (!this._isVisible()) {
+      this._rejoinPending = true;
+      return;
+    }
+    this._rejoinPlayingChannel();
+  }
+
+  _rejoinPlayingChannel() {
+    if (this._closed || this._matchEnded || this.phase !== 'playing' || this._rejoining || !this.roomName) return;
+    if (this._rejoinAttempts >= 3) {
+      this.onDisconnect?.('Lost connection to online room.');
+      return;
+    }
+    this._rejoining = true;
+    this._rejoinPending = false;
+    this._rejoinAttempts++;
+    this._resumeGraceUntil = Math.max(this._resumeGraceUntil || 0, Date.now() + RESUME_GRACE_MS);
+
+    const sb = getSupabase();
+    const ch = sb.channel(this.roomName, {
+      config: {
+        broadcast: { self: false, ack: false },
+        presence: { key: this.sid },
+      },
+    });
+    this._bindMatchEvents(ch);
+    ch.subscribe(async (status) => {
+      if (this._closed || this._matchEnded) {
+        try { sb.removeChannel(ch); } catch {}
+        this._rejoining = false;
+        return;
+      }
+      if (status === 'SUBSCRIBED') {
+        this.channel = ch;
+        this._rejoining = false;
+        this._rejoinAttempts = 0;
+        try { await ch.track(this.profile); } catch {}
+        this._sendHeartbeat();
+        this._broadcast('sync_req', { sid: this.sid, ep: this.hostEpoch });
+        if (this._terminalSnap) this._broadcast('end', { req: true, sid: this.sid });
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        this._rejoining = false;
+        if (this.channel === ch) this.channel = null;
+        try { sb.removeChannel(ch); } catch {}
+        if (!this._isVisible()) {
+          this._rejoinPending = true;
+        } else if (this._rejoinAttempts < 3) {
+          setTimeout(() => this._rejoinPlayingChannel(), 600 * this._rejoinAttempts);
+        } else {
+          this.onDisconnect?.('Lost connection to online room.');
+        }
+      }
     });
   }
 
@@ -622,6 +833,7 @@ export class OnlineSession {
     this.phase = 'playing';
     this.startsAt = Date.now();
     this.hostEpoch = 0;
+    this._resetMatchRuntime();
     clearInterval(this._lobbyTimer);
     this._seen.clear();
 
@@ -683,6 +895,7 @@ export class OnlineSession {
     this.mode = payload.mode === 'teams' ? 'teams' : 'ffa';
     this.hostSid = payload.hostSid || this.hostSid;
     this.hostEpoch = 0;
+    this._resetMatchRuntime();
     if (payload.teams) this.teams = { ...payload.teams };
     this._matchHumans = payload.humans.map((h) => ({
       sid: h.sid,
@@ -707,6 +920,29 @@ export class OnlineSession {
     cb?.('The match started just before you joined — press Quick Play again.');
   }
 
+  _resetMatchRuntime() {
+    this.endedEpoch = 0;
+    this._matchEnded = false;
+    this._finalResults = null;
+    this._endAcks.clear();
+    clearInterval(this._endResendTimer);
+    clearTimeout(this._endLeaveTimer);
+    clearTimeout(this._terminalEndTimer);
+    this._endResendTimer = null;
+    this._endLeaveTimer = null;
+    this._terminalEndTimer = null;
+    this._terminalSnap = null;
+    this._eatenIds.clear();
+    this._resumeGraceUntil = 0;
+    this._lastFrameAt = Date.now();
+    this._rejoinPending = false;
+    this._rejoining = false;
+    this._rejoinAttempts = 0;
+    this._lastHandoff = null;
+    this.lastSnap = null;
+    this._world = null;
+  }
+
   _startMatchTimers() {
     clearInterval(this._heartbeatTimer);
     this._heartbeatTimer = setInterval(() => this._sendHeartbeat(), MATCH_HEARTBEAT_MS);
@@ -723,6 +959,8 @@ export class OnlineSession {
       h: this.hostSid,
       ep: this.hostEpoch,
       hidden: !this._isVisible(),
+      active: this._isActiveTab(),
+      auth: this.isAuthoritativeHost,
     });
   }
 
@@ -732,11 +970,11 @@ export class OnlineSession {
     this._heard.set(sid, { at: Date.now(), hidden: isHidden });
   }
 
-  /** Visible, recently-heard humans in roster order (sorted by sid); includes self when visible. */
+  /** Visible, recently-heard humans in roster order (sorted by sid); includes self when active. */
   _candidates() {
     const now = Date.now();
     const out = [];
-    if (this._isVisible()) out.push(this.sid);
+    if (this._isActiveTab()) out.push(this.sid);
     for (const h of this._matchHumans || []) {
       if (h.sid === this.sid) continue;
       const info = this._heard.get(h.sid);
@@ -761,9 +999,13 @@ export class OnlineSession {
     this._lastHostAt = Date.now();
     this._armed = true;
     // Stepping down always clears pause so a client can follow the new host.
-    // Gaining host while hidden stays paused until a visible author resumes.
+    // Gaining host while hidden/throttled stays paused until an active tab resumes.
     if (sid === this.sid) {
-      if (this._isVisible() && Date.now() >= (this._resumeGraceUntil || 0)) this._setPaused(false);
+      if (!this._isActiveTab()) {
+        this._setPaused(true);
+      } else if (Date.now() >= (this._resumeGraceUntil || 0)) {
+        this._setPaused(false);
+      }
     } else {
       this._setPaused(false);
       this._resumeGraceUntil = 0;
@@ -795,10 +1037,25 @@ export class OnlineSession {
   _transferHost(next, why = 'handoff') {
     if (!next || next === this.sid) return false;
     const ep = this.hostEpoch + 1;
+    let payload;
     if (this._world) {
-      this._broadcast('handoff', { ...this._buildSnap(this._world), from: this.sid, to: next, ep });
+      payload = {
+        ...this._buildSnap(this._world, { includeEaten: true }),
+        from: this.sid,
+        to: next,
+        ep,
+      };
+    } else if (this.lastSnap && Array.isArray(this.lastSnap.holes)) {
+      // Forward the latest live snapshot if we were still loading when hidden again.
+      payload = {
+        ...this.lastSnap,
+        eaten: Array.from(this._eatenIds),
+        from: this.sid,
+        to: next,
+        ep,
+      };
     } else {
-      this._broadcast('handoff', {
+      payload = {
         from: this.sid,
         to: next,
         ep,
@@ -806,8 +1063,10 @@ export class OnlineSession {
         matchId: this.matchId,
         seed: this.seed,
         h: this.sid,
-      });
+      };
     }
+    this._lastHandoff = payload;
+    this._broadcast('handoff', payload);
     this._adopt(next, ep, why);
     return true;
   }
@@ -821,8 +1080,8 @@ export class OnlineSession {
 
   /** Visible candidate with no live host: claim so loading/countdown matches survive a tab-away. */
   claimIfCandidate() {
-    if (this._closed || this.phase !== 'playing' || this.isHost) return false;
-    if (!this._isVisible()) return false;
+    if (this._closed || this._matchEnded || this.phase !== 'playing' || this.isHost) return false;
+    if (!this._isActiveTab()) return false;
     if (Date.now() < (this._resumeGraceUntil || 0)) return false;
     const cands = this._candidates();
     if (cands[0] !== this.sid) return false;
@@ -831,13 +1090,16 @@ export class OnlineSession {
   }
 
   /**
-   * Hidden designated host: prefer a visible peer; otherwise yield to the roster target with full
-   * state so a waking tab is not left authoring a stale epoch. If we are alone, just pause.
-   * Election re-entry (already hidden, timer tick) only transfers to *visible* peers so two hidden
-   * tabs do not bounce authority forever.
+   * Hidden/throttled designated host: prefer a visible peer; otherwise yield to the roster target
+   * with full state so a waking tab is not left authoring a stale epoch. Never transfer during
+   * resume grace (local state may still be stale).
    */
   _handOffOrPause({ forceRosterYield = false } = {}) {
-    if (!this.isHost) return;
+    if (!this.isHost || this._matchEnded) return;
+    if (Date.now() < (this._resumeGraceUntil || 0)) {
+      this._setPaused(true);
+      return;
+    }
     const visibleOthers = this._candidates().filter((s) => s !== this.sid);
     let next = visibleOthers[0] || null;
     if (!next && forceRosterYield) next = this._rosterYieldTarget();
@@ -849,12 +1111,12 @@ export class OnlineSession {
   }
 
   _electionTick() {
-    if (this._closed || !this.channel || this.phase !== 'playing') return;
+    if (this._closed || this._matchEnded || !this.channel || this.phase !== 'playing') return;
     const now = Date.now();
     if (this.isHost) {
       this._lastElectionTick = now;
-      if (!this._isVisible()) {
-        // Timer path: only hand to someone we can see as visible (no hidden↔hidden bounce).
+      if (!this._isActiveTab()) {
+        // Timer path: only hand to someone we can see as active (no hidden↔hidden bounce).
         this._handOffOrPause({ forceRosterYield: false });
       } else if (now >= (this._resumeGraceUntil || 0) && this._paused) {
         this._setPaused(false);
@@ -886,13 +1148,19 @@ export class OnlineSession {
    * - Becoming visible: resume grace — listen for higher-epoch / other-host snaps before authoring.
    */
   onVisibilityChange() {
-    if (this._closed || this.phase !== 'playing') return;
+    if (this._closed || this._matchEnded || this.phase !== 'playing') return;
     if (!this._isVisible()) {
       if (this.isHost) this._handOffOrPause({ forceRosterYield: true });
       this._sendHeartbeat();
       return;
     }
+    this._lastFrameAt = Date.now();
     this._resumeGraceUntil = Date.now() + RESUME_GRACE_MS;
+    if (this._rejoinPending) {
+      this._rejoinPlayingChannel();
+    } else {
+      this._broadcast('sync_req', { sid: this.sid, ep: this.hostEpoch });
+    }
     this._electionTick();
     this._sendHeartbeat();
   }
@@ -941,7 +1209,7 @@ export class OnlineSession {
     };
   }
 
-  _buildSnap(world) {
+  _buildSnap(world, { includeEaten = false } = {}) {
     const holes = world.holes.map((h) => [
       h.id,
       h.sid || '',
@@ -969,7 +1237,7 @@ export class OnlineSession {
       p.alive ? 1 : 0,
     ]);
 
-    return {
+    const snap = {
       t: Math.round(world.time * 100) / 100,
       left: Math.round(world.timeLeft * 100) / 100,
       run: world.running ? 1 : 0,
@@ -980,6 +1248,14 @@ export class OnlineSession {
       falls,
       pickups,
     };
+    if (includeEaten) {
+      const eaten = new Set(this._eatenIds);
+      if (Array.isArray(world._netAllEaten)) {
+        for (let i = 0; i < world._netAllEaten.length; i++) eaten.add(world._netAllEaten[i]);
+      }
+      if (eaten.size) snap.eaten = Array.from(eaten);
+    }
+    return snap;
   }
 
   /** Host: called each frame; broadcasts ~15 Hz world snapshots to clients. */
@@ -1016,33 +1292,75 @@ export class OnlineSession {
   }
 
   /**
-   * Graceful match end: broadcast final scores so clients can show the results
-   * podium + earn coins, then tear down the channel shortly after.
+   * Graceful match end: broadcast final scores with retry/ack so throttled or waking followers
+   * reliably receive the authoritative results before the channel closes.
    */
   endMatch(results) {
     // Only the current-epoch author may publish final standings — blocks split-brain podiums.
     if (this.channel && !this._closed && this.isAuthoritativeHost) {
+      this._matchEnded = true;
       this.endedEpoch = this.hostEpoch;
-      try {
-        this.channel.send({
-          type: 'broadcast',
-          event: 'end',
-          payload: {
-            reason: 'Match finished.',
-            results: results || null,
-            ep: this.hostEpoch,
-            h: this.sid,
-          },
-        });
-      } catch {}
-      // Brief delay so the results payload can leave before we drop the channel.
+      this._endAcks.clear();
+      this._finalResults = {
+        reason: 'Match finished.',
+        results: results || null,
+        ep: this.hostEpoch,
+        h: this.sid,
+      };
+      this._broadcast('end', this._finalResults);
+      const others = (this._matchHumans || []).filter((h) => h.sid && h.sid !== this.sid);
       const ch = this.channel;
-      setTimeout(() => {
+      if (!others.length) {
+        this._endLeaveTimer = setTimeout(() => {
+          if (this.channel === ch) this.leave();
+        }, 180);
+        return;
+      }
+      clearInterval(this._endResendTimer);
+      clearTimeout(this._endLeaveTimer);
+      let pulses = 0;
+      this._endResendTimer = setInterval(() => {
+        pulses++;
+        if (this._closed || this.channel !== ch || pulses >= 6) {
+          clearInterval(this._endResendTimer);
+          this._endResendTimer = null;
+          return;
+        }
+        this._broadcast('end', this._finalResults);
+      }, 350);
+      this._endLeaveTimer = setTimeout(() => {
         if (this.channel === ch) this.leave();
-      }, 180);
+      }, 3200);
       return;
     }
     this.leave();
+  }
+
+  _maybeFinishEndTeardown() {
+    if (!this._matchEnded || this._closed) return;
+    const others = (this._matchHumans || []).filter((h) => h.sid && h.sid !== this.sid);
+    if (others.every((h) => this._endAcks.has(h.sid))) {
+      const ch = this.channel;
+      clearInterval(this._endResendTimer);
+      clearTimeout(this._endLeaveTimer);
+      this._endResendTimer = null;
+      this._endLeaveTimer = setTimeout(() => {
+        if (this.channel === ch) this.leave();
+      }, 150);
+    }
+  }
+
+  /** Brief delay before leave so an outbound end-ack can flush on the socket. */
+  leaveSoon(ms = 150) {
+    const ch = this.channel;
+    if (!ch || this._closed) {
+      this.leave();
+      return;
+    }
+    clearTimeout(this._endLeaveTimer);
+    this._endLeaveTimer = setTimeout(() => {
+      if (this.channel === ch) this.leave();
+    }, ms);
   }
 
   /** Tell peers why this session is ending, then leave. */
@@ -1066,11 +1384,17 @@ export class OnlineSession {
     clearInterval(this._heartbeatTimer);
     clearInterval(this._electionTimer);
     clearInterval(this._startPulseTimer);
+    clearInterval(this._endResendTimer);
+    clearTimeout(this._endLeaveTimer);
+    clearTimeout(this._terminalEndTimer);
     this._lobbyTimer = null;
     this._presencePulse = null;
     this._heartbeatTimer = null;
     this._electionTimer = null;
     this._startPulseTimer = null;
+    this._endResendTimer = null;
+    this._endLeaveTimer = null;
+    this._terminalEndTimer = null;
     if (this.channel) {
       try {
         const sb = getSupabase();
@@ -1096,6 +1420,16 @@ export class OnlineSession {
     this._world = null;
     this._lastElectionTick = 0;
     this._resumeGraceUntil = 0;
+    this._lastFrameAt = 0;
+    this._eatenIds.clear();
+    this._matchEnded = false;
+    this._finalResults = null;
+    this._endAcks.clear();
+    this._terminalSnap = null;
+    this._rejoinPending = false;
+    this._rejoining = false;
+    this._rejoinAttempts = 0;
+    this._lastHandoff = null;
     this.remoteInputs.clear();
     this.lastSnap = null;
     this._setPaused(false);

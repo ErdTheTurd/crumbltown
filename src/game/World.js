@@ -130,6 +130,7 @@ export class World {
     this.objectByIdMap = new Map();
     this._netFallDelta = [];
     this._netAllEaten = [];
+    this._netEatenSet = new Set();
   }
 
   /**
@@ -150,6 +151,7 @@ export class World {
     this.objectByIdMap.clear();
     this._netFallDelta.length = 0;
     this._netAllEaten.length = 0;
+    this._netEatenSet.clear();
     this.falling.length = 0;
     this.wobbling.length = 0;
     this.holes.length = 0;
@@ -203,6 +205,7 @@ export class World {
     this.particles.clear();
     this._netFallDelta.length = 0;
     this._netAllEaten.length = 0;
+    this._netEatenSet.clear();
     this.falling.length = 0;
     this.wobbling.length = 0;
     this.holes.length = 0;
@@ -1979,6 +1982,10 @@ export class World {
       }
     }
 
+    if (Array.isArray(snap.eaten) && snap.eaten.length) {
+      this.applyEatenIds(snap.eaten);
+    }
+
     if (Array.isArray(snap.falls)) {
       for (let i = 0; i < snap.falls.length; i++) {
         const row = snap.falls[i];
@@ -2613,7 +2620,7 @@ export class World {
       this.wobbling.push(obj);
       if (this.online && !this.isClient) {
         this._netFallDelta.push([obj.id, hole.id, 0]);
-        this._netAllEaten.push(obj.id);
+        this._recordEaten(obj.id);
       }
       return;
     }
@@ -2621,7 +2628,7 @@ export class World {
     this.wobbling.push(obj);
     if (this.online && !this.isClient) {
       this._netFallDelta.push([obj.id, hole.id, 0]);
-      this._netAllEaten.push(obj.id);
+      this._recordEaten(obj.id);
     }
     this.particles.dust(obj.x, obj.y, Math.min(obj.radius, 28), 2);
   }
@@ -2645,7 +2652,34 @@ export class World {
     if (hole && hole.isPlayer && this.sfx) this.sfx.gulp(obj.radius * 0.85);
     if (this.online && !this.isClient) {
       this._netFallDelta.push([obj.id, hole.id, 1]);
-      this._netAllEaten.push(obj.id);
+      this._recordEaten(obj.id);
+    }
+  }
+
+  _recordEaten(id) {
+    if (id == null || this._netEatenSet.has(id)) return;
+    this._netEatenSet.add(id);
+    this._netAllEaten.push(id);
+  }
+
+  /** Remove objects already consumed by a previous host so a promoted host never re-eats them. */
+  applyEatenIds(ids) {
+    if (!ids) return;
+    for (const id of ids) {
+      this._recordEaten(id);
+      const obj = this.objectById(id);
+      if (!obj || !obj.alive) continue;
+      const wi = this.wobbling.indexOf(obj);
+      if (wi >= 0) {
+        this.wobbling[wi] = this.wobbling[this.wobbling.length - 1];
+        this.wobbling.pop();
+      }
+      const fi = this.falling.indexOf(obj);
+      if (fi >= 0) {
+        this.falling[fi] = this.falling[this.falling.length - 1];
+        this.falling.pop();
+      }
+      this._removeObject(obj);
     }
   }
 
@@ -2668,6 +2702,7 @@ export class World {
 
   /** Online client hook: mirror a host-confirmed prop tip or straight drop locally. */
   triggerRemoteFall(objId, holeId, mode = 0) {
+    this._recordEaten(objId);
     const obj = this.objectById(objId);
     if (!obj || !obj.alive || obj.state === 'tipping' || obj.state === 'falling' || obj.state === 'gone') return;
     const hole = this.holeById(holeId) || this.player;
