@@ -2820,7 +2820,7 @@ export class World {
 
       // Inner pit wall containment: once below ground, the hole's moving wall nudges
       // the falling body inward rather than letting it clip through solid earth.
-      if (o.fallZ > 3) {
+      if (o.fallZ > 3 && !straight) {
         const wallR = Math.max(2, h.radius - Math.min(o.radius * 0.38, h.radius * 0.62));
         const dx = o.x - h.x;
         const dy = o.y - h.y;
@@ -2854,6 +2854,7 @@ export class World {
         for (let j = i + 1; j < cap; j++) {
           const b = list[j];
           if (a.wobbleHole !== b.wobbleHole) continue;
+          if (a.dropMode === 'straight' || b.dropMode === 'straight') continue;
           const dz = Math.abs(a.fallZ - b.fallZ);
           const zBand = Math.max(16, (a.radius + b.radius) * 0.65);
           if (dz > zBand) continue;

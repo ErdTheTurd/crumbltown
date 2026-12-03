@@ -51,6 +51,7 @@ export class WorldObject {
     this.tipTargetAngle = 0;
 
     // Rigid-body tip-and-drop state (zero horizontal suction!)
+    this._earlyGulp = false;
     this.dropMode = 'tip'; // 'tip' | 'straight'
     this.fallDepth = 0; // normalized 0..1 depth into pit for clip/sort/darkness
     this.fallZ = 0; // vertical drop distance below ground (world units)
@@ -109,6 +110,7 @@ export class WorldObject {
     this.tipCommitDur = 0.32;
     this.tipTargetAngle = 0;
     this.dropMode = 'tip';
+    this._earlyGulp = false;
     this.fallDepth = 0;
     this.fallZ = 0;
     this.vz = 0;
