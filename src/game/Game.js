@@ -11,7 +11,6 @@ import { powerIconSvg } from './ui/powerIcons.js';
 import { CoinReport } from './ui/CoinReport.js';
 import { Shop } from './ui/Shop.js';
 import { OnlineSession } from '../net/onlineSession.js';
-
 export class Game {
   constructor() {
     this.canvas = document.getElementById('game');
@@ -142,10 +141,22 @@ export class Game {
       }
     };
     this.online.onMatchStart = (cfg) => this._startOnlineMatch(cfg);
-    this.online.onSnapshot = (snap) => {
-      if (!this.world.isClient) return;
+    this.online.onRoleChange = (info) => this._onRoleChange(info);
+    this.online.onPauseChange = (paused) => this._onPauseChange(paused);
+    this.online.onReject = (msg) => this._returnToTitleWithNotice(msg);
+    this.online.onSnapshot = (snap, roster) => {
+      // Apply while still a client, or when a handoff is installing full state onto the incoming host.
+      if (!this.world.isClient && !(snap && snap.to && snap.to === this.online.sid)) return;
       this._clientGotSnap = true;
-      this.world.applyHostSnapshot(snap);
+      this._lastClientSnapAt = performance.now();
+      if (this._syncWatch) {
+        clearTimeout(this._syncWatch);
+        this._syncWatch = null;
+      }
+      const wasClient = this.world.isClient;
+      if (!wasClient) this.world.isClient = true;
+      this.world.applyHostSnapshot(snap, roster || (this._matchCfg && this._matchCfg.humans));
+      if (!wasClient) this.world.isClient = false;
       if (this.state === 'countdown' && snap.run === 1) {
         this._countdown = 0;
       }
@@ -255,8 +266,80 @@ export class Game {
     }
 
     this._loop = this._loop.bind(this);
+    this._onVisibility = this._onVisibility.bind(this);
     this.last = performance.now();
     this.raf = requestAnimationFrame(this._loop);
+    document.addEventListener('visibilitychange', this._onVisibility);
+  }
+
+  /**
+   * A hidden host hands the live match to a visible human (or the match pauses). Chrome throttles
+   * hidden tabs, so no sim runs in the background; authority moves instead.
+   */
+  _onVisibility() {
+    if (this.online) this.online.onVisibilityChange();
+  }
+
+  _onRoleChange({ isHost }) {
+    const world = this.world;
+    if (this._matchCfg) this._matchCfg.isHost = !!isHost;
+    if (!world || !world.online) {
+      // World not built yet (loading): still clear sync watch so we don't drop while hosting.
+      if (isHost) {
+        this._clientGotSnap = true;
+        this._clearSyncWatch();
+        this._clearSnapGrace();
+      }
+      this._setPauseNotice(false);
+      return;
+    }
+    world.isClient = !isHost;
+    if (isHost) {
+      // Snapshots only carry network targets for remote holes; snap live positions before simulating.
+      for (const h of world.holes) {
+        if (!h._netInit) continue;
+        h.x = h._netX;
+        h.y = h._netY;
+        h.radius = h._netR;
+        h.targetRadius = h._netTR;
+      }
+      this.online.attachWorld(world);
+      this._clientGotSnap = true;
+      this._clearSyncWatch();
+      this._clearSnapGrace();
+    } else {
+      // Next snap hard-applies transform so a returning host keeps size/score/place.
+      for (const h of world.holes) h._netInit = false;
+      if (this.online.lastSnap) {
+        world.isClient = true;
+        this.world.applyHostSnapshot(
+          this.online.lastSnap,
+          this._matchCfg && this._matchCfg.humans,
+        );
+      }
+      this._clientGotSnap = true;
+      this._lastClientSnapAt = performance.now();
+    }
+    this._setPauseNotice(false);
+  }
+
+  _onPauseChange(paused) {
+    if (this.state !== 'playing' && this.state !== 'countdown') return;
+    this._setPauseNotice(paused);
+  }
+
+  _setPauseNotice(paused) {
+    if (!this.el.pickupToast) return;
+    if (paused) {
+      this._toastText = 'Match paused — no one is watching. It resumes when a player returns.';
+      this._toastUntil = performance.now() + 1e9;
+      this.el.pickupToast.textContent = this._toastText;
+      this.el.pickupToast.classList.remove('hidden');
+    } else if (this._toastUntil > performance.now() + 1e8) {
+      this._toastUntil = 0;
+      this.el.pickupToast.classList.add('hidden');
+      this.el.pickupToast.textContent = '';
+    }
   }
 
   _setNetMode(mode) {
@@ -458,6 +541,14 @@ export class Game {
       clearTimeout(this._syncWatch);
       this._syncWatch = null;
     }
+    this._clearSnapGrace();
+  }
+
+  _clearSnapGrace() {
+    if (this._snapGrace) {
+      clearInterval(this._snapGrace);
+      this._snapGrace = null;
+    }
   }
 
   toTitle() {
@@ -638,15 +729,58 @@ export class Game {
     );
 
     // Clients must receive a host snapshot soon; otherwise bail with a clear message.
+    // Generous window so a briefly-backgrounded host (Chrome timer throttle) can recover.
     if (!cfg.isHost) {
-      this._syncWatch = setTimeout(() => {
-        if (this._clientGotSnap) return;
-        if (this.state !== 'loading' && this.state !== 'countdown' && this.state !== 'playing') return;
-        this._returnToTitleWithNotice(
-          'Couldn’t sync with the host — back at the title screen. Try Quick Play again.',
-        );
-      }, 12000);
+      this._lastClientSnapAt = 0;
+      this._armSyncWatch();
+      // Mid-match grace: a stalled match is handed to a visible player by the online session.
+      // Only a visible tab gives up, so a paused match waits for someone to return.
+      this._clearSnapGrace();
+      this._snapGrace = setInterval(() => {
+        if (!this.world.isClient) return;
+        if (this.state !== 'playing' && this.state !== 'countdown') return;
+        if (document.hidden || !this._clientGotSnap || !this._lastClientSnapAt) return;
+        const stall = performance.now() - this._lastClientSnapAt;
+        if (stall > 22000) {
+          this._clearSnapGrace();
+          this._returnToTitleWithNotice(
+            'Lost contact with the host — back at the title screen. Try Quick Play again.',
+          );
+        }
+      }, 2000);
     }
+  }
+
+  _armSyncWatch() {
+    if (this._syncWatch) clearTimeout(this._syncWatch);
+    this._syncWatch = setTimeout(() => {
+      this._syncWatch = null;
+      if (this._clientGotSnap || (this.online && this.online.isHost)) return;
+      if (this.state !== 'loading' && this.state !== 'countdown' && this.state !== 'playing') return;
+      if (document.hidden) {
+        this._armSyncWatch();
+        return;
+      }
+      // Visible human: take over instead of dropping to the title. Start already carried seed+roster.
+      if (this.online && this.online.phase === 'playing') {
+        this.online.claimIfCandidate();
+        if (this.online.isHost) {
+          this._clientGotSnap = true;
+          if (this._matchCfg) this._matchCfg.isHost = true;
+          if (this.world && this.world.online) {
+            this.world.isClient = false;
+            this.online.attachWorld(this.world);
+          }
+          return;
+        }
+        // Another visible human should host — wait rather than abandon.
+        this._armSyncWatch();
+        return;
+      }
+      this._returnToTitleWithNotice(
+        'Couldn’t sync with the host — back at the title screen. Try Quick Play again.',
+      );
+    }, 28000);
   }
 
   _beginOfflineRound(fallbackToast = '') {
@@ -694,6 +828,8 @@ export class Game {
       this.el.teamScores.classList.toggle('hidden', this.world.mode !== 'teams');
     }
     this.state = 'countdown';
+    // Countdown handoffs need the world even before the first playing snap.
+    if (this.world && this.world.online && this.online) this.online.attachWorld(this.world);
     this._countdown = this._matchCfg ? 1.85 : 3.15;
     if (this._pendingFallbackToast && this.el.pickupToast) {
       this._toastText = this._pendingFallbackToast;
@@ -831,17 +967,25 @@ export class Game {
   _loop(now) {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
+    this._stepFrame(now, dt, true);
+    this.raf = requestAnimationFrame(this._loop);
+  }
 
+  /**
+   * Shared sim/render step for rAF (visible) and Worker clock (hidden host).
+   * @param {number} now
+   * @param {number} dt
+   * @param {boolean} draw
+   */
+  _stepFrame(now, dt, draw) {
     if (this.state === 'title' || this.state === 'shop') {
-      // Lightweight storybook backdrop only — rock-solid 60 FPS on title and shop.
-      this.renderer.drawBackdrop(dt);
+      if (draw) this.renderer.drawBackdrop(dt);
     } else if (this.state === 'lobby') {
-      this.renderer.drawBackdrop(dt);
+      if (draw) this.renderer.drawBackdrop(dt);
       // Spend a few ms per frame pre-building the seeded city so match load stays snappy.
-      this._stepLobbyPrebuild(5.5);
+      this._stepLobbyPrebuild(draw ? 5.5 : 12);
     } else if (this.state === 'loading') {
-      // Draw lightweight loading backdrop (never the un-warmed 20k-object city!).
-      this.renderer.drawBackdrop(dt);
+      if (draw) this.renderer.drawBackdrop(dt);
       if (this._loadPhase === 0) {
         // Phase 0: let the loading card paint on screen first, then build world on next tick.
         this._loadPhase = 1;
@@ -852,6 +996,9 @@ export class Game {
           (this.world.cityPrepared && this._lobbyPrebuildSeed && this._matchCfg && this._lobbyPrebuildSeed === this._matchCfg.seed);
         if (this._matchCfg) {
           const cfg = this._matchCfg;
+          // Use live host role — a client may have claimed during loading after the host tabbed away.
+          const amHost = !!(this.online && this.online.isHost);
+          cfg.isHost = amHost;
           const humans = (cfg.humans || []).map((m) => ({
             ...m,
             isLocal: m.sid === cfg.localSid,
@@ -866,7 +1013,7 @@ export class Game {
           if (this.world.cityPrepared && this.world.seed === cfg.seed) {
             this.world.finalizeRound(this._pendingName, null, {
               online: true,
-              isClient: !cfg.isHost,
+              isClient: !amHost,
               mode: cfg.mode,
               humans,
               seed: cfg.seed,
@@ -874,7 +1021,7 @@ export class Game {
           } else {
             this.world.start(this._pendingName, cfg.seed, null, {
               online: true,
-              isClient: !cfg.isHost,
+              isClient: !amHost,
               mode: cfg.mode,
               humans,
             });
@@ -885,6 +1032,7 @@ export class Game {
             const hm = humans.find((m) => m.sid === h.sid);
             if (hm) h.cosmetics = { skin: hm.skin || 'classic', rim: hm.rim || 'classic', trail: hm.trail || 'none' };
           }
+          if (amHost) this.online.attachWorld(this.world);
         } else {
           this.world.start(this._pendingName, undefined, this._activeMods);
           if (this.world.player) this.world.player.cosmetics = this.profile.cosmetics();
@@ -897,7 +1045,7 @@ export class Game {
         this._setLoadingProgress(hadLobbyWarm ? 0.55 : 0.16, hadLobbyWarm ? 'Laying the streets…' : 'Drawing the town…');
       } else {
         // Larger budget when lobby already did the heavy sprite work.
-        const budget = this._loadWasPrewarmed ? 10 : 7;
+        const budget = this._loadWasPrewarmed ? (draw ? 10 : 18) : (draw ? 7 : 14);
         const res = this.renderer.stepPrewarm(budget);
         const base = this._loadWasPrewarmed ? 0.55 : 0.16;
         const span = this._loadWasPrewarmed ? 0.45 : 0.84;
@@ -915,7 +1063,7 @@ export class Game {
         this._calloutHtml = text;
         this.el.callout.textContent = text;
         this.el.callout.classList.remove('hidden');
-        if (n > 0) this.sfx.ui();
+        if (n > 0 && draw) this.sfx.ui();
       }
       if (this._countdown <= 0) {
         this.state = 'playing';
@@ -926,15 +1074,21 @@ export class Game {
           this.el.callout.textContent = '';
         }
         this._updatePowerups();
+        // Immediate snap so clients that finished countdown don't sit on a stale run=0 frame.
+        if (this.world.online && this.online.isHost) {
+          try {
+            this.online.tickHost(1, this.world);
+          } catch {}
+        }
       }
-      this.renderer.draw(this.world, dt, null);
+      if (draw) this.renderer.draw(this.world, dt, null);
     } else if (this.state === 'playing') {
       if (this.world.online && this.world.isClient) {
         const steer = this.input.getSteer(this.renderer.camera);
         this.online.tickClientInput(dt, steer);
-        this.world.step(dt);
+        if (!this.online.paused) this.world.step(dt);
       } else {
-        this.input.applyToHole(this.world.player, this.renderer.camera);
+        if (draw) this.input.applyToHole(this.world.player, this.renderer.camera);
         if (this.world.online && this.online.isHost) {
           // Apply remote human steering inputs from clients.
           const nowMs = Date.now();
@@ -948,7 +1102,7 @@ export class Game {
             }
           }
         }
-        this.world.step(dt);
+        if (!(this.world.online && this.online.paused)) this.world.step(dt);
         if (this.world.online && this.online.isHost) {
           this.online.tickHost(dt, this.world);
         }
@@ -959,13 +1113,12 @@ export class Game {
         this._updateHud();
       }
       if (!this.world.running) this.endRound();
-      this.renderer.draw(this.world, dt, this.state === 'playing' ? this.input : null);
+      if (draw) this.renderer.draw(this.world, dt, this.state === 'playing' ? this.input : null);
     } else if (this.state === 'results') {
-      // Keep the finished city calmly drawn behind the results card.
-      this.renderer.draw(this.world, dt, null);
+      if (draw) this.renderer.draw(this.world, dt, null);
     }
 
-    if (this.showFps) {
+    if (draw && this.showFps) {
       this._fpsT -= dt;
       if (this._fpsT <= 0) {
         this._fpsT = 0.25;
@@ -973,8 +1126,6 @@ export class Game {
         this.el.fps.textContent = `${r.fps} fps · ${r.frameMs.toFixed(1)}ms · ${r.stats.sprites}/${r.stats.objects}`;
       }
     }
-
-    this.raf = requestAnimationFrame(this._loop);
   }
 
   _showPickupToast(type) {

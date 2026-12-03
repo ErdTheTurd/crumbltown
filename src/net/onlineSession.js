@@ -7,8 +7,16 @@ import {
   ROOM_CAPACITY,
   ROOM_POOL_SIZE,
   JOIN_TIMEOUT_MS,
+  JOIN_SETTLE_MS,
   LOBBY_MS,
   LOBBY_REBROADCAST_MS,
+  LOBBY_SEEN_TTL_MS,
+  START_WATCHDOG_MS,
+  START_REQUEST_MS,
+  MATCH_HEARTBEAT_MS,
+  HOST_SILENCE_MS,
+  ELECTION_TICK_MS,
+  PEER_LIVE_MS,
   NET,
 } from './config.ts';
 
@@ -58,6 +66,9 @@ export function disambiguateNames(members) {
   });
 }
 
+const byJoinOrder = (a, b) =>
+  (a.joinedAt - b.joinedAt) || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0);
+
 export class OnlineSession {
   constructor() {
     this.sid = makeSid();
@@ -68,6 +79,7 @@ export class OnlineSession {
     this.mode = 'ffa'; // 'ffa' | 'teams'
     this.phase = 'idle'; // 'idle' | 'joining' | 'lobby' | 'playing'
     this.hostSid = null;
+    this.hostEpoch = 0; // bumps on every host change during a match; higher epoch wins
     this.seed = 0;
     this.matchId = '';
     this.startsAt = 0;
@@ -75,14 +87,27 @@ export class OnlineSession {
     this.members = []; // [{ sid, name, joinedAt, skin, rim, trail, team }]
     this.remoteInputs = new Map(); // sid -> { tx, ty, hasTarget, dx, dy, at }
     this.lastSnap = null;
+    this.profile = null;
     this._lobbyTimer = null;
-    this._startRetryTimer = null;
     this._presencePulse = null;
+    this._heartbeatTimer = null;
+    this._electionTimer = null;
+    this._startPulseTimer = null;
     this._snapAcc = 0;
     this._inputAcc = 0;
     this._lastSentInput = null;
     this._closed = false;
     this._matchHumans = null; // locked roster from start handshake
+    this._startPayload = null;
+    this._startAcks = new Set();
+    this._seen = new Map(); // host only: lobby sid -> { profile, at } from client hellos
+    this._heard = new Map(); // match: sid -> { at, hidden } from heartbeats and inputs
+    this._lastHostAt = 0;
+    this._armed = false; // elections only after the live simulation has been seen once
+    this._paused = false;
+    this._world = null;
+    this._lastElectionTick = 0;
+    this._lastStartRequest = 0;
 
     // Callbacks wired by Game
     this.onLobbyUpdate = null;
@@ -90,14 +115,32 @@ export class OnlineSession {
     this.onSnapshot = null;
     this.onMatchEnd = null; // graceful end with results → show podium
     this.onDisconnect = null;
+    this.onRoleChange = null; // ({ isHost, why }) when this tab gains or loses match authority
+    this.onPauseChange = null; // (paused) when no human is visible to run the match
+    this.onReject = null; // (message) when the match began without this player
   }
 
   get isHost() {
     return this.hostSid === this.sid;
   }
 
+  get paused() {
+    return this._paused;
+  }
+
   get connected() {
     return !!this.channel && !this._closed && (this.phase === 'lobby' || this.phase === 'playing');
+  }
+
+  _isVisible() {
+    return typeof document === 'undefined' || !document.hidden;
+  }
+
+  _broadcast(event, payload) {
+    if (!this.channel || this._closed) return;
+    try {
+      this.channel.send({ type: 'broadcast', event, payload });
+    } catch {}
   }
 
   async join({ nickname = 'Player', mode = 'ffa', skin = 'classic', rim = 'classic', trail = 'none', roomStart = null } = {}) {
@@ -198,6 +241,7 @@ export class OnlineSession {
         }
         this._startLobbyLoop();
         this._startPresencePulse();
+        if (!this.isHost) this._sendHello();
         resolve(true);
       };
 
@@ -218,25 +262,44 @@ export class OnlineSession {
         }
       });
 
-      // Dedicated start handshake carries the locked human roster + seed.
+      ch.on('broadcast', { event: 'hello' }, ({ payload }) => {
+        if (this.channel !== ch || !this.isHost || this.phase !== 'lobby' || !payload || !payload.sid) return;
+        const known = this.members.some((m) => m.sid === payload.sid);
+        this._seen.set(payload.sid, {
+          profile: {
+            sid: payload.sid,
+            name: sanitizeNick(payload.name),
+            joinedAt: Number(payload.joinedAt) || Date.now(),
+            skin: payload.skin || 'classic',
+            rim: payload.rim || 'classic',
+            trail: payload.trail || 'none',
+          },
+          at: Date.now(),
+        });
+        if (!known) this._syncPresence();
+      });
+
+      // Dedicated start handshake: pulses, acks, late-join requests, and rejects.
       ch.on('broadcast', { event: 'start' }, ({ payload }) => {
         if (this.channel !== ch || !payload) return;
-        if (this.isHost && payload.needResync && this.phase === 'playing' && this._matchHumans) {
-          // Client missed the first pulses — resend the locked roster.
-          this._sendStart({
-            from: this.sid,
-            matchId: this.matchId,
-            seed: this.seed,
-            mode: this.mode,
-            hostSid: this.hostSid,
-            teams: { ...this.teams },
-            humans: this._matchHumans,
-          });
+        if (payload.ack) {
+          if (this.isHost && payload.matchId === this.matchId && payload.sid) this._startAcks.add(payload.sid);
           return;
         }
-        if (this.isHost && this.phase === 'lobby' && payload.from && payload.from !== this.sid) {
-          // Non-host requested an early start.
-          this._beginMatchAsHost();
+        if (payload.to && payload.to !== this.sid) return;
+        if (payload.reject) {
+          if (payload.to === this.sid && !this.isHost) this._rejectLate();
+          return;
+        }
+        if (payload.want) {
+          if (!this.isHost) return;
+          if (this.phase === 'lobby') {
+            this._beginMatchAsHost();
+          } else if (this.phase === 'playing' && this._startPayload) {
+            const inRoster = !!this._matchHumans && this._matchHumans.some((h) => h.sid === payload.from);
+            if (inRoster) this._sendStart(this._startPayload);
+            else this._sendStart({ to: payload.from, reject: 'late' });
+          }
           return;
         }
         if (!this.isHost && this.phase === 'lobby') {
@@ -254,14 +317,55 @@ export class OnlineSession {
             dy: payload.dy || 0,
             at: Date.now(),
           });
+          this._noteHeard(payload.sid);
+        }
+      });
+
+      ch.on('broadcast', { event: 'hb' }, ({ payload }) => {
+        if (this.channel !== ch || !payload || !payload.sid || this._closed) return;
+        this._noteHeard(payload.sid, payload.hidden);
+        if (this.phase !== 'playing' || payload.h !== payload.sid) return;
+        const ep = Number(payload.ep) || 0;
+        if (!this._acceptHost(payload.sid, ep)) return;
+        if (payload.sid !== this.hostSid || ep !== this.hostEpoch) {
+          this._adopt(payload.sid, ep, 'heartbeat');
+        } else {
+          this._lastHostAt = Date.now();
         }
       });
 
       ch.on('broadcast', { event: 'snap' }, ({ payload }) => {
-        if (this.channel === ch && !this.isHost && payload) {
-          this.lastSnap = payload;
-          this.onSnapshot?.(payload);
+        if (this.channel !== ch || !payload || this._closed) return;
+        if (payload.h) {
+          const ep = Number(payload.ep) || 0;
+          if (!this._acceptHost(payload.h, ep)) return;
+          if (payload.h !== this.hostSid || ep !== this.hostEpoch) {
+            this._adopt(payload.h, ep, 'snap');
+          }
+          this._lastHostAt = Date.now();
+          this._armed = true;
         }
+        if (this.isHost) return;
+        this.lastSnap = payload;
+        this.onSnapshot?.(payload, this._matchHumans);
+      });
+
+      ch.on('broadcast', { event: 'handoff' }, ({ payload }) => {
+        if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed) return;
+        const ep = Number(payload.ep) || 0;
+        if (!payload.to || !this._acceptHost(payload.to, ep)) return;
+        // Apply full hole state before adopting so a new host inherits scores/sizes.
+        if (!payload.pre && Array.isArray(payload.holes)) {
+          this.lastSnap = payload;
+          if (!this.isHost || payload.to === this.sid) this.onSnapshot?.(payload, this._matchHumans);
+        }
+        this._adopt(payload.to, ep, 'handoff');
+      });
+
+      ch.on('broadcast', { event: 'claim' }, ({ payload }) => {
+        if (this.channel !== ch || !payload || this.phase !== 'playing' || this._closed) return;
+        const ep = Number(payload.ep) || 0;
+        if (this._acceptHost(payload.from, ep)) this._adopt(payload.from, ep, 'claim');
       });
 
       ch.on('broadcast', { event: 'end' }, ({ payload }) => {
@@ -285,8 +389,8 @@ export class OnlineSession {
             fail(trackErr || new Error('Presence track failed'), true);
             return;
           }
-          // Brief listen window so an existing host's lobby state arrives before electing self.
-          settleTimer = setTimeout(finalizeJoin, 520);
+          // Listen long enough for presence to converge so a simultaneous joiner is not elected host alone.
+          settleTimer = setTimeout(finalizeJoin, JOIN_SETTLE_MS);
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           fail(err || new Error(`Realtime ${status.toLowerCase()}`), true);
         } else if (status === 'CLOSED' && this.channel === ch && !this._closed) {
@@ -323,19 +427,33 @@ export class OnlineSession {
         trail: p.trail || 'none',
       });
     }
-    out.sort((a, b) => (a.joinedAt - b.joinedAt) || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0));
+    out.sort(byJoinOrder);
     return out;
+  }
+
+  _mergeSeen() {
+    const now = Date.now();
+    for (const [sid, entry] of this._seen) {
+      if (now - entry.at > LOBBY_SEEN_TTL_MS) {
+        this._seen.delete(sid);
+        continue;
+      }
+      if (sid === this.sid || this.members.some((m) => m.sid === sid)) continue;
+      this.members.push({ ...entry.profile });
+    }
   }
 
   _syncPresence() {
     if (!this.channel) return;
-    const prevHost = this.hostSid;
     this.members = this._readPresence(this.channel);
+    this._mergeSeen();
     if (!this.members.some((m) => m.sid === this.sid) && this.profile) {
       this.members.push({ ...this.profile });
-      this.members.sort((a, b) => (a.joinedAt - b.joinedAt) || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0));
     }
-    this.hostSid = this.members.length ? this.members[0].sid : this.sid;
+    this.members.sort(byJoinOrder);
+    if (this.phase === 'lobby') {
+      this.hostSid = this.members.length ? this.members[0].sid : this.sid;
+    }
 
     if (this.mode === 'teams') {
       if (this.isHost) this._assignTeams();
@@ -351,8 +469,6 @@ export class OnlineSession {
         if (!this.seed) this.seed = Math.floor(Math.random() * 1e9) + 1;
         if (!this.startsAt) this.startsAt = Date.now() + LOBBY_MS;
         this._broadcastLobby();
-      } else if (prevHost && prevHost !== this.hostSid) {
-        // Host changed; wait for new host's next lobby pulse.
       }
       this.onLobbyUpdate?.(this._lobbyState());
     }
@@ -382,40 +498,50 @@ export class OnlineSession {
 
   _startLobbyLoop() {
     clearInterval(this._lobbyTimer);
-    this._lobbyTimer = setInterval(() => {
-      if (this._closed || !this.channel) return;
-      if (this.phase !== 'lobby') return;
-      if (this.isHost) {
-        if (this.startsAt && Date.now() >= this.startsAt) {
-          this._beginMatchAsHost();
-          return;
-        }
-        this._broadcastLobby();
+    this._lobbyTimer = setInterval(() => this._lobbyTick(), LOBBY_REBROADCAST_MS);
+  }
+
+  _lobbyTick() {
+    if (this._closed || !this.channel || this.phase !== 'lobby') return;
+    const now = Date.now();
+    if (this.isHost) {
+      if (this.startsAt && now >= this.startsAt) {
+        this._beginMatchAsHost();
+        return;
       }
-      this.onLobbyUpdate?.(this._lobbyState());
-    }, LOBBY_REBROADCAST_MS);
+      this._broadcastLobby();
+    } else {
+      this._sendHello();
+      const overdue = this.startsAt && now >= this.startsAt + START_WATCHDOG_MS;
+      if (overdue && now - this._lastStartRequest >= START_REQUEST_MS) {
+        this._lastStartRequest = now;
+        this._broadcast('start', { from: this.sid, want: true });
+      }
+    }
+    this.onLobbyUpdate?.(this._lobbyState());
+  }
+
+  _sendHello() {
+    if (!this.profile) return;
+    this._broadcast('hello', { ...this.profile });
   }
 
   _broadcastLobby() {
     if (!this.channel || this._closed) return;
-    this.channel.send({
-      type: 'broadcast',
-      event: 'lobby',
-      payload: {
-        h: this.hostSid,
-        phase: this.phase,
-        startsAt: this.startsAt,
-        seed: this.seed,
-        mode: this.mode,
-        teams: this.teams,
-        matchId: this.matchId || '',
-      },
+    this._broadcast('lobby', {
+      h: this.hostSid,
+      phase: this.phase,
+      startsAt: this.startsAt,
+      seed: this.seed,
+      mode: this.mode,
+      teams: this.teams,
+      matchId: this.matchId || '',
     });
   }
 
   _handleLobbyPayload(p) {
-    // Only trust lobby state from the deterministically elected host (oldest presence member).
-    // Never allow a newer peer to overwrite hostSid and deadlock host election.
+    // Lobby state is only trusted from the presence-elected host. Match hosts move via epochs instead.
+    if (this.phase === 'playing') return;
     if (this.members.length) {
       const elected = this.members[0].sid;
       this.hostSid = elected;
@@ -433,7 +559,6 @@ export class OnlineSession {
       m.team = this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1;
     }
 
-    // Lobby phase pulse only — match start goes through the dedicated `start` event.
     if (this.phase === 'lobby') {
       this.onLobbyUpdate?.(this._lobbyState());
     }
@@ -444,11 +569,7 @@ export class OnlineSession {
     if (this.isHost) {
       this._beginMatchAsHost();
     } else {
-      this.channel.send({
-        type: 'broadcast',
-        event: 'start',
-        payload: { from: this.sid },
-      });
+      this._broadcast('start', { from: this.sid, want: true });
     }
   }
 
@@ -458,7 +579,7 @@ export class OnlineSession {
     this._syncPresence();
     if (!this.members.some((m) => m.sid === this.sid) && this.profile) {
       this.members.push({ ...this.profile });
-      this.members.sort((a, b) => (a.joinedAt - b.joinedAt) || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0));
+      this.members.sort(byJoinOrder);
     }
     this._assignTeams();
     for (const m of this.members) {
@@ -468,7 +589,9 @@ export class OnlineSession {
     this.matchId = `${this.seed.toString(36)}-${this.sid.slice(0, 4)}`;
     this.phase = 'playing';
     this.startsAt = Date.now();
+    this.hostEpoch = 0;
     clearInterval(this._lobbyTimer);
+    this._seen.clear();
 
     const humans = disambiguateNames(this.members).map((m) => ({
       sid: m.sid,
@@ -480,6 +603,8 @@ export class OnlineSession {
       team: this.mode === 'teams' ? (this.teams[m.sid] ?? 0) : -1,
     }));
     this._matchHumans = humans;
+    this._heard.clear();
+    this._lastHostAt = Date.now();
 
     const payload = {
       from: this.sid,
@@ -490,50 +615,42 @@ export class OnlineSession {
       teams: { ...this.teams },
       humans,
     };
-
+    this._startPayload = payload;
+    this._startAcks = new Set();
     this._sendStart(payload);
-    // Retransmit so late/lossy clients still catch the handshake.
+    // Retransmit until every human acks or a few pulses have gone out.
     let pulses = 0;
-    clearInterval(this._startRetryTimer);
-    this._startRetryTimer = setInterval(() => {
-      if (this._closed || this.phase !== 'playing') {
-        clearInterval(this._startRetryTimer);
+    clearInterval(this._startPulseTimer);
+    this._startPulseTimer = setInterval(() => {
+      pulses++;
+      const waiting = this._matchHumans.some((h) => h.sid !== this.sid && !this._startAcks.has(h.sid));
+      if (this._closed || this.phase !== 'playing' || !waiting || pulses >= 8) {
+        clearInterval(this._startPulseTimer);
+        this._startPulseTimer = null;
         return;
       }
       this._sendStart(payload);
-      if (++pulses >= 6) clearInterval(this._startRetryTimer);
     }, 180);
 
     this._broadcastLobby();
+    this._startMatchTimers();
     this.onMatchStart?.(this._matchConfig());
   }
 
   _sendStart(payload) {
-    if (!this.channel || this._closed) return;
-    this.channel.send({
-      type: 'broadcast',
-      event: 'start',
-      payload,
-    });
+    this._broadcast('start', payload);
   }
 
   _applyStartPayload(payload) {
     if (!payload || this.phase !== 'lobby') return;
     if (!payload.seed || !Array.isArray(payload.humans) || !payload.humans.length) return;
-    // Reject starts that don't include us — host roster was stale.
-    if (!payload.humans.some((h) => h.sid === this.sid)) {
-      // Ask host to retry once presence catches up; stay in lobby.
-      this.channel?.send({
-        type: 'broadcast',
-        event: 'start',
-        payload: { from: this.sid, needResync: true },
-      });
-      return;
-    }
+    // Not on the locked roster: stay in the lobby; the start watchdog will ask the host again.
+    if (!payload.humans.some((h) => h.sid === this.sid)) return;
     this.seed = payload.seed;
     this.matchId = payload.matchId || '';
     this.mode = payload.mode === 'teams' ? 'teams' : 'ffa';
     this.hostSid = payload.hostSid || this.hostSid;
+    this.hostEpoch = 0;
     if (payload.teams) this.teams = { ...payload.teams };
     this._matchHumans = payload.humans.map((h) => ({
       sid: h.sid,
@@ -545,8 +662,162 @@ export class OnlineSession {
       team: this.mode === 'teams' ? (h.team === 1 ? 1 : 0) : -1,
     }));
     this.phase = 'playing';
+    this._lastHostAt = Date.now();
     clearInterval(this._lobbyTimer);
+    this._startMatchTimers();
+    this._broadcast('start', { ack: true, sid: this.sid, matchId: this.matchId });
     this.onMatchStart?.(this._matchConfig());
+  }
+
+  _rejectLate() {
+    const cb = this.onReject;
+    this.leave();
+    cb?.('The match started just before you joined — press Quick Play again.');
+  }
+
+  _startMatchTimers() {
+    clearInterval(this._heartbeatTimer);
+    this._heartbeatTimer = setInterval(() => this._sendHeartbeat(), MATCH_HEARTBEAT_MS);
+    clearInterval(this._electionTimer);
+    this._electionTimer = setInterval(() => this._electionTick(), ELECTION_TICK_MS);
+    this._lastElectionTick = Date.now();
+    this._sendHeartbeat();
+  }
+
+  _sendHeartbeat() {
+    if (this._closed || !this.channel || this.phase !== 'playing' || this._paused) return;
+    this._broadcast('hb', {
+      sid: this.sid,
+      h: this.hostSid,
+      ep: this.hostEpoch,
+      hidden: !this._isVisible(),
+    });
+  }
+
+  _noteHeard(sid, hidden) {
+    const prev = this._heard.get(sid);
+    const isHidden = hidden === undefined ? (prev ? prev.hidden : false) : !!hidden;
+    this._heard.set(sid, { at: Date.now(), hidden: isHidden });
+  }
+
+  /** Visible, recently-heard humans in roster order (sorted by sid); includes self when visible. */
+  _candidates() {
+    const now = Date.now();
+    const out = [];
+    if (this._isVisible()) out.push(this.sid);
+    for (const h of this._matchHumans || []) {
+      if (h.sid === this.sid) continue;
+      const info = this._heard.get(h.sid);
+      if (!info || info.hidden || now - info.at > PEER_LIVE_MS) continue;
+      out.push(h.sid);
+    }
+    return out.sort();
+  }
+
+  /** Epoch-ordered host acceptance; equal epochs resolve to the lowest sid so concurrent claims converge. */
+  _acceptHost(sid, ep) {
+    if (!sid) return false;
+    if (ep > this.hostEpoch) return true;
+    if (ep < this.hostEpoch) return false;
+    return !this.hostSid || sid === this.hostSid || sid < this.hostSid;
+  }
+
+  _adopt(sid, ep, why) {
+    const wasHost = this.isHost;
+    this.hostSid = sid;
+    this.hostEpoch = ep;
+    this._lastHostAt = Date.now();
+    this._armed = true;
+    this._setPaused(false);
+    if (wasHost !== this.isHost) this.onRoleChange?.({ isHost: this.isHost, why });
+  }
+
+  _setPaused(paused) {
+    if (this._paused === paused) return;
+    this._paused = paused;
+    this.onPauseChange?.(paused);
+  }
+
+  /** Keep a world ref once the local sim exists so countdown/loading handoffs can carry full state. */
+  attachWorld(world) {
+    if (world) this._world = world;
+  }
+
+  _claimHost() {
+    const ep = this.hostEpoch + 1;
+    this._adopt(this.sid, ep, 'claim');
+    this._broadcast('claim', { from: this.sid, ep });
+    this._sendHeartbeat();
+  }
+
+  /** Visible candidate with no live host: claim so loading/countdown matches survive a tab-away. */
+  claimIfCandidate() {
+    if (this._closed || this.phase !== 'playing' || this.isHost) return false;
+    if (!this._isVisible()) return false;
+    const cands = this._candidates();
+    if (cands[0] !== this.sid) return false;
+    this._claimHost();
+    return true;
+  }
+
+  /** Hidden host hands the live sim to the lowest visible human, or pauses if nobody is visible. */
+  _handOffOrPause() {
+    const next = this._candidates()[0];
+    if (!next) {
+      this._setPaused(true);
+      return;
+    }
+    const ep = this.hostEpoch + 1;
+    if (this._world) {
+      // Full state: mid-match or countdown after the town is built.
+      this._broadcast('handoff', { ...this._buildSnap(this._world), from: this.sid, to: next, ep });
+    } else {
+      // Pre-sim handoff (loading / before first snap): seed + roster already went out on start.
+      this._broadcast('handoff', {
+        from: this.sid,
+        to: next,
+        ep,
+        pre: true,
+        matchId: this.matchId,
+        seed: this.seed,
+        h: this.sid,
+      });
+    }
+    this._adopt(next, ep, 'handoff');
+  }
+
+  _electionTick() {
+    if (this._closed || !this.channel || this.phase !== 'playing') return;
+    const now = Date.now();
+    if (this.isHost) {
+      this._lastElectionTick = now;
+      if (!this._isVisible()) this._handOffOrPause();
+      else if (this._paused) this._setPaused(false);
+      return;
+    }
+    const gap = this._lastElectionTick ? now - this._lastElectionTick : 0;
+    this._lastElectionTick = now;
+    // After the live sim is armed, a long local stall (load hitch) must not look like host silence.
+    // Before the first snap, do NOT reset the silence clock — a host who tabbed away during
+    // loading never sends snaps, and the visible client must claim within ~2s.
+    if (this._armed && gap > ELECTION_TICK_MS * 4) {
+      this._lastHostAt = now;
+      return;
+    }
+    if (now - this._lastHostAt < HOST_SILENCE_MS) return;
+    const cands = this._candidates();
+    if (!cands.length) {
+      this._setPaused(true);
+      return;
+    }
+    if (cands[0] === this.sid) this._claimHost();
+  }
+
+  /** Called by Game on visibilitychange so a hidden host hands off immediately, not on the next tick. */
+  onVisibilityChange() {
+    if (this._closed || this.phase !== 'playing') return;
+    this._electionTick();
+    this._sendHeartbeat();
   }
 
   _lobbyState() {
@@ -593,13 +864,7 @@ export class OnlineSession {
     };
   }
 
-  /** Host: called each frame; broadcasts ~15 Hz world snapshots to clients. */
-  tickHost(dt, world) {
-    if (!this.connected || !this.isHost || this.phase !== 'playing') return;
-    this._snapAcc += dt * 1000;
-    if (this._snapAcc < NET.SNAP_MS) return;
-    this._snapAcc = 0;
-
+  _buildSnap(world) {
     const holes = world.holes.map((h) => [
       h.id,
       h.sid || '',
@@ -627,19 +892,27 @@ export class OnlineSession {
       p.alive ? 1 : 0,
     ]);
 
-    this.channel.send({
-      type: 'broadcast',
-      event: 'snap',
-      payload: {
-        t: Math.round(world.time * 100) / 100,
-        left: Math.round(world.timeLeft * 100) / 100,
-        run: world.running ? 1 : 0,
-        matchId: this.matchId,
-        holes,
-        falls,
-        pickups,
-      },
-    });
+    return {
+      t: Math.round(world.time * 100) / 100,
+      left: Math.round(world.timeLeft * 100) / 100,
+      run: world.running ? 1 : 0,
+      matchId: this.matchId,
+      h: this.sid,
+      ep: this.hostEpoch,
+      holes,
+      falls,
+      pickups,
+    };
+  }
+
+  /** Host: called each frame; broadcasts ~15 Hz world snapshots to clients. */
+  tickHost(dt, world) {
+    if (!this.connected || !this.isHost || this.phase !== 'playing' || this._paused) return;
+    this._world = world;
+    this._snapAcc += dt * 1000;
+    if (this._snapAcc < NET.SNAP_MS) return;
+    this._snapAcc = 0;
+    this._broadcast('snap', this._buildSnap(world));
   }
 
   /** Client: sends steering input to host at ~15 Hz (with 250ms heartbeat). */
@@ -655,17 +928,13 @@ export class OnlineSession {
     if (!due) return;
     this._inputAcc = 0;
     this._lastSentInput = { ...steer };
-    this.channel.send({
-      type: 'broadcast',
-      event: 'input',
-      payload: {
-        sid: this.sid,
-        tx: Math.round(steer.tx || 0),
-        ty: Math.round(steer.ty || 0),
-        hasTarget: !!steer.hasTarget,
-        dx: Math.round((steer.dx || 0) * 100) / 100,
-        dy: Math.round((steer.dy || 0) * 100) / 100,
-      },
+    this._broadcast('input', {
+      sid: this.sid,
+      tx: Math.round(steer.tx || 0),
+      ty: Math.round(steer.ty || 0),
+      hasTarget: !!steer.hasTarget,
+      dx: Math.round((steer.dx || 0) * 100) / 100,
+      dy: Math.round((steer.dy || 0) * 100) / 100,
     });
   }
 
@@ -712,11 +981,15 @@ export class OnlineSession {
   leave() {
     this._closed = true;
     clearInterval(this._lobbyTimer);
-    clearInterval(this._startRetryTimer);
     clearInterval(this._presencePulse);
+    clearInterval(this._heartbeatTimer);
+    clearInterval(this._electionTimer);
+    clearInterval(this._startPulseTimer);
     this._lobbyTimer = null;
-    this._startRetryTimer = null;
     this._presencePulse = null;
+    this._heartbeatTimer = null;
+    this._electionTimer = null;
+    this._startPulseTimer = null;
     if (this.channel) {
       try {
         const sb = getSupabase();
@@ -726,13 +999,23 @@ export class OnlineSession {
     }
     this.phase = 'idle';
     this.hostSid = null;
+    this.hostEpoch = 0;
     this.seed = 0;
     this.matchId = '';
     this.startsAt = 0;
     this.teams = {};
     this.members = [];
     this._matchHumans = null;
+    this._startPayload = null;
+    this._startAcks = new Set();
+    this._seen.clear();
+    this._heard.clear();
+    this._lastHostAt = 0;
+    this._armed = false;
+    this._world = null;
+    this._lastElectionTick = 0;
     this.remoteInputs.clear();
     this.lastSnap = null;
+    this._setPaused(false);
   }
 }
